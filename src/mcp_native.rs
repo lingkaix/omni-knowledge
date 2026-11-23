@@ -44,11 +44,12 @@ use std::{
 };
 
 const MIB: u64 = 1024 * 1024;
-/// Startup refresh keeps the pre-raise ceilings. A query counts the bytes and
-/// objects it reads now. Historical journal observations used only to find the
-/// checkpoint are not charged, and a current published corpus is searched in place.
+/// Startup keeps the pre-raise file cap and 120 s clock. Its byte ceiling is the
+/// query ceiling, so a corpus past 64 MiB can publish. A query counts the bytes
+/// and objects it reads now. Historical journal observations used only to find
+/// the checkpoint are not charged, and a current published corpus is searched in place.
 const LEGACY_MAX_FILES: u64 = 1_000;
-const LEGACY_MAX_BYTES: u64 = 64 * MIB;
+const LEGACY_MAX_BYTES: u64 = QUERY_MAX_BYTES;
 /// The 180 s query clock is the binding guard. The byte cap is a ceiling above the walk.
 const QUERY_MAX_FILES: u64 = 4_096;
 /// MiniZip on that corpus exhausted 64 MiB (67_108_788 bytes), 96 MiB
