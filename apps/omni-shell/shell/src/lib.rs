@@ -65,19 +65,22 @@ fn reader_base() -> String {
 fn settings_reply(data: &str) -> Option<String> {
     let root = library_root()?;
     let library = ui_bridge::open(&root).ok()?;
-    ui_settings::answer(&library, data)
+    let reply = ui_settings::answer(&library, data)?;
+    Some(omni_shell_page::with_request_id(data, reply))
 }
 
 fn filter_reply(data: &str) -> Option<String> {
     let root = library_root()?;
     let library = ui_bridge::open(&root).ok()?;
-    ui_filters::answer(&library, data)
+    let reply = ui_filters::answer(&library, data)?;
+    Some(omni_shell_page::with_request_id(data, reply))
 }
 
 fn bridge_reply(data: &str) -> Option<String> {
     let root = library_root()?;
     let library = ui_bridge::open(&root).ok()?;
-    ui_bridge::answer(&library, data)
+    let reply = ui_bridge::answer(&library, data)?;
+    Some(omni_shell_page::with_request_id(data, reply))
 }
 
 /// `--root` from the launch line wins. `OMNI_LIBRARY` is only the fallback.

@@ -15,6 +15,24 @@ pub fn document() -> String {
     )
 }
 
+/// Copy the request `id` onto a JSON object reply so the reader can match it.
+pub fn with_request_id(request: &str, reply: String) -> String {
+    let Ok(request) = serde_json::from_str::<serde_json::Value>(request) else {
+        return reply;
+    };
+    let Some(id) = request.get("id").cloned() else {
+        return reply;
+    };
+    let Ok(mut reply_value) = serde_json::from_str::<serde_json::Value>(&reply) else {
+        return reply;
+    };
+    let Some(object) = reply_value.as_object_mut() else {
+        return reply;
+    };
+    object.insert("id".to_owned(), id);
+    reply_value.to_string()
+}
+
 /// Answer a page message. `None` means the shell posts nothing.
 pub fn reply(message: &str) -> Option<&'static str> {
     let value: serde_json::Value = serde_json::from_str(message).ok()?;
@@ -36,6 +54,7 @@ const DOCUMENT: &str = "<!DOCTYPE html>\n\
 <form id=\"omni-filters\">\n\
 <label>Grep <input id=\"omni-grep\" name=\"grep\"></label>\n\
 <label>Tags <input id=\"omni-tags\" name=\"tags\"></label>\n\
+<button id=\"omni-filter-submit\" type=\"submit\">Filter</button>\n\
 </form>\n\
 <ul id=\"omni-hits\"></ul>\n\
 <p><button id=\"omni-refresh\" type=\"button\">Refresh</button> <span id=\"omni-refresh-status\"></span></p>\n\
@@ -100,6 +119,8 @@ mod tests {
         assert!(html.contains("ungoverned_source"));
         assert!(html.contains("omni-grep"));
         assert!(html.contains("omni-tags"));
+        assert!(html.contains("omni-filter-submit"));
+        assert!(html.contains("type=\"submit\""));
         assert!(html.contains("omni-refresh"));
         assert!(html.contains("knowledge-ui"));
         assert!(html.contains("reader.js"));
@@ -118,5 +139,14 @@ mod tests {
         assert_eq!(reply(r#"{"op":"ping"}"#), Some(r#"{"op":"pong"}"#));
         assert_eq!(reply(r#"{"op":"saveText"}"#), None);
         assert_eq!(reply("not json"), None);
+        let stamped = with_request_id(
+            r#"{"op":"read","id":"r1"}"#,
+            r#"{"op":"read","text":"body"}"#.to_owned(),
+        );
+        assert!(stamped.contains("\"id\":\"r1\""), "{stamped}");
+        assert_eq!(
+            with_request_id(r#"{"op":"read"}"#, r#"{"op":"read"}"#.to_owned()),
+            r#"{"op":"read"}"#
+        );
     }
 }
