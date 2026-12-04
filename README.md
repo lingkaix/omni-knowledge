@@ -127,6 +127,13 @@ Require the actual native test to pass; a zero-test Linux run is not Mac evidenc
 - If choosing automatic speech recognition (ASR), follow the [pinned setup and real-model opt-in](docs/multimodal.md#asr-setup-and-evidence), including `actual_local_asr_recognizes_known_speech`.
 Record it as unrun if not chosen; ordinary tests do not qualify real speech recognition.
 
+## Validate an OKF page
+
+Run `omni --root LIBRARY --json validate pages/PAGE.md` to check a concept, directory index, or update log.
+Add `--authoring` to apply the project's opt-in requirements when writing a page.
+Validation leaves the source files and index intact.
+See [local OKF validation](docs/specs/storage.md#local-okf-validation) for scope IDs, schemas, citations, and diagnostics.
+
 ## Known Limits And Open Items
 
 - Native foreground refresh is bounded to 1,000 sources, 2 GiB of original input, and 512 MiB of memory per invocation.

@@ -74,7 +74,72 @@ Public query results do not disclose this count.
 
 ## Pages And Source Pointers
 
-Pages use core Open Knowledge Format 0.2 conventions without governed host requirements.
+`pages/` is the Open Knowledge Format (OKF) 0.2 bundle root.
+New libraries put the version declaration in `pages/index.md` and the bundle update history in `pages/log.md`.
+At any depth the names `index.md` and `log.md` are reserved for navigation and history.
+The bundle root index must declare `okf_version: "0.2"` as its only frontmatter field.
+Library-root navigation and history remain outside the bundle.
+
+### Local OKF validation
+
+The local `omni validate pages/<path>.md` command checks authored bytes against `openkit-knowledge-profile-v1` and the selected scope schema.
+It reports `scope-schema-valid` for a conforming concept, `reserved` for valid navigation or history, and `invalid` with typed errors for failed checks.
+A failed check produces a nonzero command status.
+Validation preserves authored bytes and existing index eligibility.
+It makes no changes to page retrieval, publishing, or ownership.
+
+The OpenKit parser recognizes a frontmatter opener only as `---\n` at the start of the document.
+It then searches the remaining bytes for the closing pattern `\n---\n`.
+Reserved headings and log entries are recognized in source text using the OpenKit line patterns.
+An index needs a nonempty ATX heading with one through six hash characters.
+A log needs a nonempty one-hash heading and at least one two-hash date group.
+Each group needs a plain `YYYY-MM-DD` date and a nonempty asterisk entry.
+Groups must appear in nonincreasing date order.
+OpenKit permits version frontmatter when the index concept ID is `index`, including when it derives that ID by stripping through the first `/pages/` in the bundle-relative path.
+
+The profile requires `type`, `title`, `schema_version`, `openkit_status`, `scope`, `required_features`, `source_refs`, `review_state`, `sensitivity`, `freshness`, `created_at`, and `updated_at`.
+The schema version is `openkit-scope-knowledge-schema-v1`.
+The two required features are `openkit.knowledge-owner-scope.v1` and `openkit.knowledge-git-notebook.v1`.
+Unknown required features fail validation.
+`openkit_status` owns lifecycle and determines the optional OKF `status` projection.
+`scope` uses the form `{kind: workspace, workspaceId: "ws_…"}`.
+The portable Workspace ID is `ws_` followed by the UUIDv5 of `omni:library:<native UUID>` in namespace `41710f31-94f8-5e51-9589-1744ce75680d`.
+The name uses the lowercase hyphenated native UUID.
+Moving or copying a library with the same native ID preserves this mapping.
+The mapping conveys identity only.
+
+The default schema admits Entity, Rule, Decision, Observation, SourceSummary, Claim, Effect, Objective, Topic, KnowledgePage, Lesson, Proposal, Index, and Log.
+The selected library can supply `schema/scope-schema.yaml` with the same version and its `allowed_types`, `allowed_statuses`, `allowed_review_states`, `allowed_sensitivities`, and `allowed_freshness` lists.
+Procedure and Playbook belong outside `pages/`.
+Rule, Effect, and Objective require nonempty `applies_to` lists.
+Effect also requires descriptive `basis` and an offset timestamp in `last_checked_at`.
+Claim requires a finite `confidence` from zero through one.
+An Observation with a conflict assessment requires canonical OpenKit references in `subject_refs`.
+When present on a Claim or Observation, `conflict_status` is `unresolved` or `resolved`.
+`supersedes` carries authored page IDs.
+
+The four Omni-local fields are optional for existing pages.
+`decision_level` is `L0`, `L1`, or `L2`.
+`enforced_by` is a nonempty list of `check:<path-or-job>` values or the singleton list `["none"]`.
+`review_by` is a timestamp with an explicit offset.
+`valid_until_event` is a nonempty event key.
+When `fired_events` in the scope schema contains the key, validation reports `fired_event: true`.
+A missing field is unknown.
+A project can require any of these fields per type through `required_authoring_fields`.
+For example, `required_authoring_fields: {Rule: [enforced_by]}` requires an explicit enforcement declaration for a Rule checked with `omni validate --authoring`.
+This opt-in leaves existing-page checks unchanged.
+
+A `sources` entry requires a resource and can carry a unique ID.
+A Markdown `[^id]` citation must match an ID in that page's `sources`.
+A Markdown link such as `/path.md` resolves from the bundle root, and `./path.md` resolves from the containing directory.
+Missing in-bundle targets produce warnings.
+Paths that leave the bundle fail validation.
+Link checks use the selected library only and make no network requests.
+`source_refs` shape checks leave target resolution and digest verification to the reference owner.
+All unknown optional YAML remains in the authored bytes.
+
+### Page and asset annotations
+
 Page frontmatter owns page annotations; `sources/<source-id>.md` owns asset annotations and its Markdown body is the authored summary.
 The source ID comes from the pointer filename, not a content hash.
 Pointer frontmatter contains `mount_id`, `path`, `digest_state`, `digest`, `size_bytes`, `media_type`, `file_id`, `availability`, `title`, `description`, and `tags`.

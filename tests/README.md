@@ -5,6 +5,7 @@ Tests exercise public library behavior and the real CLI/protocol boundary.
 
 - `knowledge_base.rs` covers preservation, path ownership, arbitrary binary metadata, Chinese search, reconciliation, transcripts, and safe generation retirement.
 - `search_cache.rs` covers warm-generation reuse, invalidation, corruption and containment rejection, reader leases, relocation, and fresh semantic-provider checks.
+- `okf.rs` covers CLI bundle seeds, validation and authoring reports, path admission, byte preservation, indexing with malformed pages, and portable Workspace identity after relocation.
 - `unified_search.rs` covers comma-separated keyword alternatives, literal text, peer tag methods, case-insensitive old indexes, retained coordinates, single-method order, and explicit failures.
 - `extraction.rs` covers native PDF and Office text, inert previews, EPUB ordering, contained export, numbered source/derived lines, stale evidence, and explicit size limits.
 - `embedding.rs` covers loopback provider identities, requests, vector validation, timeouts, real ffmpeg boundaries, and local ASR integration.

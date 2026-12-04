@@ -14,6 +14,7 @@ pub use tracking::{
 };
 mod journal;
 mod native;
+pub mod okf;
 pub use bootstrap::{ImportResult, InitOutcome, Preflight, Seed};
 use fs2::FileExt;
 use knowledge_core::{
