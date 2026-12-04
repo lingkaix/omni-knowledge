@@ -55,6 +55,8 @@ def assemble(dest: Path, lock: Path, license_path: Path, root: str) -> None:
     (dest / "LICENSE").write_bytes(license_bytes)
     (dest / "NOTICES.txt").write_text(notices(Path(lock).read_text(encoding="utf-8")), encoding="utf-8")
     (dest / "LAUNCH.txt").write_text(launch_line(root) + "\n", encoding="utf-8")
+    pin = Path(__file__).resolve().parent.joinpath("reader/PIN")
+    (dest / "READER_PIN.txt").write_text(pin.read_text(encoding="utf-8"), encoding="utf-8")
     write_sums(dest)
     verify(dest)
 
