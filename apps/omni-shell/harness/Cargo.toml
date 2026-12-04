@@ -1,0 +1,12 @@
+[package]
+name = "omni-shell-harness"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Chromium harness for the shell scoped read. No NSH and no WebKit."
+license = "Apache-2.0"
+
+[dependencies]
+omni-shell-page = { path = "../page" }
+ui-bridge = { path = "../../../crates/ui-bridge" }
+serde_json = "1"

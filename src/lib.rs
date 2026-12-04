@@ -2931,6 +2931,7 @@ impl KnowledgeBase {
 /// Native selected-library composition for the existing service runtime.
 /// Transport adapters must retain `Delivery` until their bounded write has actually settled.
 pub mod native_service {
+    pub mod scoped_read;
     mod activation;
     #[cfg(test)]
     mod activation_tests;

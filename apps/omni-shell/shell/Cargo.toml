@@ -13,6 +13,7 @@ webview = ["dep:nsh-platform-linux"]
 
 [dependencies]
 omni-shell-page = { path = "../page" }
+ui-bridge = { path = "../../../crates/ui-bridge" }
 nsh-core = "=0.8.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
