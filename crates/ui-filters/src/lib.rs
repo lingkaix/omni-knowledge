@@ -89,13 +89,18 @@ pub fn search(library: &ui_bridge::Library, needle: &str, tags: &[String]) -> Re
         tags,
     )
     .map_err(|error| Error::Native(format!("{error:#}")))?;
+    let text_root = library.text_root.as_str();
     let hits = native
         .hits
         .into_iter()
         .map(|hit| Hit {
-            path: hit.path,
+            path: hit.path.clone(),
             line: hit.line.and_then(|line| u32::try_from(line).ok()),
-            text: hit.text,
+            text: if governed_path(text_root, &hit.path) {
+                String::new()
+            } else {
+                hit.text
+            },
         })
         .collect();
     Ok(Reply {
@@ -142,6 +147,10 @@ pub fn answer(library: &ui_bridge::Library, message: &str) -> Option<String> {
     })
 }
 
+fn governed_path(text_root: &str, path: &str) -> bool {
+    path == text_root || path.starts_with(&format!("{text_root}/"))
+}
+
 fn field_name(field: &str) -> bool {
     !field.is_empty() && field.chars().all(|c| c.is_ascii_lowercase() || c == '_')
 }
@@ -184,6 +193,11 @@ mod tests {
             &["alpha", "beta"],
             "positive needle\nGOVERNED-BODY-B\n",
         );
+        write_note(
+            &dir.join("pages/change.md"),
+            &["alpha", "beta"],
+            "positive needle GOVERNED-SNIPPET-B\n",
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -210,6 +224,20 @@ mod tests {
                 .iter()
                 .all(|hit| !hit.text.contains("GOVERNED-BODY-B"))
         );
+        assert!(
+            reply
+                .hits
+                .iter()
+                .all(|hit| !hit.text.contains("GOVERNED-SNIPPET-B")),
+            "a governed page snippet is withheld: {:?}",
+            reply.hits
+        );
+        assert!(
+            reply
+                .hits
+                .iter()
+                .any(|hit| hit.path == "raw/yes.md" && hit.text.contains("positive needle"))
+        );
         assert!(reply.limit > 0);
         assert!(!reply.coverage.is_null());
 
@@ -230,6 +258,7 @@ mod tests {
         assert!(json.contains("raw/yes.md"), "{json}");
         assert!(!json.contains("missing-tag"), "{json}");
         assert!(!json.contains("GOVERNED-BODY-B"), "{json}");
+        assert!(!json.contains("GOVERNED-SNIPPET-B"), "{json}");
         assert!(!json.contains("published"), "{json}");
         assert!(json.contains("\"coverage\""), "{json}");
         assert!(
