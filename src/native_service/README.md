@@ -193,3 +193,13 @@ Retain that same live Claim until the last archive/range/result is destroyed, th
 `prepare_corpus_refresh` initializes the existing kernel runtime before queue admission and returns the existing owned refresh job.
 Its `activate_corpus` builds, seals, selects and retires through the existing tuple owner; the caller still settles the same real job after all consumers.
 These ports do not assert automatic CLI/MCP routing, installed artifact acceptance, external host publication or native macOS execution.
+
+
+## Governed corpus refresh
+
+`governed_query::refresh_pages` reads the accepted snapshot under native Query authority and applies the published-page gate before building the subject, reverse supersession, and link indexes.
+Search, explicit index refresh, rule push, and health share this refresh path.
+The indexes live only with the admitted request and can be rebuilt from the accepted History bytes.
+
+`governed_rules.rs` assembles whole rules, measures the compact JSON rule array, and reports every omitted page ID.
+It also combines corpus counters with the History owner's bounded enumeration of pending proposals.

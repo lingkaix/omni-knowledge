@@ -166,6 +166,17 @@ enum Operation {
         #[arg(long)]
         recursive: bool,
     },
+    /// Assemble published Rules that match the task's subjects.
+    Rules {
+        /// Exact subject identifiers. Repeat the flag or pass multiple values for a union.
+        #[arg(long, required = true, num_args = 1..)]
+        applies_to: Vec<String>,
+        /// Maximum UTF-8 JSON bytes for the returned rules array.
+        #[arg(long, default_value_t = 4096)]
+        budget_bytes: usize,
+    },
+    /// Report maintenance counts for the selected published knowledge base.
+    Health,
     /// List all indexed files, including unknown binary types.
     List,
     /// Inspect index coverage and recorded warnings without contacting the model.
@@ -379,10 +390,31 @@ fn run(arguments: &Arguments) -> Result<()> {
             }
             let mut reports = vec![];
             for library in libraries {
+                omni_knowledge::mcp_native::run_governed(
+                    &library,
+                    omni_knowledge::mcp_native::GovernedOperation::Refresh,
+                    &mut std::io::sink(),
+                )?;
                 reports.push(serde_json::json!({"root":library.root,"report":library.index(&IndexOptions {embeddings:*embeddings,force:*force})?}));
             }
             print(&reports, arguments.json)
         }
+        Operation::Rules {
+            applies_to,
+            budget_bytes,
+        } => omni_knowledge::mcp_native::run_governed(
+            &kb,
+            omni_knowledge::mcp_native::GovernedOperation::Rules {
+                subjects: applies_to,
+                budget_bytes: *budget_bytes,
+            },
+            &mut std::io::stdout().lock(),
+        ),
+        Operation::Health => omni_knowledge::mcp_native::run_governed(
+            &kb,
+            omni_knowledge::mcp_native::GovernedOperation::Health,
+            &mut std::io::stdout().lock(),
+        ),
         Operation::Validate { path, authoring } => {
             use knowledge_storage::okf::{Check, Conformance};
 

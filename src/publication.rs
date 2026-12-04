@@ -135,6 +135,20 @@ impl LocalHistory {
         Ok(Self { history, store })
     }
 
+    /// Read one bounded page of pending proposals relative to the caller's pinned accepted revision.
+    /// Only aggregate callers may use this seam, after applying current affected-path access.
+    pub(crate) fn pending_proposals(
+        &self,
+        accepted: &Oid,
+        after: Option<&str>,
+        limit: usize,
+        scope: &Scope<'_>,
+    ) -> Result<knowledge_history::ProposalPage> {
+        Ok(self
+            .history
+            .pending_proposals(accepted, after, limit, scope.claim)?)
+    }
+
     /// Draft a single text replacement over the exact current accepted base.
     /// Validation uses the candidate bytes and immutable schema and link targets from that base.
     fn draft(&self, draft: Draft<'_>, scope: &Scope<'_>) -> Result<knowledge_history::Prepared> {

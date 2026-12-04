@@ -16,6 +16,18 @@ pub struct PublishedPage {
     pub source_refs: Vec<String>,
     /// Targets of an active unresolved Observation, used before ranking any pages.
     pub conflict_subjects: Vec<String>,
+    /// Whether the validated type is Rule.
+    pub is_rule: bool,
+    /// Authored task subject identifiers.
+    pub applies_to: Vec<String>,
+    /// Authored predecessor page IDs.
+    pub supersedes: Vec<String>,
+    /// Bundle-relative Markdown page links normalized by the OKF validator.
+    pub local_links: BTreeSet<String>,
+    /// True when the author explicitly records the absence of an enforcing check.
+    pub unbacked: bool,
+    /// Optional review due date, which does not affect eligibility.
+    pub review_by: Option<OffsetDateTime>,
     visible_sensitivity: bool,
     reviewed: bool,
     conflict: bool,
@@ -29,9 +41,18 @@ impl PublishedPage {
     /// Evaluate governed visibility at one query instant, with an optional lifecycle inspection.
     /// Scope access, required reference access and holds from other pages are checked separately.
     pub fn eligible(&self, now: OffsetDateTime, include_inactive: bool) -> bool {
+        !self.conflict && self.within_lifecycle(now, include_inactive)
+    }
+
+    /// Report an unresolved conflict that otherwise passes current active lifecycle checks.
+    pub fn unresolved_conflict(&self, now: OffsetDateTime) -> bool {
+        self.conflict && self.within_lifecycle(now, false)
+    }
+
+    /// Check lifecycle and disclosure restrictions independent of a page's own conflict status.
+    fn within_lifecycle(&self, now: OffsetDateTime, include_inactive: bool) -> bool {
         self.visible_sensitivity
             && self.reviewed
-            && !self.conflict
             && (include_inactive
                 || (self.active
                     && !self.stale
@@ -49,7 +70,7 @@ pub fn inspect_published_page(
     schema: Option<&str>,
     target_exists: impl FnMut(&str) -> bool,
 ) -> Option<PublishedPage> {
-    let (report, fields) = inspect(
+    let (report, fields, mut local_links) = inspect(
         library_id,
         path,
         content,
@@ -77,12 +98,19 @@ pub fn inspect_published_page(
     } else {
         Vec::new()
     };
+    local_links.retain(|target| target.ends_with(".md"));
     Some(PublishedPage {
         title: get("title")?.to_owned(),
         description: get("description").unwrap_or_default().to_owned(),
         tags: list("tags"),
         source_refs: list("source_refs"),
         conflict_subjects,
+        is_rule: get("type") == Some("Rule"),
+        applies_to: list("applies_to"),
+        supersedes: list("supersedes"),
+        local_links,
+        unbacked: strings(fields.get("enforced_by")).is_some_and(|values| values == ["none"]),
+        review_by: get("review_by").and_then(timestamp_value),
         visible_sensitivity: matches!(get("sensitivity"), Some("public" | "normal" | "internal")),
         reviewed: matches!(get("review_state"), Some("accepted" | "user-authored")),
         conflict,

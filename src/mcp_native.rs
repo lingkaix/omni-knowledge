@@ -20,6 +20,8 @@ pub use crate::native_service::{
     NativeTupleQuery, NativeVideoPlan,
 };
 
+pub use crate::native_service::governed_query::rules::GovernedOperation;
+
 use crate::{
     KnowledgeBase,
     native_service::{NativeJobPlan, NativeQueryLibraryInput, NativeTupleRead, governed_query},
@@ -1128,6 +1130,37 @@ pub fn legacy_request(
         vec![query]
     };
     wire::decode_request(&serde_json::to_vec(&serde_json::json!({"wire_version":1,"request_id":"foreground-query","command":{"op":"query","query":{"library_ids":host.library_ids(),"keywords":keywords,"methods":methods,"required_tags":tags,"case_sensitive":case_sensitive,"limit":limit,"image_query":null,"budget":{"max_files":QUERY_MAX_FILES,"max_bytes":QUERY_MAX_BYTES.to_string(),"max_millis":QUERY_MAX_MILLIS,"max_memory_bytes":"536870912"}}}}))?).map_err(Into::into)
+}
+
+/// Run a local published-corpus operation under the same selected read authority as Query.
+pub fn run_governed(
+    kb: &KnowledgeBase,
+    operation: GovernedOperation<'_>,
+    output: &mut impl Write,
+) -> Result<()> {
+    // Legacy explicit index assigns the library ID. There can be no selected History yet.
+    if matches!(operation, GovernedOperation::Refresh) && kb.config.library_id.is_none() {
+        return Ok(());
+    }
+    if !crate::publication::LocalHistory::governs(kb)? {
+        if matches!(operation, GovernedOperation::Refresh) {
+            return Ok(());
+        }
+        bail!("no accepted governed publication");
+    }
+    let host = NativeQueryHost::open(vec![kb.clone()], true)?;
+    let _foreground = FOREGROUND
+        .lock()
+        .map_err(|_| refusal(wire::ErrorCode::Internal))?;
+    let request = legacy_request(&host, "", "files", &[], 1, false, false)?;
+    let wire::Command::Query { query } = &request.command else {
+        unreachable!("legacy request is a query");
+    };
+    let service = &host.services[0];
+    let permit = service
+        .native_scope(&host.session, &request.command, None)
+        .map_err(refusal)?;
+    governed_query::rules::execute(kb, permit, query, service.library_id(), operation, output)
 }
 
 /// Fixed public error metadata; original owning failures remain with the synchronous reply.

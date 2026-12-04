@@ -151,7 +151,7 @@ pub(super) fn links(
     sources: Option<&Value>,
     target_exists: &mut impl FnMut(&str) -> bool,
     report: &mut Report,
-) {
+) -> BTreeSet<String> {
     let mut checker = Links {
         path,
         target_exists,
@@ -168,6 +168,7 @@ pub(super) fn links(
             _ => {}
         }
     }
+    checker.checked
 }
 
 /// One document's link observations and shared bound on filesystem probes.

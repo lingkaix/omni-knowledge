@@ -154,6 +154,13 @@ Current access restrictions apply to either option.
 The governed search host selects one published library per request.
 It examines up to 1,000 entries and 8 MiB of input under a 4 MiB lexical projection limit.
 
+## Assemble rules for a task
+
+Run `omni --root LIBRARY rules --applies-to SUBJECT... --budget-bytes 4096 --json` to retrieve whole applicable Rules from the accepted publication.
+Start the brief only when the command succeeds and returns `complete: true`.
+Use `omni --root LIBRARY health --json` to inspect maintenance counts.
+See the [rule push and health contract](docs/specs/search.md#governed-rule-push-and-health).
+
 ## Known Limits And Open Items
 
 - Native foreground refresh is bounded to 1,000 sources, 2 GiB of original input, and 512 MiB of memory per invocation.

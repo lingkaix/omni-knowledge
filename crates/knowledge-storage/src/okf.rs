@@ -8,7 +8,7 @@ mod yaml;
 
 use serde::Serialize;
 use serde_yaml::{Mapping, Value};
-use std::sync::LazyLock;
+use std::{collections::BTreeSet, sync::LazyLock};
 use uuid::Uuid;
 
 use self::schema::ScopeSchema;
@@ -183,40 +183,40 @@ fn inspect(
     schema: Option<&str>,
     check: Check,
     mut target_exists: impl FnMut(&str) -> bool,
-) -> (Report, Option<Mapping>) {
+) -> (Report, Option<Mapping>, BTreeSet<String>) {
     let mut report = Report::new(library_id);
     if !is_page_path(path) {
         report.error("okf.invalid_path", "path");
-        return (report, None);
+        return (report, None, BTreeSet::new());
     }
     let Ok((frontmatter, body)) = split_document(content).inspect_err(|code| {
         report.error(code, "frontmatter");
     }) else {
-        return (report, None);
+        return (report, None, BTreeSet::new());
     };
     let filename = path.rsplit('/').next().unwrap_or_default();
     if matches!(filename, "index.md" | "log.md") {
         validate_reserved(path, filename, frontmatter, body, &mut report);
-        references::links(path, body, None, &mut target_exists, &mut report);
+        let links = references::links(path, body, None, &mut target_exists, &mut report);
         if report.errors.is_empty() {
             report.conformance = Conformance::Reserved;
         }
-        return (report, None);
+        return (report, None, links);
     }
     let Some(frontmatter) = frontmatter else {
         report.error("okf.missing_frontmatter", "frontmatter");
-        return (report, None);
+        return (report, None, BTreeSet::new());
     };
     let Ok(fields) = yaml::mapping(frontmatter).inspect_err(|code| {
         report.error(code, "frontmatter");
     }) else {
-        return (report, None);
+        return (report, None, BTreeSet::new());
     };
     validate_profile(&fields, &mut report);
     if let Some(schema) = ScopeSchema::load(schema, &mut report) {
         schema.validate(&fields, check, &mut report);
     }
-    references::links(
+    let links = references::links(
         path,
         body,
         fields.get("sources"),
@@ -226,7 +226,7 @@ fn inspect(
     if report.errors.is_empty() {
         report.conformance = Conformance::ScopeSchemaValid;
     }
-    (report, Some(fields))
+    (report, Some(fields), links)
 }
 
 /// Check the exact bytes of a proposed scope schema with the same rules used for authored pages.

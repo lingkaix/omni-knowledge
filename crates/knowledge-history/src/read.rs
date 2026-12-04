@@ -156,6 +156,29 @@ impl History {
         limit: usize,
         claim: &Claim,
     ) -> Result<ProposalPage, Error> {
+        self.proposal_page(after, limit, None, claim)
+    }
+
+    /// Enumerate direct proposal refs whose candidates are outside the selected accepted ancestry.
+    /// Owners must supply the current accepted revision and enforce the affected paths' current access.
+    pub fn pending_proposals(
+        &self,
+        accepted: &Oid,
+        after: Option<&str>,
+        limit: usize,
+        claim: &Claim,
+    ) -> Result<ProposalPage, Error> {
+        self.proposal_page(after, limit, Some(accepted), claim)
+    }
+
+    /// Read a finite proposal page, optionally filtering integrated candidates in the native ref walk.
+    fn proposal_page(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+        accepted: Option<&Oid>,
+        claim: &Claim,
+    ) -> Result<ProposalPage, Error> {
         let call = Call::new(claim)?;
         self.validate()?;
         check_limit(limit, &call)?;
@@ -163,6 +186,11 @@ impl History {
             validate_id(after)?;
         }
         let scratch = self.scratch(&call)?;
+        if let Some(accepted) = accepted
+            && self.reference(ACCEPTED, scratch.path(), &call)?.as_ref() != Some(accepted)
+        {
+            return Err(Error::Conflict);
+        }
         let count = format!("--count={}", limit.checked_add(1).ok_or(Error::Capacity)?);
         // Native namespace-scoped glob union implements an exclusive ASCII cursor even on older system Git.
         // No --start-after feature dependency, unbounded prefix scan, private-ref output or local branch index.
@@ -195,6 +223,8 @@ impl History {
             "--format=%(refname) %(objectname) %(symref)",
             &count,
         ];
+        let unmerged = accepted.map(|accepted| format!("--no-merged={}", accepted.as_str()));
+        args.extend(unmerged.as_deref());
         args.extend(patterns.iter().map(String::as_str));
         let listing = self.git(&args, b"", scratch.path(), None, &call)?;
         let text = std::str::from_utf8(&listing).map_err(|_| Error::Recovery)?;
@@ -229,6 +259,11 @@ impl History {
         } else {
             None
         };
+        if let Some(accepted) = accepted
+            && self.reference(ACCEPTED, scratch.path(), &call)?.as_ref() != Some(accepted)
+        {
+            return Err(Error::Conflict);
+        }
         Ok(ProposalPage { entries, next })
     }
 

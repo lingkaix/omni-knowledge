@@ -40,6 +40,9 @@ An interrupted/conflicting operation retains original, competing and candidate v
 Inspect observes facts without replay; resume/install/publish are explicit operations under fresh current admission.
 The mechanism does not promise atomic multi-file/filesystem/Git publication or immutable behavior against a malicious same-UID directory mover.
 
+Published OKF inspection returns validated subject and supersession fields, normalized Markdown page links, and optional enforcement and review facts for the native corpus projection.
+Current access and cross-page conflict holds remain with the selected read owner.
+
 ## Current Native Owner And Costs
 
 The selected root is bound by no-follow descriptor identity and rechecked; exclusions and child markers are boundaries, including malformed markers.
