@@ -82,6 +82,7 @@ If a requested location is no longer present, report stale evidence instead of h
 
 ## Freshness, Eligibility, And Completeness
 
+A library is governed only when `journal/history.jsonl` exists or a History repository is bound to its library identity, so a scope schema alone leaves it ungoverned.
 For a governed library, select the accepted History revision proven by Storage before reading candidates.
 An unavailable History or missing proof of acceptance returns an error before ranking.
 Read page bytes and the scope schema from that same revision.

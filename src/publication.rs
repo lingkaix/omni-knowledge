@@ -63,22 +63,21 @@ pub struct LocalHistory {
 }
 
 impl LocalHistory {
-    /// Detect a native history selection or an explicit project schema before starting live search.
-    /// The marker is only an opt-in signal. Governed bytes still require accepted History and Storage proof.
+    /// Detect governed search through the publication journal or a History repository for this library.
+    /// A scope schema alone leaves the library in ordinary search.
     pub(crate) fn governs(kb: &KnowledgeBase) -> Result<bool> {
         let library = kb
             .config
             .library_id
             .as_deref()
             .context("selected library identity")?;
-        for marker in [okf::SCHEMA_PATH, "journal/history.jsonl"] {
-            match kb.root.join(marker).symlink_metadata() {
-                Ok(_) => return Ok(true),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
+        match kb.root.join("journal/history.jsonl").symlink_metadata() {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                Ok(repository(kb, library)?.is_some())
             }
+            Err(error) => Err(error.into()),
         }
-        Ok(repository(kb, library)?.is_some())
     }
 
     /// Reuse the selected manifest's current exclusions as a restriction on local query access.

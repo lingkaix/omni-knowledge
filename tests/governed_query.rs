@@ -567,23 +567,45 @@ fn source_refs_require_conformance_exact_pins_and_raw_access() {
     expect(&after, &["pages/page-valid.md"], &[]);
 }
 
+/// Require the same typed unavailable-History refusal through CLI and stdio.
+fn expect_offline(f: &Fixture, history: &str, term: &str) {
+    let cli = f.search(history, term, &[]);
+    let stdio = f.mcp(history, term, 30, false, false);
+    assert!(!cli.status.success(), "{cli:?}");
+    let payload: Value = serde_json::from_slice(&cli.stdout).unwrap();
+    assert_eq!(payload["result"]["type"], "error", "{payload}");
+    assert_eq!(
+        payload["result"]["error"]["code"], "offline",
+        "{history}: {payload}"
+    );
+    assert_eq!(stdio["type"], "error", "{stdio}");
+    assert_eq!(stdio["error"]["code"], "offline", "{history}: {stdio}");
+}
+
+/// A schema-only library remains searchable until publication establishes governed History.
+#[test]
+fn schema_only_library_keeps_ordinary_search_until_publication() {
+    const PAGE: &str = "pages/schema-only.md";
+    const TERM: &str = "schemaonlyretrievalprobe";
+    let f = Fixture::new();
+    fs::create_dir(f.home.join("schema")).unwrap();
+    fs::write(f.home.join(SCHEMA_PATH), SCHEMA).unwrap();
+    fs::write(f.home.join(PAGE), f.page(TERM, json!({}))).unwrap();
+    expect(&f.cli(TERM, &[]), &[PAGE], &[]);
+
+    f.publish(&[
+        (SCHEMA_PATH, SCHEMA),
+        (PAGE, &f.page(&format!("{TERM} published"), json!({}))),
+    ]);
+    assert!(f.home.join("journal/history.jsonl").is_file());
+    expect_offline(&f, "empty-history", TERM);
+}
+
 /// A selected governed library refuses missing History or an unproven accepted head on both faces.
 #[test]
 fn unavailable_history_is_a_typed_query_failure() {
     let f = Fixture::new();
-    let check = |history| {
-        let cli = f.search(history, "needlediamond", &[]);
-        let stdio = f.mcp(history, "needlediamond", 30, false, false);
-        assert!(!cli.status.success(), "{cli:?}");
-        let payload: Value = serde_json::from_slice(&cli.stdout).unwrap();
-        assert_eq!(payload["result"]["type"], "error", "{payload}");
-        assert_eq!(
-            payload["result"]["error"]["code"], "offline",
-            "{history}: {payload}"
-        );
-        assert_eq!(stdio["type"], "error", "{stdio}");
-        assert_eq!(stdio["error"]["code"], "offline", "{history}: {stdio}");
-    };
+    let check = |history| expect_offline(&f, history, "needlediamond");
     f.publish(&[]);
     let journal = f.home.join("journal");
     let stream = journal.join("history.jsonl");
