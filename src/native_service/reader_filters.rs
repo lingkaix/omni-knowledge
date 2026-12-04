@@ -13,6 +13,8 @@ pub struct NativeHit {
     pub path: String,
     pub line: Option<u64>,
     pub text: String,
+    /// Set when the query owner classified the row as an ungoverned source.
+    pub ungoverned: bool,
 }
 
 /// Native grep reply, including the applied limit and coverage.
@@ -38,10 +40,33 @@ pub fn query(
     mode: &str,
     tags: &[String],
 ) -> anyhow::Result<NativeReply> {
+    query_in(root, needle, mode, tags, false)
+}
+
+/// Same owner as [`query`], admitting raw originals and source pointers with the notebook.
+pub fn query_including_sources(
+    root: &Path,
+    needle: &str,
+    mode: &str,
+    tags: &[String],
+) -> anyhow::Result<NativeReply> {
+    query_in(root, needle, mode, tags, true)
+}
+
+fn query_in(
+    root: &Path,
+    needle: &str,
+    mode: &str,
+    tags: &[String],
+    include_sources: bool,
+) -> anyhow::Result<NativeReply> {
     let library = crate::KnowledgeBase::open(root)?;
     let host = crate::mcp_native::NativeQueryHost::open(vec![library], true)?;
-    let request =
+    let mut request =
         crate::mcp_native::legacy_request(&host, needle, mode, tags, SEARCH_LIMIT, false, false)?;
+    if let omni_service::Command::Query { query } = &mut request.command {
+        query.include_sources = include_sources;
+    }
     host.with_query(&request, |reply| {
         if let Some(cause) = reply.error_cause() {
             anyhow::bail!("native query refused: {cause:#}");
@@ -59,6 +84,8 @@ pub fn query(
                     text: evidence
                         .map(|item| item.snippet.clone())
                         .unwrap_or_default(),
+                    ungoverned: file.governance
+                        == Some(omni_service::HitGovernance::UngovernedSource),
                 });
             }
         }
