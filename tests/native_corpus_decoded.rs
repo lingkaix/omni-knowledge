@@ -29,11 +29,10 @@ impl Fixture {
         command
     }
 
-    /// Exercise actual native Refresh and canonical whole-library Query with the selected cache.
-    fn search(&self, word: &str, method: &str, cache: &str) -> SearchResult {
+    /// Exercise cold actual native Refresh and the canonical whole-library Query for each request.
+    fn search(&self, word: &str, method: &str) -> SearchResult {
         let output = self
             .command()
-            .env("OMNI_CACHE_DIR", self.directory.path().join(cache))
             .arg("--root")
             .arg(&self.root)
             .args([
@@ -57,6 +56,10 @@ impl Fixture {
         assert_eq!(
             result.applied.budget.max_memory_bytes.get(),
             512 * 1024 * 1024
+        );
+        assert_eq!(
+            result.applied.budget.max_bytes.get(),
+            2 * 1024 * 1024 * 1024
         );
         assert_eq!(result.groups.len(), 1);
         assert_eq!(result.groups[0].library_id, result.applied.library_ids[0]);
@@ -131,7 +134,7 @@ fn native_corpus_decodes_small_deflate_office_and_refuses_expansion_past_limit()
         ordinary_bytes.len() < 2048,
         "benign control must retain small real compressed input"
     );
-    let found = fixture.search("installeddocxword", "literal", "native-cache");
+    let found = fixture.search("installeddocxword", "literal");
     let group = &found.groups[0];
     assert_eq!(group.coverage.failed.get(), 0);
     assert_eq!(group.files.len(), 1);
@@ -158,14 +161,13 @@ fn native_corpus_decodes_small_deflate_office_and_refuses_expansion_past_limit()
         oversized_bytes.len() < DECODED_LIMIT,
         "refusal must concern expanded XML, not original input size"
     );
-    // A fresh generated cache exercises cold Refresh after adding the second original.
-    let refused = fixture.search("decodedbombword", "literal", "oversized-cache");
+    let refused = fixture.search("decodedbombword", "literal");
     assert!(
         refused.groups[0].files.is_empty(),
         "over-limit XML content must not enter the searchable representation"
     );
     assert_eq!(refused.groups[0].coverage.failed.get(), 1);
-    let metadata = fixture.search("over-decoded", "files", "oversized-cache");
+    let metadata = fixture.search("over-decoded", "files");
     assert_eq!(metadata.groups[0].files.len(), 1);
     assert_eq!(
         metadata.groups[0].files[0].source.path.as_str(),
