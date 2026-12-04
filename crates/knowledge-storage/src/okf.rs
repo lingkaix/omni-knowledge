@@ -215,6 +215,15 @@ pub fn validate(
     report
 }
 
+/// Check the exact bytes of a proposed scope schema with the same rules used for authored pages.
+pub fn validate_scope_schema(library_id: Uuid, schema: &str) -> Report {
+    let mut report = Report::new(library_id);
+    if ScopeSchema::load(Some(schema), &mut report).is_some() && report.errors.is_empty() {
+        report.conformance = Conformance::ScopeSchemaValid;
+    }
+    report
+}
+
 /// Checks the canonical Markdown path shape without accessing the library.
 pub fn is_page_path(path: &str) -> bool {
     path.ends_with(".md")

@@ -5,9 +5,11 @@
 mod auxiliary;
 mod bootstrap;
 mod migration;
+mod snapshot;
 mod tracking;
 pub use auxiliary::{JsonSize, start_resources};
 pub use migration::{MigrationInventory, MigrationItem, MigrationKind};
+pub use snapshot::AcceptedSnapshot;
 pub use tracking::{
     ChangeKind, Checkpoint, EventCursor, Observation, ReconcileOptions, Reconciled, Replay,
     Schedule, Verification,
@@ -21,7 +23,9 @@ use knowledge_core::{
     admission::{Account, Holding},
     jobs::{Claim, Key, Reservation},
 };
-use knowledge_history::{Destination, History, Prepared, Request, State as GitState};
+use knowledge_history::{
+    Change, Confirmation, Destination, History, Prepared, Request, State as GitState,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -237,6 +241,9 @@ struct Intent {
     base: Option<knowledge_history::Oid>,
     /// Exact accepted/proposal destination, not an authority declaration.
     destination: Destination,
+    /// Exact approval tuple for a confirmed integration, absent in ordinary operation receipts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    confirmation: Option<Confirmation>,
     /// Normalized path records, not text bodies.
     entries: Vec<Entry>,
 }
@@ -379,17 +386,22 @@ impl<P: WritePolicy> Store<P> {
             policy,
         })
     }
-    /// Validate current root/policy facts without using a journal or manifest as a grant.
-    fn gate(&self) -> Result<WriteContext, Error> {
+    /// Obtain the trusted current root and scope, including for admitted read-only callers.
+    fn context(&self) -> Result<WriteContext, Error> {
         native::bound(&self.path, &self.root)?;
         let c = self.policy.current()?;
-        if !c.writable
-            || c.library_id != self.library
-            || !matches!(c.text_root.as_str(), "pages" | "wiki")
-        {
+        if c.library_id != self.library || !matches!(c.text_root.as_str(), "pages" | "wiki") {
             return Err(Error::Context);
         }
         Ok(c)
+    }
+    /// Validate current native write admission before every durable effect.
+    fn gate(&self) -> Result<WriteContext, Error> {
+        let context = self.context()?;
+        if !context.writable {
+            return Err(Error::Context);
+        }
+        Ok(context)
     }
     /// Recheck the exact current native context; a changed revision/scope never inherits old approval.
     fn live(&self, context: &WriteContext) -> Result<(), Error> {
@@ -411,7 +423,12 @@ impl<P: WritePolicy> Store<P> {
             || path.starts_with("sources/")
             || matches!(
                 path,
-                "omni-knowledge.json" | "AGENTS.md" | "schema.yaml" | "index.md" | "log.md"
+                "omni-knowledge.json"
+                    | "AGENTS.md"
+                    | "schema.yaml"
+                    | okf::SCHEMA_PATH
+                    | "index.md"
+                    | "log.md"
             );
         if !authored && !(c.raw_original_writes && path.starts_with("raw/")) {
             return Err(Error::Context);
@@ -467,6 +484,25 @@ impl<P: WritePolicy> Store<P> {
         let v = work.observe(&self.root, path)?;
         self.live(&c)?;
         Ok(v)
+    }
+    /// Check a current selected path and its existing ancestors without reading mutable content.
+    /// The native caller holds the claim and applies any further read or write permission separately.
+    pub fn check_path(&self, path: &str, scope: &Scope<'_>) -> Result<(), Error> {
+        let work = self.work(scope)?;
+        let context = self.context()?;
+        self.check_path_context(path, &context)?;
+        if self.context()? != context {
+            return Err(Error::Context);
+        }
+        work.check()
+    }
+    /// A missing live ancestor cannot grant outside-scope access or revoke accepted immutable bytes.
+    fn check_path_context(&self, path: &str, context: &WriteContext) -> Result<(), Error> {
+        self.selected(path, context)?;
+        match native::parent(&self.root, path, false) {
+            Ok(_) | Err(Error::Missing) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
     /// Execute a NEW admitted operation in prepare/install/publish order; duplicates only inspect.
     /// After possible home effects, failures require explicit inspection, never blind rollback/replay.
@@ -595,7 +631,7 @@ impl<P: WritePolicy> Store<P> {
                 digest: change.text.as_ref().map(|t| hash(t.as_bytes())),
             });
         }
-        let fingerprint = fingerprint(request, &entries, &changes)?;
+        let fingerprint = fingerprint(request, &entries, &changes, None)?;
         let intent = Intent {
             format_version: 1,
             operation_id: request.operation_id.clone(),
@@ -607,6 +643,7 @@ impl<P: WritePolicy> Store<P> {
             proposal: matches!(request.destination, Destination::Proposal { .. }),
             base: request.base.clone(),
             destination: request.destination.clone(),
+            confirmation: None,
             entries,
         };
         self.admit_intent(&intent, &c, &work)?;
@@ -638,59 +675,229 @@ impl<P: WritePolicy> Store<P> {
             }
         }
         self.admit_intent(&intent, &c, &work)?;
-        let dir = native::new_child(&lane.recovery, &op)?.ok_or(Error::Conflict)?;
+        self.retain_prepared(&lane, &op, &intent, &changes, &c, &work, || {
+            Ok(history.prepare(request, scope.claim)?)
+        })
+    }
+
+    /// Retain the exact curator-confirmed History operation, install its delta and finish the journal.
+    /// The approved tuple supplies the immutable Git data. Current home bytes must still match its base.
+    /// A duplicate can finish a proven unstarted or fully installed operation with the same tuple.
+    /// Partial or contradictory effects require explicit recovery.
+    pub fn apply_confirmation(
+        &self,
+        history: &History,
+        operation: &str,
+        confirmation: &Confirmation,
+        scope: &Scope<'_>,
+    ) -> Result<Inspection, Error> {
+        let work = self.work(scope)?;
+        work.check()?;
+        let context = self.gate()?;
+        history.check_home(&self.path)?;
+        history.check_confirmation_context()?;
+        let lane = self.checked_lane(&context, &work)?;
+        let op = hash(operation.as_bytes());
+        let phase = match native::directory(&lane.recovery, &op) {
+            Ok(dir) => {
+                let old: Intent = work.control(&dir, "intent.json")?;
+                if old.confirmation.as_ref() != Some(confirmation) {
+                    return Err(Error::Conflict);
+                }
+                let inspection =
+                    self.inspect_in_lane(history, operation, scope, &lane, &context, &work)?;
+                match (inspection.phase, &inspection.git) {
+                    (Phase::Prepared, Some(GitState::Prepared(_))) => Phase::Prepared,
+                    (
+                        Phase::FilesInstalled,
+                        Some(
+                            GitState::Prepared(_) | GitState::Published(_) | GitState::Unchanged(_),
+                        ),
+                    ) => Phase::FilesInstalled,
+                    _ => return Ok(inspection),
+                }
+            }
+            Err(Error::Missing) => {
+                let prepared = prepare_confirmation(history, operation, confirmation, scope.claim)?;
+                let (request, entries) = self.confirmed_changes(
+                    history,
+                    confirmation,
+                    &prepared,
+                    scope,
+                    &context,
+                    &work,
+                )?;
+                let fingerprint =
+                    fingerprint(&request, &entries, &request.changes, Some(confirmation))?;
+                let intent = Intent {
+                    format_version: 1,
+                    operation_id: operation.to_owned(),
+                    writer_id: self.writer.clone(),
+                    root: native::identity(&self.root)?,
+                    library_id: self.library.clone(),
+                    revision: context.revision,
+                    fingerprint,
+                    proposal: false,
+                    base: request.base.clone(),
+                    destination: Destination::Accepted,
+                    confirmation: Some(confirmation.clone()),
+                    entries,
+                };
+                let changes: Vec<_> = request.changes.iter().collect();
+                self.retain_prepared(&lane, &op, &intent, &changes, &context, &work, || {
+                    Ok(prepared)
+                })?;
+                Phase::Prepared
+            }
+            Err(error) => return Err(error),
+        };
+        drop(work);
+
+        // Keep the same home lock from staging through Git publication.
+        if phase == Phase::Prepared {
+            let work = self.work(scope)?;
+            self.install_in_lane(history, operation, scope, &lane, &context, &work)?;
+        }
+        let work = self.work(scope)?;
+        self.publish_in_lane(history, operation, scope, &lane, &context, &work)
+    }
+
+    /// Derive the exact bounded candidate delta and capture native witnesses matching the approved base.
+    fn confirmed_changes(
+        &self,
+        history: &History,
+        confirmation: &Confirmation,
+        prepared: &Prepared,
+        scope: &Scope<'_>,
+        context: &WriteContext,
+        work: &Work<'_>,
+    ) -> Result<(Request, Vec<Entry>), Error> {
+        let mut changes = Vec::new();
+        let mut entries = Vec::new();
+        let mut total = 0u64;
+        let mut metadata = 4096u64;
+        if prepared.affected_paths.len() as u64
+            > work.control_limit().saturating_sub(metadata) / 1024
+        {
+            return Err(Error::Budget);
+        }
+        let mut paths: Vec<_> = prepared.affected_paths.iter().collect();
+        paths.sort_unstable();
+        for path in paths {
+            work.check()?;
+            self.selected(path, context)?;
+            metadata = metadata
+                .checked_add(path.len() as u64 * 8 + 1024)
+                .ok_or(Error::Budget)?;
+            if metadata > work.control_limit() {
+                return Err(Error::Budget);
+            }
+            let base = history
+                .read_optional_text(&confirmation.base, path, scope.claim)?
+                .map(|text| hash(text.as_bytes()));
+            let version = work.observe(&self.root, path)?;
+            if version.as_ref().map(|v| &v.digest) != base.as_ref() {
+                return Err(Error::Conflict);
+            }
+            let text = history.read_optional_text(&confirmation.candidate, path, scope.claim)?;
+            if path == "omni-knowledge.json" && text.is_none() {
+                return Err(Error::Context);
+            }
+            total = total
+                .checked_add(text.as_ref().map_or(0, |text| text.len() as u64))
+                .ok_or(Error::Budget)?;
+            if total > work.bytes / 2 || total + metadata > work.memory.saturating_sub(32768) / 2 {
+                return Err(Error::Budget);
+            }
+            entries.push(Entry {
+                expected: Expected {
+                    path: path.clone(),
+                    version,
+                },
+                digest: text.as_ref().map(|text| hash(text.as_bytes())),
+            });
+            changes.push(Change {
+                path: path.clone(),
+                text,
+            });
+        }
+        Ok((
+            Request {
+                operation_id: prepared.operation_id.clone(),
+                base: Some(confirmation.base.clone()),
+                destination: Destination::Accepted,
+                changes,
+            },
+            entries,
+        ))
+    }
+
+    /// Stage one normalized recipe and exact candidate using the existing visible journal and recovery lane.
+    #[allow(clippy::too_many_arguments)]
+    fn retain_prepared(
+        &self,
+        lane: &Lane,
+        op: &str,
+        intent: &Intent,
+        changes: &[&Change],
+        c: &WriteContext,
+        work: &Work<'_>,
+        prepare: impl FnOnce() -> Result<Prepared, Error>,
+    ) -> Result<Inspection, Error> {
+        self.admit_intent(intent, c, work)?;
+        let dir = native::new_child(&lane.recovery, op)?.ok_or(Error::Conflict)?;
         let mut journal =
             journal::Journal::open(&lane.journal, &self.writer, work.control_limit())?;
-        self.admit_intent(&intent, &c, &work)?;
+        self.admit_intent(intent, c, work)?;
         let begin = journal.append_checked(
             &intent.operation_id,
             &intent.fingerprint,
             None,
             "intent",
             || {
-                self.live(&c)?;
+                self.live(c)?;
                 work.check()
             },
         )?;
-        self.admit_intent(&intent, &c, &work)?;
-        native::control_new_checked(&dir, "intent.json", &intent, || {
-            self.live(&c)?;
+        self.admit_intent(intent, c, work)?;
+        native::control_new_checked(&dir, "intent.json", intent, || {
+            self.live(c)?;
             work.check()
         })?;
-        self.admit_intent(&intent, &c, &work)?;
+        self.admit_intent(intent, c, work)?;
         native::control_new_checked(&dir, "begin.json", &begin, || {
-            self.live(&c)?;
+            self.live(c)?;
             work.check()
         })?;
-        self.live(&c)?;
+        self.live(c)?;
         work.check()?;
-        let prepared = history.prepare(request, scope.claim)?;
-        self.admit_intent(&intent, &c, &work)?;
+        let prepared = prepare()?;
+        self.admit_intent(intent, c, work)?;
         native::control_new_checked(&dir, "prepared.json", &prepared, || {
-            self.live(&c)?;
+            self.live(c)?;
             work.check()
         })?;
         for (n, change) in changes.iter().enumerate() {
-            self.admit_intent(&intent, &c, &work)?;
+            self.admit_intent(intent, c, work)?;
             if let Some(text) = &change.text {
                 native::create_checked(&dir, &format!("new-{n}"), text.as_bytes(), || {
-                    self.live(&c)?;
+                    self.live(c)?;
                     work.check()
                 })?;
             }
         }
-        self.admit_intent(&intent, &c, &work)?;
+        self.admit_intent(intent, c, work)?;
         journal.append_checked(
             &intent.operation_id,
             &intent.fingerprint,
             prepared.candidate.as_ref().map(|o| o.as_str()),
             "prepared",
             || {
-                self.live(&c)?;
+                self.live(c)?;
                 work.check()
             },
         )?;
-        self.live(&c)?;
+        self.live(c)?;
         Ok(Inspection {
             newly_prepared: true,
             phase: Phase::Prepared,
@@ -712,22 +919,35 @@ impl<P: WritePolicy> Store<P> {
         let c = self.gate()?;
         work.check()?;
         let lane = self.existing_lane()?;
+        self.install_in_lane(history, operation, scope, &lane, &c, &work)
+    }
+
+    /// Run the install phase under the current operation's home writer lane.
+    fn install_in_lane(
+        &self,
+        history: &History,
+        operation: &str,
+        scope: &Scope<'_>,
+        lane: &Lane,
+        c: &WriteContext,
+        work: &Work<'_>,
+    ) -> Result<Inspection, Error> {
         let dir = native::directory(&lane.recovery, &hash(operation.as_bytes()))?;
         let intent: Intent = work.control(&dir, "intent.json")?;
         self.intent(&intent, operation)?;
-        self.begin(&lane, &dir, &intent, &work)?;
+        self.begin(lane, &dir, &intent, work)?;
         if intent.proposal {
             return Err(Error::Context);
         }
-        self.admit_intent(&intent, &c, &work)?;
-        let prepared = self.verify_prepared(history, &dir, &intent, scope, &work, &c)?;
+        self.admit_intent(&intent, c, work)?;
+        let prepared = self.verify_prepared(history, &dir, &intent, scope, work, c)?;
         let mut journal =
             journal::Journal::open(&lane.journal, &self.writer, work.control_limit())?;
         for (n, entry) in intent.entries.iter().enumerate() {
             work.check()?;
-            self.live(&c)?;
+            self.live(c)?;
             let path = &entry.expected.path;
-            self.selected(path, &c)?;
+            self.selected(path, c)?;
             let current = work.observe(&self.root, path)?;
             let old = native::regular(&dir, &format!("old-{n}"))?
                 .map(|f| work.version(f))
@@ -761,16 +981,16 @@ impl<P: WritePolicy> Store<P> {
             if !displaced && current != entry.expected.version {
                 return Err(Error::Conflict);
             }
-            self.admit_intent(&intent, &c, &work)?;
+            self.admit_intent(&intent, c, work)?;
             let (parent, name) = native::parent(&self.root, path, true)?;
-            self.admit_intent(&intent, &c, &work)?;
+            self.admit_intent(&intent, c, work)?;
             journal.append_checked(
                 operation,
                 &intent.fingerprint,
                 prepared.candidate.as_ref().map(|o| o.as_str()),
                 "installing",
                 || {
-                    self.live(&c)?;
+                    self.live(c)?;
                     work.check()
                 },
             )?;
@@ -778,8 +998,8 @@ impl<P: WritePolicy> Store<P> {
             if !displaced && work.observe(&self.root, path)? != entry.expected.version {
                 return Err(Error::Conflict);
             }
-            self.admit_intent(&intent, &c, &work)?;
-            self.parent_live(path, &parent, &name, &work)?;
+            self.admit_intent(&intent, c, work)?;
+            self.parent_live(path, &parent, &name, work)?;
             if !displaced && let Some(expected) = &entry.expected.version {
                 native::displace(&parent, &name, &dir, &format!("old-{n}"))?;
                 let old = work
@@ -788,7 +1008,7 @@ impl<P: WritePolicy> Store<P> {
                     return Err(Error::Conflict);
                 }
             }
-            self.live(&c)?;
+            self.live(c)?;
             if entry.digest.is_some() {
                 native::install_evidence(
                     &dir,
@@ -798,32 +1018,32 @@ impl<P: WritePolicy> Store<P> {
                     staged.as_ref().ok_or(Error::Recovery)?,
                     work.bytes,
                     || {
-                        self.live(&c)?;
-                        self.parent_live(path, &parent, &name, &work)
+                        self.live(c)?;
+                        self.parent_live(path, &parent, &name, work)
                     },
                 )?;
             }
         }
-        self.live(&c)?;
-        if !self.matches(&intent, &work)? {
+        self.live(c)?;
+        if !self.matches(&intent, work)? {
             return Err(Error::Indeterminate);
         }
-        self.admit_intent(&intent, &c, &work)?;
+        self.admit_intent(&intent, c, work)?;
         if native::regular(&dir, "installed")?.is_none() {
-            self.admit_intent(&intent, &c, &work)?;
+            self.admit_intent(&intent, c, work)?;
             native::create_checked(&dir, "installed", b"1\n", || {
-                self.live(&c)?;
+                self.live(c)?;
                 work.check()
             })?;
         }
-        self.admit_intent(&intent, &c, &work)?;
+        self.admit_intent(&intent, c, work)?;
         journal.append_checked(
             operation,
             &intent.fingerprint,
             prepared.candidate.as_ref().map(|o| o.as_str()),
             "files_installed",
             || {
-                self.live(&c)?;
+                self.live(c)?;
                 work.check()
             },
         )?;
@@ -847,20 +1067,33 @@ impl<P: WritePolicy> Store<P> {
         let c = self.gate()?;
         work.check()?;
         let lane = self.existing_lane()?;
+        self.publish_in_lane(history, operation, scope, &lane, &c, &work)
+    }
+
+    /// Run the publish phase under the current operation's home writer lane.
+    fn publish_in_lane(
+        &self,
+        history: &History,
+        operation: &str,
+        scope: &Scope<'_>,
+        lane: &Lane,
+        c: &WriteContext,
+        work: &Work<'_>,
+    ) -> Result<Inspection, Error> {
         let dir = native::directory(&lane.recovery, &hash(operation.as_bytes()))?;
         let intent: Intent = work.control(&dir, "intent.json")?;
         self.intent(&intent, operation)?;
-        self.admit_intent(&intent, &c, &work)?;
-        self.begin(&lane, &dir, &intent, &work)?;
-        let prepared = self.verify_prepared(history, &dir, &intent, scope, &work, &c)?;
+        self.admit_intent(&intent, c, work)?;
+        self.begin(lane, &dir, &intent, work)?;
+        let prepared = self.verify_prepared(history, &dir, &intent, scope, work, c)?;
         if !intent.proposal
-            && (native::regular(&dir, "installed")?.is_none() || !self.matches(&intent, &work)?)
+            && (native::regular(&dir, "installed")?.is_none() || !self.matches(&intent, work)?)
         {
             return Err(Error::Conflict);
         }
-        self.admit_intent(&intent, &c, &work)?;
+        self.admit_intent(&intent, c, work)?;
         let git = history.publish(operation, scope.claim)?;
-        self.admit_intent(&intent, &c, &work)?;
+        self.admit_intent(&intent, c, work)?;
         let mut journal =
             journal::Journal::open(&lane.journal, &self.writer, work.control_limit())?;
         if !matches!(git, GitState::Published(_) | GitState::Unchanged(_)) {
@@ -873,14 +1106,14 @@ impl<P: WritePolicy> Store<P> {
             });
         }
         if intent.proposal {
-            self.admit_intent(&intent, &c, &work)?;
+            self.admit_intent(&intent, c, work)?;
             journal.append_checked(
                 operation,
                 &intent.fingerprint,
                 prepared.candidate.as_ref().map(|o| o.as_str()),
                 "proposal",
                 || {
-                    self.live(&c)?;
+                    self.live(c)?;
                     work.check()
                 },
             )?;
@@ -892,24 +1125,24 @@ impl<P: WritePolicy> Store<P> {
                 git: Some(git),
             });
         }
-        if !self.matches(&intent, &work)? || history.head(scope.claim)? != prepared.candidate {
+        if !self.matches(&intent, work)? || history.head(scope.claim)? != prepared.candidate {
             return Err(Error::Indeterminate);
         }
-        self.admit_intent(&intent, &c, &work)?;
+        self.admit_intent(&intent, c, work)?;
         let proof = journal.append_checked(
             operation,
             &intent.fingerprint,
             prepared.candidate.as_ref().map(|o| o.as_str()),
             "saved_local",
             || {
-                self.live(&c)?;
+                self.live(c)?;
                 work.check()
             },
         )?;
         if native::regular(&dir, "saved.json")?.is_none() {
-            self.admit_intent(&intent, &c, &work)?;
+            self.admit_intent(&intent, c, work)?;
             native::control_new_checked(&dir, "saved.json", &proof, || {
-                self.live(&c)?;
+                self.live(c)?;
                 work.check()
             })?;
         }
@@ -932,16 +1165,35 @@ impl<P: WritePolicy> Store<P> {
         work.check()?;
         let c = self.gate()?;
         let lane = self.existing_lane()?;
+        self.inspect_in_lane(history, operation, scope, &lane, &c, &work)
+    }
+
+    /// Run the inspect phase under the current operation's home writer lane.
+    fn inspect_in_lane(
+        &self,
+        history: &History,
+        operation: &str,
+        scope: &Scope<'_>,
+        lane: &Lane,
+        c: &WriteContext,
+        work: &Work<'_>,
+    ) -> Result<Inspection, Error> {
         let dir = native::directory(&lane.recovery, &hash(operation.as_bytes()))?;
         let intent: Intent = work.control(&dir, "intent.json")?;
         self.intent(&intent, operation)?;
-        self.begin(&lane, &dir, &intent, &work)?;
+        self.begin(lane, &dir, &intent, work)?;
         for e in &intent.entries {
-            self.selected(&e.expected.path, &c)?;
+            self.selected(&e.expected.path, c)?;
         }
-        let _request = self.restored_request(&dir, &intent, &work)?;
+        let _request = self.restored_request(&dir, &intent, work)?;
         let prepared: Prepared = work.control(&dir, "prepared.json")?;
-        let git = history.inspect(operation, scope.claim)?;
+        let git = if let Some(confirmation) = &intent.confirmation {
+            history
+                .inspect_confirmation(operation, confirmation, scope.claim)?
+                .ok_or(Error::Recovery)?
+        } else {
+            history.inspect(operation, scope.claim)?
+        };
         let actual = match &git {
             GitState::Prepared(p)
             | GitState::Published(p)
@@ -952,19 +1204,12 @@ impl<P: WritePolicy> Store<P> {
         if actual != &prepared {
             return Err(Error::Recovery);
         }
-        let current_matches = match self.matches(&intent, &work) {
+        let current_matches = match self.matches(&intent, work) {
             Ok(matches) => matches,
             Err(Error::Io | Error::Missing | Error::Unsupported | Error::Conflict) => false,
             Err(e) => return Err(e),
         };
-        let phase = if native::regular(&dir, "saved.json")?.is_some() {
-            let proof: journal::Proof = work.control(&dir, "saved.json")?;
-            let mut journal =
-                journal::Journal::read(&lane.journal, &proof.writer, work.control_limit())?;
-            journal.verify(&proof, operation, &intent.fingerprint, "saved_local")?;
-            if let Some(issue) = journal.issue() {
-                return Err(issue);
-            }
+        let phase = if self.saved_proof(lane, &dir, &intent, &prepared, work)? {
             if !matches!(git, GitState::Published(_) | GitState::Unchanged(_)) {
                 Phase::Indeterminate
             } else {
@@ -978,13 +1223,13 @@ impl<P: WritePolicy> Store<P> {
         } else if matches!(git, GitState::Conflict(_)) {
             Phase::Conflict
         } else if matches!(git, GitState::Indeterminate(_))
-            || self.progressed(&dir, &intent, &work)?
+            || self.progressed(&dir, &intent, work)?
         {
             Phase::Indeterminate
         } else {
             Phase::Prepared
         };
-        self.live(&c)?;
+        self.live(c)?;
         Ok(Inspection {
             newly_prepared: false,
             phase,
@@ -992,6 +1237,32 @@ impl<P: WritePolicy> Store<P> {
             prepared: Some(prepared),
             git: Some(git),
         })
+    }
+    /// Bind the synchronized saved record to the exact retained operation and Git candidate.
+    fn saved_proof(
+        &self,
+        lane: &Lane,
+        dir: &File,
+        intent: &Intent,
+        prepared: &Prepared,
+        work: &Work<'_>,
+    ) -> Result<bool, Error> {
+        if native::regular(dir, "saved.json")?.is_none() {
+            return Ok(false);
+        }
+        let proof: journal::Proof = work.control(dir, "saved.json")?;
+        let mut journal =
+            journal::Journal::read(&lane.journal, &proof.writer, work.control_limit())?;
+        journal.verify_saved(
+            &proof,
+            &intent.operation_id,
+            &intent.fingerprint,
+            prepared
+                .candidate
+                .as_ref()
+                .map(|candidate| candidate.as_str()),
+        )?;
+        Ok(true)
     }
     /// Reconstruct only bounded staged bytes and ask the actual Git owner to validate its immutable intent.
     /// A forged recovery entry cannot authorize a different deletion/body or manufacture matching Git facts.
@@ -1007,15 +1278,61 @@ impl<P: WritePolicy> Store<P> {
         let stored: Prepared = work.control(dir, "prepared.json")?;
         let request = self.restored_request(dir, intent, work)?;
         self.admit_intent(intent, context, work)?;
-        let actual = history.prepare(&request, scope.claim)?;
+        let actual = if let Some(confirmation) = &intent.confirmation {
+            history.check_home(&self.path)?;
+            let prepared = match history
+                .inspect_confirmation(&intent.operation_id, confirmation, scope.claim)?
+                .ok_or(Error::Recovery)?
+            {
+                GitState::Prepared(prepared)
+                | GitState::Published(prepared)
+                | GitState::Unchanged(prepared) => prepared,
+                GitState::Conflict(_) => return Err(Error::Conflict),
+                GitState::Indeterminate(_) => return Err(Error::Indeterminate),
+            };
+            let mut affected_paths: Vec<_> = prepared.affected_paths.iter().collect();
+            affected_paths.sort_unstable();
+            if !affected_paths
+                .into_iter()
+                .eq(intent.entries.iter().map(|entry| &entry.expected.path))
+            {
+                return Err(Error::Recovery);
+            }
+            // The confirmation fingerprint in History does not contain Storage's staged file digests.
+            // Rebind both sides to the actual immutable trees before any recovery effect.
+            for entry in &intent.entries {
+                work.check()?;
+                let path = &entry.expected.path;
+                let old = history
+                    .read_optional_text(&confirmation.base, path, scope.claim)?
+                    .map(|text| hash(text.as_bytes()));
+                let new = history
+                    .read_optional_text(&confirmation.candidate, path, scope.claim)?
+                    .map(|text| hash(text.as_bytes()));
+                if old.as_ref()
+                    != entry
+                        .expected
+                        .version
+                        .as_ref()
+                        .map(|version| &version.digest)
+                    || new != entry.digest
+                {
+                    return Err(Error::Recovery);
+                }
+            }
+            prepared
+        } else {
+            let prepared = history.prepare(&request, scope.claim)?;
+            match history.inspect(&intent.operation_id, scope.claim)? {
+                GitState::Conflict(_) => return Err(Error::Conflict),
+                GitState::Indeterminate(_) => return Err(Error::Indeterminate),
+                _ => {}
+            }
+            prepared
+        };
         self.admit_intent(intent, context, work)?;
         if actual != stored {
             return Err(Error::Recovery);
-        }
-        match history.inspect(&intent.operation_id, scope.claim)? {
-            GitState::Conflict(_) => return Err(Error::Conflict),
-            GitState::Indeterminate(_) => return Err(Error::Indeterminate),
-            _ => {}
         }
         Ok(actual)
     }
@@ -1084,7 +1401,13 @@ impl<P: WritePolicy> Store<P> {
             destination: intent.destination.clone(),
             changes,
         };
-        if fingerprint(&request, &intent.entries, &request.changes)? != intent.fingerprint {
+        if fingerprint(
+            &request,
+            &intent.entries,
+            &request.changes,
+            intent.confirmation.as_ref(),
+        )? != intent.fingerprint
+        {
             return Err(Error::Recovery);
         }
         Ok(request)
@@ -1132,6 +1455,11 @@ impl<P: WritePolicy> Store<P> {
             || !component(&intent.writer_id)
             || intent.library_id != self.library
             || intent.root != native::identity(&self.root)?
+            || intent.confirmation.as_ref().is_some_and(|confirmation| {
+                intent.proposal
+                    || intent.destination != Destination::Accepted
+                    || intent.base.as_ref() != Some(&confirmation.base)
+            })
         {
             return Err(Error::Recovery);
         }
@@ -1181,6 +1509,20 @@ impl<P: WritePolicy> Store<P> {
         Ok(true)
     }
 }
+/// Map an actual stale History tuple to the corresponding Storage conflict.
+fn prepare_confirmation(
+    history: &History,
+    operation: &str,
+    confirmation: &Confirmation,
+    claim: &Claim,
+) -> Result<Prepared, Error> {
+    match history.prepare_confirmation(operation, confirmation, claim) {
+        Ok(prepared) => Ok(prepared),
+        Err(knowledge_history::Error::Conflict) => Err(Error::Conflict),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Preserve full byte/version evidence across rename's expected ctime change; body drift still refuses.
 fn same_displaced(a: &Version, b: &Version) -> bool {
     a.device == b.device
@@ -1209,12 +1551,16 @@ fn fingerprint(
     request: &Request,
     entries: &[Entry],
     changes: &impl Serialize,
+    confirmation: Option<&Confirmation>,
 ) -> Result<String, Error> {
     let mut sink = HashWriter(Sha256::new());
-    serde_json::to_writer(
-        &mut sink,
-        &(&request.base, &request.destination, &changes, entries),
-    )
+    match confirmation {
+        Some(confirmation) => serde_json::to_writer(&mut sink, &(confirmation, changes, entries)),
+        None => serde_json::to_writer(
+            &mut sink,
+            &(&request.base, &request.destination, changes, entries),
+        ),
+    }
     .map_err(|_| Error::Invalid)?;
     Ok(format!("{:x}", sink.0.finalize()))
 }

@@ -1,0 +1,734 @@
+//! Local owner selection for proposal commands and revision-bound readers.
+
+use crate::{KnowledgeBase, admitted};
+use anyhow::{Context, Result, bail, ensure};
+use knowledge_core::{
+    admission::{Account, Decision, Origin},
+    backend::Budget,
+    data::ContentDigest,
+    jobs::{Claim, Key, Outcome, Priority, Reservation, Submission},
+    manifest::{ManifestDocument, ManifestLimits, ManifestState, TextRoot},
+};
+use knowledge_history::{
+    Change, Comparison, Confirmation, Destination, ExistingRepository, GitPlacement, History, Mode,
+    Oid, OwnerContext, Request, State,
+};
+use knowledge_storage::{
+    AcceptedSnapshot, Error, Phase, Scope, Store, WriteContext, WritePolicy, okf,
+};
+use rustix::fs::{Mode as FsMode, OFlags, open, openat};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File},
+    io::{self, IsTerminal, Read, Write},
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+const MARKER: &str = "omni-knowledge.json";
+const MARKER_LIMIT: usize = 64 * 1024;
+const CANDIDATE_LIMIT: usize = 512 * 1024;
+const STORAGE_SCRATCH: u64 = 16 * 1024 * 1024;
+
+/// Current local authority for the held home. Portable exposure cannot activate a listener or grant access.
+pub struct LocalHistoryPolicy {
+    root: File,
+    marker: ContentDigest,
+    context: WriteContext,
+}
+
+impl WritePolicy for LocalHistoryPolicy {
+    /// Require the same native manifest bytes and scope selected before this operation.
+    fn current(&self) -> Result<WriteContext, Error> {
+        if marker_digest(&read_marker(&self.root).map_err(|_| Error::Context)?) != self.marker {
+            return Err(Error::Context);
+        }
+        let mut context = self.context.clone();
+        context.writable &= self.root.metadata().map_err(|_| Error::Context)?.uid()
+            == rustix::process::geteuid().as_raw();
+        Ok(context)
+    }
+}
+
+/// Actual configured owner-local History/Storage handles for one native library.
+/// Read consumers admit their own current session and use the existing Core claim.
+pub struct LocalHistory {
+    history: History,
+    store: Store<LocalHistoryPolicy>,
+}
+
+impl LocalHistory {
+    /// Open the configured local history for a selected version-2 library.
+    /// Returns None when there is no configured history for the selected library.
+    pub fn open(kb: &KnowledgeBase, claim: &Claim) -> Result<Option<Self>> {
+        let policy = select_policy(kb)?;
+        let Some(repo) = repository(kb, &policy.context.library_id)? else {
+            return Ok(None);
+        };
+        Self::from_selected(kb, policy, &repo, None, claim).map(Some)
+    }
+
+    /// Pin and verify the currently accepted publication for use by Query or a page reader.
+    /// Use the returned handle and its immutable bodies within this claim's lifetime.
+    pub fn accepted_snapshot<'a>(
+        &'a self,
+        scope: &'a Scope<'a>,
+    ) -> Result<Option<AcceptedSnapshot<'a, LocalHistoryPolicy>>> {
+        Ok(self.store.accepted_snapshot(&self.history, scope)?)
+    }
+
+    /// Compose the same configured Git owner with the held native Storage root.
+    fn from_selected(
+        kb: &KnowledgeBase,
+        policy: LocalHistoryPolicy,
+        repo: &Path,
+        agent: Option<(&str, &str, &str)>,
+        claim: &Claim,
+    ) -> Result<Self> {
+        if !repo.join("omni-state/binding.json").try_exists()? {
+            bail!("local History repository is not bound; run omni history-bind");
+        }
+        let history =
+            History::open_configured(repo, &kb.root, &policy.context.text_root, agent, claim)?;
+        let root = policy.root.try_clone()?;
+        let library = policy.context.library_id.clone();
+        let store = Store::from_selected_directory(&kb.root, root, &library, "history", policy)?;
+        Ok(Self { history, store })
+    }
+
+    /// Draft a single text replacement over the exact current accepted base.
+    /// Validation uses the candidate bytes and immutable schema and link targets from that base.
+    fn draft(&self, draft: Draft<'_>, scope: &Scope<'_>) -> Result<knowledge_history::Prepared> {
+        self.store.check_path(draft.path, scope)?;
+        if self.history.head(scope.claim)?.as_ref() != Some(&draft.base) {
+            return Err(Error::Conflict.into());
+        }
+        let file = File::from(open(
+            draft.file,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            FsMode::empty(),
+        )?);
+        ensure!(
+            file.metadata()?.is_file(),
+            "candidate must be a regular file"
+        );
+        let mut text = String::new();
+        file.take(CANDIDATE_LIMIT as u64 + 1)
+            .read_to_string(&mut text)?;
+        ensure!(
+            text.len() <= CANDIDATE_LIMIT,
+            "candidate exceeds the local History limit"
+        );
+        self.validate_draft(draft.path, &text, &draft.base, scope)?;
+        let prepared = self.history.prepare(
+            &Request {
+                operation_id: draft.operation.to_owned(),
+                base: Some(draft.base),
+                destination: Destination::Proposal {
+                    proposal_id: draft.proposal.to_owned(),
+                },
+                changes: vec![Change {
+                    path: draft.path.to_owned(),
+                    text: Some(text),
+                }],
+            },
+            scope.claim,
+        )?;
+        self.store.check_path(draft.path, scope)?;
+        match self.history.publish(draft.operation, scope.claim)? {
+            State::Published(published) | State::Unchanged(published) if published == prepared => {
+                Ok(published)
+            }
+            State::Conflict(_) => Err(Error::Conflict.into()),
+            _ => Err(Error::Indeterminate.into()),
+        }
+    }
+
+    /// Apply the existing OKF authoring validator to the exact candidate and selected Git base.
+    fn validate_draft(&self, path: &str, text: &str, base: &Oid, scope: &Scope<'_>) -> Result<()> {
+        let library = Uuid::parse_str(scope.key.library)?;
+        let report = if path == okf::SCHEMA_PATH {
+            okf::validate_scope_schema(library, text)
+        } else {
+            let page = path
+                .strip_prefix("pages/")
+                .filter(|path| okf::is_page_path(path))
+                .context("proposal path must name an OKF page or scope schema")?;
+            let schema = self
+                .history
+                .read_optional_text(base, okf::SCHEMA_PATH, scope.claim)?;
+            if schema.is_some() {
+                self.store.check_path(okf::SCHEMA_PATH, scope)?;
+            }
+            okf::validate(
+                library,
+                page,
+                text,
+                schema.as_deref(),
+                okf::Check::Authoring,
+                |target| {
+                    let target = format!("pages/{target}");
+                    self.store.check_path(&target, scope).is_ok()
+                        && (target == path
+                            || self
+                                .history
+                                .read_optional_text(base, &target, scope.claim)
+                                .is_ok_and(|body| body.is_some()))
+                },
+            )
+        };
+        ensure!(
+            report.conformance != okf::Conformance::Invalid,
+            "candidate failed OKF authoring checks: {}",
+            serde_json::to_string(&report.errors)?
+        );
+        Ok(())
+    }
+
+    /// Resolve the exact approval patch for a fresh publication or the original tuple for a retry.
+    fn confirmation_patch(
+        &self,
+        operation: &str,
+        confirmation: &Confirmation,
+        scope: &Scope<'_>,
+    ) -> Result<Comparison> {
+        let comparison =
+            match self
+                .history
+                .inspect_confirmation(operation, confirmation, scope.claim)
+            {
+                Ok(Some(State::Conflict(_))) => return Err(Error::Conflict.into()),
+                Ok(Some(State::Indeterminate(_))) => return Err(Error::Indeterminate.into()),
+                Ok(Some(_)) => self.history.compare(
+                    Some(&confirmation.base),
+                    &confirmation.candidate,
+                    scope.claim,
+                )?,
+                Ok(None) => {
+                    let diff = self
+                        .history
+                        .proposal_diff(&confirmation.proposal_id, scope.claim)?;
+                    if diff.expected_base.as_ref() != Some(&confirmation.base)
+                        || diff.proposal.candidate != confirmation.candidate
+                    {
+                        return Err(Error::Conflict.into());
+                    }
+                    diff.comparison
+                }
+                Err(error) => return Err(error.into()),
+            };
+        if comparison.diff_digest != confirmation.diff_digest {
+            return Err(Error::Conflict.into());
+        }
+        self.check_paths(&comparison.affected_paths, scope)?;
+        Ok(comparison)
+    }
+
+    /// Enforce current selected path boundaries before reporting a proposal or displaying its patch.
+    fn check_paths(&self, paths: &[String], scope: &Scope<'_>) -> Result<()> {
+        for path in paths {
+            self.store.check_path(path, scope)?;
+        }
+        Ok(())
+    }
+}
+
+/// One draft request read from a bounded local candidate file.
+pub struct Draft<'a> {
+    /// Client-selected stable submission identity.
+    pub operation: &'a str,
+    /// Proposal branch ID selected for the draft.
+    pub proposal: &'a str,
+    /// Exact inspected accepted Git base.
+    pub base: Oid,
+    /// Library-relative selected page or scope schema.
+    pub path: &'a str,
+    /// Local file containing the complete candidate UTF-8 bytes.
+    pub file: &'a Path,
+    /// Agent attribution claim, independent of curator authority.
+    pub agent: &'a str,
+}
+
+/// Local CLI requests. Only interactive native curator approval can enter the publish path.
+pub enum Command<'a> {
+    /// Bind an existing private, local bare repository once with its explicitly chosen baseline and curator.
+    Bind {
+        /// Fully qualified local baseline branch name.
+        baseline: &'a str,
+        /// Locally selected curator's Git name.
+        name: &'a str,
+        /// Locally selected curator's Git email.
+        email: &'a str,
+    },
+    /// Validate and record an isolated proposal.
+    Propose(Draft<'a>),
+    /// List a bounded page of proposals.
+    Proposals {
+        /// Exclusive continuation ID.
+        after: Option<&'a str>,
+        /// Maximum number of proposals in this response.
+        limit: usize,
+    },
+    /// Read one exact complete proposal comparison.
+    Diff(&'a str),
+    /// Interactively approve and apply an exact proposal tuple.
+    Publish {
+        /// Stable ID of this integration, distinct from the draft.
+        operation: &'a str,
+        /// Exact inspected base, candidate, proposal ID and full patch digest.
+        confirmation: Confirmation,
+    },
+}
+
+/// Execute one native foreground CLI request and write its JSON result before releasing the Core claim.
+/// This entry point runs in a one-command process. A transport must use its admitted host instead.
+pub fn run_cli(kb: &KnowledgeBase, command: Command<'_>, output: &mut impl Write) -> Result<()> {
+    let mut terminal = if matches!(command, Command::Bind { .. } | Command::Publish { .. }) {
+        ensure!(
+            io::stdin().is_terminal(),
+            "owner-required: use an interactive curator terminal"
+        );
+        Some(File::from(open(
+            "/dev/tty",
+            OFlags::RDWR | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            FsMode::empty(),
+        )?))
+    } else {
+        None
+    };
+    with_cli_claim(kb, |policy, repo, scope| {
+        if terminal.is_some() {
+            ensure!(
+                policy.current()?.writable,
+                "owner-required: selected library has a different native owner"
+            );
+        }
+        if let Command::Bind {
+            baseline,
+            name,
+            email,
+        } = command
+        {
+            ensure!(
+                !repo.join("omni-state").exists(),
+                "local History is already bound"
+            );
+            let original_repo = fs::symlink_metadata(repo)?;
+            approve(
+                terminal.as_mut().context("owner terminal required")?,
+                scope,
+                "bind",
+                |tty| {
+                    writeln!(
+                        tty,
+                        "Confirm that {repo:?} is a private local repository outside all synchronized folders and mounts."
+                    )?;
+                    writeln!(
+                        tty,
+                        "Bind local History to this library using baseline {baseline:?} and explicit unsigned curator {name:?} <{email:?}>."
+                    )
+                },
+            )?;
+            ensure!(
+                policy.current()?.writable,
+                "local curator selection changed"
+            );
+            let current = fs::symlink_metadata(&kb.root)?;
+            let held = policy.root.metadata()?;
+            ensure!(
+                current.is_dir() && (current.dev(), current.ino()) == (held.dev(), held.ino()),
+                "selected library changed"
+            );
+            let current_repo = fs::symlink_metadata(repo)?;
+            ensure!(
+                (current_repo.dev(), current_repo.ino())
+                    == (original_repo.dev(), original_repo.ino())
+                    && private_directory(repo)?,
+                "selected History repository changed"
+            );
+            let history = History::use_existing(
+                ExistingRepository {
+                    git_dir: repo,
+                    baseline,
+                    placement: GitPlacement::LocalUnsynced,
+                },
+                &kb.root,
+                &policy.context.text_root,
+                OwnerContext {
+                    name: name.to_owned(),
+                    email: email.to_owned(),
+                    agent: None,
+                    tool: None,
+                    session: None,
+                    mode: Mode::UnsignedExplicit,
+                },
+                scope.claim,
+            )?;
+            return write_json(
+                output,
+                &serde_json::json!({"base": history.head(scope.claim)?}),
+            );
+        }
+        let agent = match &command {
+            Command::Propose(draft) => Some((draft.agent, "omni-propose", draft.operation)),
+            _ => None,
+        };
+        let local = LocalHistory::from_selected(kb, policy, repo, agent, scope.claim)?;
+        match command {
+            Command::Bind { .. } => unreachable!(),
+            Command::Propose(draft) => write_json(output, &local.draft(draft, scope)?),
+            Command::Proposals { after, limit } => {
+                let page = local.history.proposals(after, limit, scope.claim)?;
+                for proposal in &page.entries {
+                    local.check_paths(&proposal.commit.affected_paths, scope)?;
+                }
+                write_json(output, &page)
+            }
+            Command::Diff(proposal) => {
+                let diff = local.history.proposal_diff(proposal, scope.claim)?;
+                local.check_paths(&diff.comparison.affected_paths, scope)?;
+                write_json(
+                    output,
+                    &serde_json::json!({
+                        "proposal_id": proposal, "base": diff.expected_base,
+                        "candidate": diff.proposal.candidate, "diff_digest": diff.comparison.diff_digest,
+                        "affected_paths": diff.comparison.affected_paths,
+                        "patch": std::str::from_utf8(&diff.comparison.patch)?,
+                    }),
+                )
+            }
+            Command::Publish {
+                operation,
+                confirmation,
+            } => {
+                let comparison = local.confirmation_patch(operation, &confirmation, scope)?;
+                let patch = std::str::from_utf8(&comparison.patch)?;
+                approve(
+                    terminal.as_mut().context("owner terminal required")?,
+                    scope,
+                    operation,
+                    |tty| {
+                        writeln!(
+                            tty,
+                            "Proposal {} from {} to {}. Full patch SHA-256 {}.",
+                            confirmation.proposal_id,
+                            confirmation.base.as_str(),
+                            confirmation.candidate.as_str(),
+                            comparison.diff_digest
+                        )?;
+                        for ch in patch.chars() {
+                            if matches!(ch, '\n' | '\t' | '\\' | '\'' | '"') {
+                                write!(tty, "{ch}")?;
+                            } else {
+                                write!(tty, "{}", ch.escape_debug())?;
+                            }
+                        }
+                        Ok(())
+                    },
+                )?;
+                let result = local.store.apply_confirmation(
+                    &local.history,
+                    operation,
+                    &confirmation,
+                    scope,
+                )?;
+                match result.phase {
+                    Phase::SavedLocal => write_json(
+                        output,
+                        &serde_json::json!({
+                            "operation_id": operation, "phase": result.phase,
+                            "current_matches": result.current_matches,
+                            "commit_id": result.prepared.and_then(|p| p.candidate),
+                        }),
+                    ),
+                    Phase::Conflict => Err(Error::Conflict.into()),
+                    _ => Err(Error::Indeterminate.into()),
+                }
+            }
+        }
+    })
+}
+
+/// Present the exact operation to the controlling terminal and require a deliberate matching response.
+fn approve(
+    tty: &mut File,
+    scope: &Scope<'_>,
+    operation: &str,
+    show: impl FnOnce(&mut Vec<u8>) -> io::Result<()>,
+) -> Result<()> {
+    let mut display = Vec::new();
+    show(&mut display)?;
+    let response = format!("approve {operation}");
+    writeln!(display, "Type {response:?} to confirm.")?;
+    let mut pending = display.as_slice();
+    while !pending.is_empty() {
+        let written = terminal_io(scope, || tty.write(pending))?;
+        ensure!(written > 0, "owner terminal closed");
+        pending = &pending[written..];
+    }
+    let mut line = [0; 512];
+    let mut length = 0;
+    while length < line.len() {
+        let read = terminal_io(scope, || tty.read(&mut line[length..]))?;
+        ensure!(read > 0, "owner terminal closed");
+        length += read;
+        if let Some(end) = line[..length].iter().position(|byte| *byte == b'\n') {
+            let answer = &line[..end];
+            let answer = answer.strip_suffix(b"\r").unwrap_or(answer);
+            ensure!(answer == response.as_bytes(), "owner confirmation refused");
+            return Ok(());
+        }
+    }
+    bail!("owner confirmation refused")
+}
+
+/// Bound foreground terminal I/O to the current command's cancellation and deadline.
+fn terminal_io<T>(scope: &Scope<'_>, mut attempt: impl FnMut() -> io::Result<T>) -> Result<T> {
+    loop {
+        if let Some(stop) = scope.claim.stop_requested(scope.key)? {
+            return Err(Error::Stopped(stop).into());
+        }
+        let remaining = scope
+            .claim
+            .deadline()
+            .saturating_duration_since(Instant::now());
+        ensure!(!remaining.is_zero(), "owner confirmation deadline expired");
+        match attempt() {
+            Ok(value) => return Ok(value),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(remaining.min(Duration::from_millis(20)));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+/// Serialize and deliver while the native result is still covered by the causing claim.
+fn write_json(output: &mut impl Write, value: &impl Serialize) -> Result<()> {
+    serde_json::to_writer(&mut *output, value)?;
+    output.write_all(b"\n")?;
+    output.flush()?;
+    Ok(())
+}
+
+/// Borrow the one process account for a foreground command and collect before settling its claim.
+fn with_cli_claim(
+    kb: &KnowledgeBase,
+    run: impl FnOnce(LocalHistoryPolicy, &Path, &Scope<'_>) -> Result<()>,
+) -> Result<()> {
+    admitted::start_for_home(&kb.root)?;
+    let account = Account::current()?;
+    let Decision::Ready(mut startup) = account.reserve(
+        Reservation {
+            memory_bytes: 512 * 1024,
+            temporary_bytes: 0,
+        },
+        Origin::BeforeVerification,
+    )?
+    else {
+        bail!("waiting for local History selection resources");
+    };
+    let policy = select_policy(kb)?;
+    let version = policy.marker.clone();
+    let library = policy.context.library_id.clone();
+    let repo = repository(kb, &library)?.context("local History repository is not configured")?;
+    ensure!(
+        !repo.starts_with(admitted::generated_path()?),
+        "local History must be outside the derived cache"
+    );
+    let recipe = marker_digest(b"omni local History foreground operation");
+    let key = Key {
+        context: "omni-history-cli",
+        library: &library,
+        mount: None,
+        source: MARKER,
+        version: &version,
+        recipe: &recipe,
+        processor: &recipe,
+    };
+    let budget = Budget {
+        max_files: 4096,
+        max_bytes: 8 * 1024 * 1024,
+        max_millis: 120_000,
+        max_memory_bytes: 96 * 1024 * 1024,
+    };
+    let job = Uuid::new_v4().to_string();
+    account.submit(Submission {
+        key,
+        operation_id: &job,
+        job_id: &job,
+        budget,
+        reservation: History::required_resources(&budget)?,
+        priority: Priority::Normal,
+        max_attempts: 1,
+    })?;
+    let claim = account
+        .queue()
+        .claim(Instant::now())?
+        .context("local History job is waiting")?;
+    let scope = Scope {
+        claim: &claim,
+        key,
+        scratch_bytes: STORAGE_SCRATCH,
+    };
+    let result = run(policy, &repo, &scope);
+    if let Err(error) = &result {
+        let history_error = error
+            .downcast_ref::<knowledge_history::Error>()
+            .or_else(|| {
+                if let Some(Error::History(error)) = error.downcast_ref::<Error>() {
+                    Some(error)
+                } else {
+                    None
+                }
+            });
+        if let Some(knowledge_history::Error::Unsettled(child)) = history_error {
+            // Each attempt is finite. Keep the real child, claim and locks through controlled exit.
+            while child.collect().is_err() {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+    }
+    account.queue().settle(
+        &claim,
+        key,
+        if result.is_ok() {
+            Outcome::Completed
+        } else {
+            Outcome::Failed
+        },
+    )?;
+    startup.finish()?;
+    result
+}
+
+/// Hold and interpret the actual selected library marker, checking the current native owner.
+fn select_policy(kb: &KnowledgeBase) -> Result<LocalHistoryPolicy> {
+    let root = File::from(open(
+        &kb.root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        FsMode::empty(),
+    )?);
+    let owner = root.metadata()?.uid() == rustix::process::geteuid().as_raw();
+    let bytes = read_marker(&root)?;
+    let marker = marker_digest(&bytes);
+    let document = ManifestDocument::decode(
+        &bytes,
+        ManifestLimits {
+            max_bytes: MARKER_LIMIT,
+        },
+    )?;
+    let metadata = document
+        .metadata()
+        .filter(|metadata| {
+            document.state() == ManifestState::EditableV2
+                && kb.config.library_id.as_deref() == Some(&metadata.library_id)
+        })
+        .context("selected library marker changed")?;
+    let text_root = match metadata.text_root {
+        TextRoot::Pages => "pages",
+        TextRoot::Wiki => "wiki",
+    };
+    let context = WriteContext {
+        library_id: metadata.library_id.clone(),
+        revision: 0,
+        text_root: text_root.to_owned(),
+        writable: owner,
+        raw_original_writes: false,
+        outside_scope: metadata
+            .exposure
+            .excluded_paths
+            .iter()
+            .map(|path| path.as_str().to_owned())
+            .collect(),
+    };
+    Ok(LocalHistoryPolicy {
+        root,
+        marker,
+        context,
+    })
+}
+
+/// Read a finite native marker without following a symlink or accepting an in-place change.
+fn read_marker(root: &File) -> Result<Vec<u8>> {
+    let file = File::from(openat(
+        root,
+        MARKER,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        FsMode::empty(),
+    )?);
+    let before = file.metadata()?;
+    ensure!(
+        before.is_file() && before.len() <= MARKER_LIMIT as u64,
+        "invalid local library marker"
+    );
+    let mut bytes = Vec::new();
+    (&file)
+        .take(MARKER_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    let after = file.metadata()?;
+    ensure!(
+        bytes.len() as u64 == before.len()
+            && before.len() == after.len()
+            && (before.ctime(), before.ctime_nsec()) == (after.ctime(), after.ctime_nsec()),
+        "local library marker changed"
+    );
+    Ok(bytes)
+}
+
+/// Identify exact bytes after a bounded native read.
+fn marker_digest(bytes: &[u8]) -> ContentDigest {
+    ContentDigest::new(format!("{:x}", Sha256::digest(bytes))).expect("SHA-256 hex digest")
+}
+
+/// Resolve the OS user's explicitly selected private, external history repository for this library.
+fn repository(kb: &KnowledgeBase, library: &str) -> Result<Option<PathBuf>> {
+    let library = Uuid::parse_str(library)?;
+    let configured = std::env::var_os("OMNI_HISTORY_ROOT").map(PathBuf::from);
+    #[cfg(target_os = "macos")]
+    let data = std::env::var_os("HOME")
+        .map(|path| PathBuf::from(path).join("Library/Application Support"));
+    #[cfg(not(target_os = "macos"))]
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|path| PathBuf::from(path).join(".local/share")));
+    let Some(parent) = configured.or_else(|| data.map(|data| data.join("omni-knowledge/history")))
+    else {
+        return Ok(None);
+    };
+    ensure!(
+        parent.is_absolute(),
+        "local History directory must be absolute"
+    );
+    if !private_directory(&parent)? {
+        return Ok(None);
+    }
+    let repo = parent.canonicalize()?.join(library.to_string());
+    if !private_directory(&repo)? {
+        return Ok(None);
+    }
+    ensure!(
+        !repo.starts_with(&kb.root) && !kb.root.starts_with(&repo),
+        "local History must be outside the selected library"
+    );
+    Ok(Some(repo))
+}
+
+/// Require an owned private directory before loading or configuring native History.
+fn private_directory(path: &Path) -> Result<bool> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(
+        metadata.is_dir()
+            && metadata.uid() == rustix::process::geteuid().as_raw()
+            && metadata.mode() & 0o077 == 0,
+        "local History directory must be private and owner-held"
+    );
+    Ok(true)
+}

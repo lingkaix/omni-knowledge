@@ -80,7 +80,7 @@ pub struct Proposal {
 }
 
 /// Finite proposal page; continuation is an exclusive app proposal ID, not authority.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ProposalPage {
     /// Qualified entries only; unrelated branches and internal recovery/cache refs never appear.
     pub entries: Vec<Proposal>,
@@ -109,6 +109,45 @@ pub struct CommitPage {
 }
 
 impl History {
+    /// Enumerate Markdown paths in one previously selected immutable accepted commit.
+    /// The host rechecks current path permission before delivering results and keeps the live claim.
+    /// Git output and the number of entries are bounded by the original call.
+    pub fn read_page_paths(&self, revision: &Oid, claim: &Claim) -> Result<Vec<String>, Error> {
+        let call = Call::new(claim)?;
+        self.validate()?;
+        let scratch = self.scratch(&call)?;
+        let listing = self.git(
+            &[
+                "ls-tree",
+                "-r",
+                "-z",
+                revision.as_str(),
+                "--",
+                &self.binding.text_root,
+            ],
+            b"",
+            scratch.path(),
+            None,
+            &call,
+        )?;
+        let mut paths = Vec::new();
+        for entry in listing
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty())
+        {
+            call.account_files(1)?;
+            let text = std::str::from_utf8(entry).map_err(|_| Error::Invalid)?;
+            let (metadata, path) = text.split_once('\t').ok_or(Error::Recovery)?;
+            if path.ends_with(".md")
+                && (metadata.starts_with("100644 blob ") || metadata.starts_with("100755 blob "))
+            {
+                self.validate_path(path)?;
+                paths.push(path.to_owned());
+            }
+        }
+        Ok(paths)
+    }
+
     /// Enumerate only direct qualified app proposal refs, under the current native binding and finite claim.
     /// Continuation uses native Git's start-after facility; no imported branch-management surface is exposed.
     pub fn proposals(
@@ -497,6 +536,7 @@ impl History {
                 "omni-knowledge.json",
                 "AGENTS.md",
                 "schema.yaml",
+                "schema/scope-schema.yaml",
             ],
             b"",
             scratch,

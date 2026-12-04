@@ -260,6 +260,16 @@ Record intent and affected digests before multi-file effects; do not claim atomi
 After interruption, inspect actual files, journal, and refs; complete the same operation only when provable, otherwise expose recovery.
 Do not blindly replay uncertain writes or create duplicate commits.
 
+For confirmed proposals, derive the file delta from the immutable Git trees of the approved base and candidate.
+Require the selected home bytes to match the approved base before capturing native file witnesses.
+Install that delta and verify the final journal record against the same History integration and operation ID.
+The same approval tuple can finish an unstarted or fully installed operation when the durable facts prove its state.
+
+An accepted read snapshot binds the selected library, the immutable accepted revision and its verified Storage publication record.
+Read the page list, page bytes and scope schema from that revision under the current native selection.
+Unpublished home edits do not change those bytes.
+A Git-only baseline or ref update supplies no published snapshot.
+
 Confirmed macOS Trash is not permanent deletion.
 It rejects manifests, internal state, symlinks, and child-owned sources, preserves annotations, and reports pending reconciliation.
 Library detach removes only the declaration, never the attached originals.

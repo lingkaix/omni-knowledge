@@ -666,6 +666,41 @@ impl History {
         Ok(history)
     }
 
+    /// Open an already configured repository using its locally selected Git identity and signing mode.
+    /// The native host must first qualify the private repository and caller; these facts are attribution only.
+    /// A proposal tool can supply an agent attribution claim and session ID without gaining curator authority.
+    pub fn open_configured(
+        repo: &Path,
+        home: &Path,
+        text_root: &str,
+        proposal_agent: Option<(&str, &str, &str)>,
+        claim: &Claim,
+    ) -> Result<Self, Error> {
+        let repo = selected_directory(repo)?;
+        let state = selected_directory(&repo.join("omni-state"))?;
+        let binding: Binding = load(&state.join("binding.json"))?;
+        let (agent, tool, session) = match proposal_agent {
+            Some((agent, tool, session)) => {
+                (Some(agent.into()), Some(tool.into()), Some(session.into()))
+            }
+            None => (None, None, None),
+        };
+        Self::open(
+            &repo,
+            home,
+            text_root,
+            OwnerContext {
+                name: binding.name,
+                email: binding.email,
+                mode: binding.mode,
+                agent,
+                tool,
+                session,
+            },
+            claim,
+        )
+    }
+
     /// Return the accepted immutable version without discovering another repository.
     pub fn head(&self, claim: &Claim) -> Result<Option<Oid>, Error> {
         let call = Call::new(claim)?;
@@ -832,6 +867,34 @@ impl History {
         self.prepare_confirmation_call(operation_id, confirmation, &call)
     }
 
+    /// Prove that the exact approval tuple already owns this operation, without creating intent.
+    /// Recovery callers can inspect visible evidence without granting it new confirmation authority.
+    pub fn inspect_confirmation(
+        &self,
+        operation_id: &str,
+        confirmation: &Confirmation,
+        claim: &Claim,
+    ) -> Result<Option<State>, Error> {
+        validate_id(operation_id)?;
+        validate_id(&confirmation.proposal_id)?;
+        self.check_confirmation_context()?;
+        let call = Call::new(claim)?;
+        let _lock = self.lock(&call)?;
+        let fingerprint = confirmation_fingerprint(operation_id, confirmation)?;
+        self.existing(operation_id, &fingerprint)?
+            .map(|intent| self.inspect_intent(&intent, &call))
+            .transpose()
+    }
+
+    /// Refuse agent attribution before confirmation or related Storage effects.
+    /// An untagged context still requires native owner approval at the caller.
+    pub fn check_confirmation_context(&self) -> Result<(), Error> {
+        if self.owner.agent.is_some() {
+            return Err(Error::ContextMismatch);
+        }
+        Ok(())
+    }
+
     /// Reuse tuple validation and signer construction under the original live native call.
     fn prepare_confirmation_call(
         &self,
@@ -841,12 +904,9 @@ impl History {
     ) -> Result<Prepared, Error> {
         validate_id(operation_id)?;
         validate_id(&confirmation.proposal_id)?;
-        if self.owner.agent.is_some() {
-            return Err(Error::ContextMismatch);
-        }
+        self.check_confirmation_context()?;
         let _lock = self.lock(call)?;
-        let fingerprint =
-            digest(&serde_json::to_vec(&(operation_id, confirmation)).map_err(|_| Error::Invalid)?);
+        let fingerprint = confirmation_fingerprint(operation_id, confirmation)?;
         if let Some(intent) = self.existing(operation_id, &fingerprint)? {
             if matches!(
                 self.inspect_intent(&intent, call)?,
@@ -1005,6 +1065,48 @@ impl History {
         .map_err(|_| Error::Recovery)
     }
 
+    /// Read one selected immutable text entry for a trusted installer, distinguishing absence from failure.
+    /// The caller supplies an already qualified commit and keeps the returned bytes under its live claim.
+    pub fn read_optional_text(
+        &self,
+        commit: &Oid,
+        path: &str,
+        claim: &Claim,
+    ) -> Result<Option<String>, Error> {
+        self.validate_path(path)?;
+        let call = Call::new(claim)?;
+        self.validate()?;
+        let scratch = self.scratch(&call)?;
+        if self
+            .selected_mode(commit, path, scratch.path(), &call)?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let spec = format!("{}:{path}", commit.as_str());
+        let bytes = self.git(
+            &["cat-file", "blob", &spec],
+            b"",
+            scratch.path(),
+            None,
+            &call,
+        )?;
+        if bytes.contains(&0) {
+            return Err(Error::Invalid);
+        }
+        String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| Error::Invalid)
+    }
+
+    /// Require the installer's selected native home to match this repository's binding.
+    pub fn check_home(&self, home: &Path) -> Result<(), Error> {
+        if identity(home)? != self.binding.home {
+            return Err(Error::ContextMismatch);
+        }
+        Ok(())
+    }
+
     /// Recheck native root bindings and all configuration capable of redirecting Git object access.
     fn validate(&self) -> Result<(), Error> {
         selected_directory(&self.repo)?;
@@ -1132,7 +1234,10 @@ impl History {
             || (components.len() == 2
                 && components[0] == "sources"
                 && components[1].ends_with(".md"))
-            || matches!(path, "omni-knowledge.json" | "AGENTS.md" | "schema.yaml");
+            || matches!(
+                path,
+                "omni-knowledge.json" | "AGENTS.md" | "schema.yaml" | "schema/scope-schema.yaml"
+            );
         if !selected {
             return Err(Error::Invalid);
         }
@@ -1688,6 +1793,16 @@ impl History {
             &serde_json::to_vec(&self.owner).map_err(|_| Error::Invalid)?,
         ))
     }
+}
+
+/// Hash the exact History tuple in its existing durable fingerprint encoding.
+fn confirmation_fingerprint(
+    operation_id: &str,
+    confirmation: &Confirmation,
+) -> Result<String, Error> {
+    Ok(digest(
+        &serde_json::to_vec(&(operation_id, confirmation)).map_err(|_| Error::Invalid)?,
+    ))
 }
 
 /// Validate only service-selected human/context fields before putting them in Git environment/messages.

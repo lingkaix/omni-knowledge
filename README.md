@@ -127,6 +127,23 @@ Add `--authoring` to apply the project's opt-in requirements when writing a page
 Validation leaves the source files and index intact.
 See [local OKF validation](docs/specs/storage.md#local-okf-validation) for scope IDs, schemas, citations, and diagnostics.
 
+## Propose and publish an OKF page
+
+Select a private local directory for History outside the library, derived cache, and synchronized folders.
+Set `OMNI_HISTORY_ROOT` to that directory or use the OS user-data location under `omni-knowledge/history`.
+Put a private bare copy of the intended Git baseline at `$OMNI_HISTORY_ROOT/<library_id>`.
+Use a baseline whose tracked authored files match the library home.
+In the curator terminal, bind it once with `omni --root LIBRARY history-bind --baseline refs/heads/main --name NAME --email ADDRESS --unsigned`.
+This local setup selects unsigned History explicitly and returns the accepted base commit.
+
+Keep the proposed bytes in a separate local file.
+Run `omni --root LIBRARY propose PROPOSAL pages/PAGE.md --operation-id DRAFT --base BASE --file CANDIDATE`.
+Use `omni --root LIBRARY proposals` to list proposals and `omni --root LIBRARY proposal-diff PROPOSAL` to inspect the full patch.
+Pass the response's `base`, `candidate`, and `diff_digest` to `omni --root LIBRARY publish PROPOSAL --operation-id INTEGRATION --base BASE --candidate CANDIDATE_COMMIT --diff-digest DIGEST`.
+The curator confirms the displayed patch in the controlling terminal.
+Keep the same integration ID and exact tuple when retrying a publication.
+The saved result includes the commit ID and whether the current home still matches that publication.
+
 ## Known Limits And Open Items
 
 - Native foreground refresh is bounded to 1,000 sources, 2 GiB of original input, and 512 MiB of memory per invocation.

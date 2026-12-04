@@ -514,7 +514,7 @@ A model confirmation attempt is rejected without an effect:
 ## Owner Confirmation And Independent Acceptance
 
 The service derives caller class from the transport/session, never from an `owner`, `author`, or `confirmed` field.
-GUI confirmation presents the exact proposal, base commit, affected paths, and complete diff and binds that tuple to `confirm_merge`.
+GUI confirmation presents the exact proposal, base commit, candidate commit, affected paths, and complete diff and binds that tuple to `confirm_merge`.
 Headless CLI confirmation is interactive and tuple-bound; a model-supplied boolean or noninteractive MCP call cannot confirm.
 A stale base, changed diff, or obsolete proposal refuses; human confirmation does not override source expected-version checks.
 Remote-effect consent, library selection, exposure administration, Trash, hydration, large copy, sensitive export, and restore destination selection also remain explicit owner actions.

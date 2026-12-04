@@ -29,6 +29,9 @@ The [repair record](../docs/changes/2026-11-05-foreground-native-extraction.md) 
 
 `lib.rs::native_service::NativeLibraryService` composes the real selected-root browse/version/range/query/exposure host with `omni_service::runtime`. Owner and selection capabilities are separate from transport facts and decoded requests. Other owners attach typed `DomainHost` implementations; absent mount/history/mutation/package adapters refuse honestly. See [native runtime](../crates/omni-service/NATIVE.md).
 
+`publication.rs` binds the local CLI to the configured private History repository and the selected Storage root.
+Query and page readers can use `LocalHistory::open` and `accepted_snapshot` after their native read admission and under their existing claim.
+
 Build `parser-worker` from `knowledge-processing` before running opaque extraction. Installed binaries require that real helper beside the executable; tests with a private target set `KNOWLEDGE_PROCESSING_PARSER_WORKER` to its exact built path. Run the headless suites with `--test-threads=1`: otherwise unrelated opaque-fixture tests can legitimately compete for M3's full-available-memory child promise and return typed waiting-memory. Dedicated concurrency tests still run their real concurrent work. Preserve those contention receipts, do not treat them as successful jobs.
 
 Run `cargo build --features gui --bin omni-knowledge-gui` for the optional macOS interface; GUI activation and final native platform acceptance remain separate.

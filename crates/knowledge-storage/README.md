@@ -1,5 +1,8 @@
 # Knowledge Storage
 
+`Store::apply_confirmation` routes an exact History approval through the existing no-clobber installer and journal using its original operation ID.
+`Store::accepted_snapshot` verifies the current accepted publication and pins its page and scope schema reads under the selected native scope and claim.
+
 This crate owns home bytes, visible writer observations and inspectable same-filesystem recovery under the [storage owner](../../docs/specs/storage.md).
 It consumes the existing process admission account and [local Git seam](../knowledge-history/README.md); it is neither authority nor another annotation/Git/resource engine.
 Native authorized context comes from the actual service owner, never a manifest declaration, wire boolean or recovery record.
@@ -19,6 +22,8 @@ A truncated/malformed final record is preserved and reported; appending never si
 
 `journal/recovery/<operation-hash>/intent.json` is visible recovery evidence, not a second authored authority or permission store.
 Its explicit version-1 encoding binds the operation, writer, normalized intent digest, selected root/policy revision, exact Git base/destination and each selected path's expected native version/new digest.
+Confirmed integrations also retain the exact approved proposal tuple in the optional `confirmation` field.
+Use a reader that supports this field to recover a confirmed integration.
 `prepared.json` retains the actual Git owner's immutable preparation; `begin.json` and `saved.json` contain writer, offset, length and SHA-256 proofs of exact synchronized visible journal records.
 Inspection reconstructs the normalized candidate intent and compares actual Git facts; sidecar declarations alone cannot manufacture a save.
 Exclusive text-save `new-N` files contain exact staged candidate bytes independently from editable home inodes; exclusive `old-N` names retain displaced originals on the SAME home filesystem.
