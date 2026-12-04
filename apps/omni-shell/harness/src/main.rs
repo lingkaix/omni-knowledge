@@ -19,13 +19,23 @@ fn main() {
     .expect("marker");
     fs::write(dir.join("raw/hello.md"), "bridge raw hello\n").expect("raw");
     fs::write(dir.join("pages/home.md"), "GOVERNED-BODY-B\n").expect("home");
+    note(&dir, "raw/yes.md", "alpha, beta", "positive needle\n");
+    note(&dir, "raw/missing-tag.md", "alpha", "positive needle\n");
+    note(&dir, "raw/missing-needle.md", "alpha, beta", "quiet line\n");
+    note(&dir, "loose.md", "alpha, beta", "positive needle\n");
 
     let library = ui_bridge::open(&dir).expect("open");
     let reply =
         ui_bridge::answer(&library, r#"{"op":"read","path":"raw/hello.md"}"#).expect("reply");
+    let filter = ui_filters::answer(
+        &library,
+        r#"{"op":"filter","grep":"positive needle","tags":["alpha","beta"]}"#,
+    )
+    .expect("filter");
     let quoted = serde_json::to_string(&reply).expect("quote");
+    let quoted_filter = serde_json::to_string(&filter).expect("quote filter");
     let injection = format!(
-        "<script>\nwindow.nsh = {{ postMessage: function (data) {{ document.documentElement.setAttribute('data-echo', data); }} }};\nwindow.dispatchEvent(new MessageEvent('message', {{ data: {quoted} }}));\n</script>\n</html>\n"
+        "<script>\nwindow.nsh = {{ postMessage: function (data) {{ document.documentElement.setAttribute('data-echo', data); }} }};\nwindow.dispatchEvent(new MessageEvent('message', {{ data: {quoted} }}));\nwindow.dispatchEvent(new MessageEvent('message', {{ data: {quoted_filter} }}));\n</script>\n</html>\n"
     );
     let page = omni_shell_page::document().replacen("</html>\n", &injection, 1);
     let html = dir.join("page.html");
@@ -56,12 +66,25 @@ fn main() {
         || dom.contains("GOVERNED-BODY-B")
         || dom.contains("published")
         || !dom.contains("ungoverned_source")
+        || !dom.contains("omni-grep")
+        || !dom.contains("omni-tags")
+        || dom.contains("omni-lifecycle")
+        || dom.contains("openkit_status")
+        || !dom.contains("raw/yes.md")
+        || !dom.contains("loose.md")
+        || dom.contains("missing-tag")
+        || dom.contains("missing-needle")
     {
-        eprintln!("chromium dom did not show the raw original\n{dom}");
+        eprintln!("chromium dom did not show the raw original and the filter hits\n{dom}");
         std::process::exit(1);
     }
     println!("chromium harness showed the raw original");
+    println!("chromium harness showed the positive filter hits");
     let _ = fs::remove_dir_all(&dir);
+}
+
+fn note(dir: &std::path::Path, rel: &str, tags: &str, body: &str) {
+    fs::write(dir.join(rel), format!("---\ntags: [{tags}]\n---\n{body}")).expect("note");
 }
 
 fn chromium_bin() -> String {

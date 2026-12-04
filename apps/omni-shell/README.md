@@ -7,3 +7,5 @@ NSH 0.8.1 window for Omni Knowledge. The crate is `shell/`. It shows one window 
 The download directory contains both archives, `LICENSE`, `NOTICES.txt`, `LAUNCH.txt`, and `SHA256SUMS`. Check it from that directory with `sha256sum -c SHA256SUMS`. The launch line names one library root: `OmniKnowledge --root /absolute/path/to/library`. This reader hides Import and Edit.
 
 `OMNI_LIBRARY` selects that root for the packaged shell. The page reads `raw/hello.md` and shows it as `ungoverned_source`. A file under the declared text root is not read and is not labeled published. `linux-packaged-bridge` launches the Linux ELF under Xvfb. `OMNI_BRIDGE_DISCONNECT` makes that job fail.
+
+Grep and tag intersection scan raw originals and other ungoverned text. A hit must contain the text and every requested tag. The lifecycle field filter stays off the page until the query projection exists, and only then does it call the query owner.

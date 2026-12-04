@@ -6,8 +6,13 @@
 pub const MARKER: &str = "omni-shell-ready";
 
 /// HTML loaded in the shell WebView.
-pub fn document() -> &'static str {
-    DOCUMENT
+///
+/// The lifecycle field filter is inserted only when U2's projection exists.
+pub fn document() -> String {
+    DOCUMENT.replace(
+        "<!--lifecycle-->",
+        &ui_filters::field_filter_markup(ui_filters::lifecycle_projection()),
+    )
 }
 
 /// Answer a page message. `None` means the shell posts nothing.
@@ -24,12 +29,24 @@ const DOCUMENT: &str = "<!DOCTYPE html>\n\
 <html lang=\"en\">\n\
 <head><meta charset=\"utf-8\"><title>Omni Knowledge</title></head>\n\
 <body><p id=\"omni-shell-ready\">Omni Knowledge</p>\n\
+<form id=\"omni-filters\">\n\
+<label>Grep <input id=\"omni-grep\" name=\"grep\"></label>\n\
+<label>Tags <input id=\"omni-tags\" name=\"tags\"></label>\n\
+</form>\n\
+<ul id=\"omni-hits\"></ul>\n\
+<!--lifecycle-->\n\
 <script>\n\
 window.addEventListener('message', function (event) {\n\
-  if (typeof event.data !== 'string' || event.data.indexOf('ungoverned_source') < 0) return;\n\
-  var node = document.getElementById('omni-shell-ready');\n\
-  if (node) node.textContent = event.data;\n\
-  if (window.nsh) window.nsh.postMessage(JSON.stringify({op:'seen', text: event.data}));\n\
+  if (typeof event.data !== 'string') return;\n\
+  if (event.data.indexOf('ungoverned_source') >= 0) {\n\
+    var node = document.getElementById('omni-shell-ready');\n\
+    if (node) node.textContent = event.data;\n\
+    if (window.nsh) window.nsh.postMessage(JSON.stringify({op:'seen', text: event.data}));\n\
+    return;\n\
+  }\n\
+  if (event.data.indexOf('\"op\":\"filter\"') < 0) return;\n\
+  var hits = document.getElementById('omni-hits');\n\
+  if (hits) hits.textContent = event.data;\n\
 });\n\
 if (window.nsh) window.nsh.postMessage(JSON.stringify({op:'read', path:'raw/hello.md'}));\n\
 </script>\n\
@@ -53,6 +70,10 @@ mod tests {
         let html = document();
         assert!(html.contains("raw/hello.md"));
         assert!(html.contains("ungoverned_source"));
+        assert!(html.contains("omni-grep"));
+        assert!(html.contains("omni-tags"));
+        assert!(!html.contains("omni-lifecycle"));
+        assert!(!html.contains("openkit_status"));
         assert!(!html.contains("published"));
         assert!(!html.contains("Import"));
         assert!(!html.contains("Edit"));

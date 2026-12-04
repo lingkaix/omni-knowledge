@@ -2932,6 +2932,7 @@ impl KnowledgeBase {
 /// Transport adapters must retain `Delivery` until their bounded write has actually settled.
 pub mod native_service {
     pub mod scoped_read;
+    pub mod reader_filters;
     mod activation;
     #[cfg(test)]
     mod activation_tests;

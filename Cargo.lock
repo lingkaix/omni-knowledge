@@ -5410,6 +5410,7 @@ dependencies = [
  "tempfile",
  "time",
  "ui-bridge",
+ "ui-filters",
  "url",
  "uuid",
  "walkdir",
@@ -8697,6 +8698,14 @@ name = "ui-bridge"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+]
+
+[[package]]
+name = "ui-filters"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "ui-bridge",
 ]
 
 [[package]]

@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "vendor/retrieval-kernel", "crates/knowledge-core", "crates/knowledge-local", "crates/knowledge-processing", "crates/omni-service", "crates/knowledge-retrieval", "crates/knowledge-search", "crates/knowledge-daemon", "crates/knowledge-history", "crates/knowledge-package", "crates/knowledge-storage", "crates/ui-bridge"]
+members = [".", "vendor/retrieval-kernel", "crates/knowledge-core", "crates/knowledge-local", "crates/knowledge-processing", "crates/omni-service", "crates/knowledge-retrieval", "crates/knowledge-search", "crates/knowledge-daemon", "crates/knowledge-history", "crates/knowledge-package", "crates/knowledge-storage", "crates/ui-bridge", "crates/ui-filters"]
 resolver = "3"
 
 [package]
@@ -39,6 +39,7 @@ knowledge-package = { path = "crates/knowledge-package" }
 knowledge-retrieval = { path = "crates/knowledge-retrieval" }
 omni-service = { path = "crates/omni-service" }
 ui-bridge = { path = "crates/ui-bridge" }
+ui-filters = { path = "crates/ui-filters" }
 rustix = { version = "1", features = ["process", "fs", "pipe"] }
 knowledge-processing = { path = "crates/knowledge-processing" }
 knowledge-search = { path = "crates/knowledge-search" }
