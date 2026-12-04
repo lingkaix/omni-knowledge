@@ -17,30 +17,31 @@ let nextId = 1;
 function call(message: Record<string, unknown>): Promise<Record<string, unknown>> {
   const id = `r${nextId++}`;
   const body = JSON.stringify({ ...message, id });
+  const host = window as unknown as {
+    omniAwait?: (id: string, done: (data: string) => void) => void;
+  };
   return new Promise((resolve, reject) => {
-    const timer = window.setTimeout(() => {
-      window.removeEventListener("message", onMessage);
-      reject(new Error("timeout"));
-    }, 20000);
-    function onMessage(event: MessageEvent) {
-      if (typeof event.data !== "string") return;
+    const timer = window.setTimeout(() => reject(new Error("timeout")), 20000);
+    if (!host.omniAwait) {
+      window.clearTimeout(timer);
+      reject(new Error("no bridge"));
+      return;
+    }
+    host.omniAwait(id, (data) => {
+      window.clearTimeout(timer);
       let value: Record<string, unknown>;
       try {
-        value = JSON.parse(event.data) as Record<string, unknown>;
+        value = JSON.parse(data) as Record<string, unknown>;
       } catch {
+        reject(new Error("invalid"));
         return;
       }
-      if (value.id !== id) return;
-      window.removeEventListener("message", onMessage);
-      window.clearTimeout(timer);
       if (value.op === "error") reject(new Error(String(value.code ?? "error")));
       else resolve(value);
-    }
-    window.addEventListener("message", onMessage);
+    });
     try {
       bridge().postMessage(body);
     } catch (error) {
-      window.removeEventListener("message", onMessage);
       window.clearTimeout(timer);
       reject(error);
     }

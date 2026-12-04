@@ -144,7 +144,6 @@ fn drive(dir: &Path, library: &ui_bridge::Library, disconnect: bool) -> Shown {
     let mut snap = read_snap(&mut lines);
     let mut seen = 0usize;
     let mut stage = Stage::List;
-    let mut delivered_filter = false;
     let deadline = Instant::now();
     loop {
         if deadline.elapsed() > Duration::from_secs(40) {
@@ -155,15 +154,20 @@ fn drive(dir: &Path, library: &ui_bridge::Library, disconnect: bool) -> Shown {
         while seen < snap.posts.len() {
             let post = snap.posts[seen].clone();
             seen += 1;
-            if post.contains("\"op\":\"filter\"") {
-                delivered_filter = true;
-            }
             if let Some(reply) = reply_for(library, &post) {
                 writeln!(input, "{}", serde_json::json!({"deliver": reply})).expect("deliver");
                 snap = read_snap(&mut lines);
             }
         }
-        if disconnect && delivered_filter && stage != Stage::List {
+        if disconnect
+            && seen >= snap.posts.len()
+            && snap
+                .posts
+                .iter()
+                .any(|post| post.contains("\"op\":\"read\""))
+            && !snap.shown.ready.contains("bridge raw hello")
+            && !snap.shown.hits.contains("raw/yes.md")
+        {
             break;
         }
         match stage {
@@ -199,7 +203,7 @@ fn drive(dir: &Path, library: &ui_bridge::Library, disconnect: bool) -> Shown {
                 snap = read_snap(&mut lines);
                 stage = Stage::Search;
             }
-            Stage::Search if search_hit(&snap.shown) => break,
+            Stage::Search if search_hit(&snap.shown) && form_hits(&snap.shown) => break,
             _ => {
                 std::thread::sleep(Duration::from_millis(50));
                 writeln!(input, "{}", serde_json::json!({"snap": true})).expect("snap");
@@ -221,6 +225,8 @@ fn assert_shown(shown: &Shown) {
         || !shown.reader.contains("Search pages")
         || !shown.reader.contains("raw/yes.md")
         || !shown.reader.contains("positive needle")
+        || !shown.reader.contains("missing-tag")
+        || !form_hits(shown)
         || shown.reader.contains("GOVERNED-SNIPPET-B")
         || shown.reader.contains("GOVERNED-BODY-B")
         || shown.reader.contains("Import file")
@@ -282,6 +288,7 @@ fn form_hits(shown: &Shown) -> bool {
 
 fn search_hit(shown: &Shown) -> bool {
     shown.reader.contains("raw/yes.md")
+        && shown.reader.contains("missing-tag")
         && shown.reader.contains("positive needle")
         && shown.reader.contains("Search pages")
         && !shown.reader.contains("GOVERNED-SNIPPET-B")
