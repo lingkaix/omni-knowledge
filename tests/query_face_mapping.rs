@@ -489,9 +489,9 @@ fn canonical_mcp_catalog_selection_and_readonly_are_real() {
     }
     // Independently pinned digests for the reviewed bundled KM Skill (not derived from include_bytes!).
     const EXPECTED_KM_SKILL_DIGEST: &str =
-        "sha256:8c6a17fb801f40f20987f09ad1f1230f12c0bbe4446461aff7713e5b124a8efa";
+        "sha256:7b1d4c2deb4b039436c90087d3b1a19df6091f268701731576f430b8ce629a94";
     const EXPECTED_KM_SKILL_SHA256: &str =
-        "1682775157a0cb3b2f5f9eb08ed126d9403083dea316a170d82630bc5a428591";
+        "d9a73846f41d44c07973ad852eae56aa941f5837381d3d389b5757dc04f03f57";
     let skill_list = session.tool("catalog_skill-list", json!({}));
     assert_eq!(skill_list["result"]["isError"], false, "{skill_list}");
     let skills = skill_list["result"]["structuredContent"]["skills"]

@@ -40,7 +40,7 @@ source_refs: [] # source:ks_<uuidv7>@sha256:<hex> or https://...; [] with source
 ---
 ```
 
-Match optional `status` (`stable`/`draft`/`deprecated`). `Rule` needs `applies_to`. Optional unless `required_authoring_fields` in `scope-schema.yaml` opts in: `enforced_by` (`["check:<target>"]` or `["none"]`; omitted = unknown), `stale_after`, `valid_until_event`, `review_by`, `decision_level` (`L0|L1|L2`). Set `conflict_status` (`unresolved|resolved`) and `subject_refs` on conflict `Observation`, and forward-only `supersedes` IDs without `.md` (never `superseded_by`). In `sources`, omit leading `/` or `.` on `raw/...`; forbid secret keys (`token`, `secret`, `password`, `api_key`).
+Match optional `status` (`stable`/`draft`/`deprecated`). `Rule` needs `applies_to`. Optional unless `scope-schema.yaml` `required_authoring_fields` opts in: `decision_level` (`L0|L1|L2`), `enforced_by` (`["check:<target>"]`/`["none"]`; omitted=unknown), `review_by`, `valid_until_event`. Optional `stale_after` applies if set; `conflict_status` (`unresolved|resolved`)+`subject_refs` on conflict `Observation`; forward-only `supersedes` without `.md` (never `superseded_by`). In `sources`, omit leading `/` or `.` on `raw/...`; forbid secret keys (`token`, `secret`, `password`, `api_key`).
 
 Submit via `knowledge_proposal-draft`; inspect via `proposal_list` (`{"library_id":id}`), `proposal_diff`, `history_list`, `history_diff`. If any returns `unsupported`, validate with `omni validate --authoring`, hand the unsent candidate to the curator, and state it was not submitted.
 
