@@ -400,7 +400,10 @@ impl StatusProbe {
         for record in &summary.records {
             storage::validate_relative(Path::new(&record.path))?;
             ensure!(
-                !record.path.starts_with(".omni/") && !record.path.starts_with(".git/"),
+                !record
+                    .path
+                    .split('/')
+                    .any(|part| matches!(part, ".omni" | ".git")),
                 "Index contains an internal path"
             );
         }
@@ -854,6 +857,11 @@ fn compare_sources(
                 || storage::has_marker(entry.path())?)
         {
             walker.skip_current_dir();
+            continue;
+        }
+        if entry.file_type().is_file()
+            && matches!(entry.file_name().to_str(), Some(".git" | ".omni"))
+        {
             continue;
         }
         if !entry.file_type().is_file() {

@@ -4,6 +4,7 @@ use omni_knowledge as fixture_library;
 mod retained;
 use retained::legacy_init;
 
+use omni_knowledge::status::{FolderState, StatusProbe};
 use omni_knowledge::{IndexOptions, KnowledgeBase, SearchMode, SearchOptions};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -512,6 +513,71 @@ fn lexical_speech_hits_return_recording_times() {
         assert_eq!(hits[0].start_seconds, Some(3.0));
         assert_eq!(hits[0].end_seconds, Some(8.0));
     }
+}
+
+/// New libraries ignore the journal writer lock so committed journal records can stay in git.
+#[test]
+fn init_gitignore_covers_journal_write_lock() {
+    let directory = tempfile::tempdir().unwrap();
+    let kb = KnowledgeBase::init(directory.path(), "Journal lock ignore").unwrap();
+    let text = fs::read_to_string(kb.root.join(".gitignore")).unwrap();
+    assert!(
+        text.lines().any(|line| line == "journal/.write.lock"),
+        "gitignore missing journal lock"
+    );
+}
+
+/// Untagged import still records one source pointer, and search can find the original.
+#[test]
+fn untagged_import_writes_a_source_pointer_and_search_finds_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let kb = KnowledgeBase::init(directory.path(), "Untagged pointer").unwrap();
+    let external = tempfile::tempdir().unwrap();
+    let source = external.path().join("plain-note.md");
+    fs::write(&source, "untaggedpointertoken appears once\n").unwrap();
+    assert_eq!(kb.import(&source, &[]).unwrap(), "raw/plain-note.md");
+    let mut pointers = Vec::new();
+    let sources = kb.root.join("sources");
+    if sources.is_dir() {
+        for entry in fs::read_dir(&sources).unwrap() {
+            let entry = entry.unwrap();
+            if entry.path().extension().is_some_and(|ext| ext == "md") {
+                pointers.push(fs::read_to_string(entry.path()).unwrap());
+            }
+        }
+    }
+    assert!(
+        pointers
+            .iter()
+            .any(|text| text.contains("raw/plain-note.md")),
+        "untagged import wrote no pointer"
+    );
+    kb.index(&IndexOptions::default()).unwrap();
+    let hits = kb
+        .search(&SearchOptions {
+            query: "untaggedpointertoken".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(hits.iter().any(|hit| hit.path == "raw/plain-note.md"));
+}
+
+/// A regular worktree git file is not a source and does not mark a fresh index stale.
+#[test]
+fn worktree_git_file_stays_outside_the_index() {
+    let directory = tempfile::tempdir().unwrap();
+    let kb = KnowledgeBase::init(directory.path(), "Worktree git file").unwrap();
+    fs::write(kb.root.join(".git"), "gitdir: /tmp/omni-u0-not-used\n").unwrap();
+    kb.index(&IndexOptions::default()).unwrap();
+    assert!(kb.list().unwrap().iter().all(|record| {
+        !record
+            .path
+            .split('/')
+            .any(|part| part == ".git" || part == ".omni")
+    }));
+    let report = StatusProbe::default().inspect(&kb.root);
+    assert_eq!(report.folder.added, 0, "{}", report.folder.detail);
+    assert_eq!(report.folder.state, FolderState::Current);
 }
 
 /// Repeated reconciliation retains only two recognized generations and preserves unexpected content.

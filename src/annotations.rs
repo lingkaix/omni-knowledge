@@ -134,9 +134,6 @@ pub(crate) fn imported(kb: &KnowledgeBase, metadata: &AssetMetadata) -> Result<(
         kb.config.version == 2,
         "libraries created before 7852835 are pre-release format: re-run init and re-import; use a new empty library; inventory and preview remain available"
     );
-    if metadata.tags.is_empty() && metadata.description.is_empty() {
-        return Ok(());
-    }
     let source = Arc::new(source(kb, &metadata.path)?);
     uuid::Uuid::parse_str(source.id().as_str())
         .context("M1 source identity must be an actual UUID")?;

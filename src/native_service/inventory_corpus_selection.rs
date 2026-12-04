@@ -434,7 +434,7 @@ impl Selection {
 }
 
 /// The published native generation can be searched as-is.
-/// Any doubt, including a newer page or wiki mtime, returns false so startup rebuilds.
+/// Any doubt, including a newer page, wiki, or raw mtime, returns false so startup rebuilds.
 impl NativeLibraryService {
     pub fn published_corpus_current(&self, permit: &Permit) -> bool {
         self.published_corpus_current_inner(permit).unwrap_or(false)
@@ -513,13 +513,21 @@ impl NativeLibraryService {
         let observed = offset_to_system(observed)?;
         let pages = directory_freshness(&root, "pages", observed)?;
         let wiki = directory_freshness(&root, "wiki", observed)?;
-        Ok(!matches!(
-            (pages, wiki),
-            (Freshness::Missing, Freshness::Missing)
-                | (Freshness::Newer, _)
-                | (_, Freshness::Newer)
-        ))
+        let raw = directory_freshness(&root, "raw", observed)?;
+        Ok(corpus_reusable(pages, wiki, raw))
     }
+}
+
+/// A warm corpus stays only while pages, wiki, and raw are unchanged.
+/// A raw-only addition must not stay invisible behind an unchanged page tree.
+fn corpus_reusable(pages: Freshness, wiki: Freshness, raw: Freshness) -> bool {
+    !matches!(
+        (pages, wiki, raw),
+        (Freshness::Missing, Freshness::Missing, _)
+            | (Freshness::Newer, _, _)
+            | (_, Freshness::Newer, _)
+            | (_, _, Freshness::Newer)
+    )
 }
 enum Freshness {
     Missing,
@@ -649,4 +657,37 @@ fn tree_newer(dir: &File, observed: std::time::SystemTime) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod freshness_tests {
+    use super::{Freshness, corpus_reusable};
+
+    #[test]
+    fn raw_only_addition_invalidates_a_warm_corpus() {
+        assert!(
+            !corpus_reusable(Freshness::Current, Freshness::Missing, Freshness::Newer),
+            "a newer raw tree must force refresh while pages stay current"
+        );
+        assert!(corpus_reusable(
+            Freshness::Current,
+            Freshness::Missing,
+            Freshness::Current
+        ));
+        assert!(corpus_reusable(
+            Freshness::Current,
+            Freshness::Missing,
+            Freshness::Missing
+        ));
+        assert!(!corpus_reusable(
+            Freshness::Newer,
+            Freshness::Current,
+            Freshness::Current
+        ));
+        assert!(!corpus_reusable(
+            Freshness::Missing,
+            Freshness::Missing,
+            Freshness::Current
+        ));
+    }
 }
