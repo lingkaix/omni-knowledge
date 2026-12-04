@@ -39,6 +39,7 @@ use omni_service::{
 use serde::Serialize;
 use std::{
     io::{self, Write},
+    path::Path,
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -160,6 +161,30 @@ impl NativeQueryHost {
             owner,
             session,
         })
+    }
+    /// Run the native refresh owner again. Embeddings stay off.
+    /// A wall-time or other native budget refusal is incomplete: the previous generation stays selected.
+    pub fn refresh(&self, max_millis: u64) -> Result<LexicalRefresh> {
+        let _serial = FOREGROUND
+            .lock()
+            .map_err(|_| refusal(wire::ErrorCode::Internal))?;
+        match run_refresh(
+            &self.services[0],
+            &self.owner,
+            &self.session,
+            max_millis,
+            false,
+        ) {
+            Ok(()) => Ok(LexicalRefresh {
+                complete: true,
+                embeddings: false,
+            }),
+            Err(error) if budget_refusal(&error) => Ok(LexicalRefresh {
+                complete: false,
+                embeddings: false,
+            }),
+            Err(error) => Err(error),
+        }
     }
     /// Actual selected library IDs, for request construction and labelled results only.
     pub fn library_ids(&self) -> Vec<wire::Id> {
@@ -541,13 +566,25 @@ impl Drop for OwnedClaim {
 }
 
 fn startup(service: &NativeLibraryService, owner: &Owner, session: &Session) -> Result<()> {
+    run_refresh(service, owner, session, LEGACY_MAX_MILLIS, true)
+}
+
+/// One lexical refresh. `skip_if_current` is the startup fast path.
+/// The reader passes false so a raw edit is reconciled by this same owner.
+fn run_refresh(
+    service: &NativeLibraryService,
+    owner: &Owner,
+    session: &Session,
+    max_millis: u64,
+    skip_if_current: bool,
+) -> Result<()> {
     let request = wire::decode_request(&serde_json::to_vec(
-        &serde_json::json!({"wire_version":1,"request_id":"native-startup","command":{"op":"refresh","library_id":service.library_id(),"mount_ids":[],"verification":"full_hash","embeddings":false,"operation_id":"native-startup","budget":{"max_files":LEGACY_MAX_FILES,"max_bytes":LEGACY_MAX_BYTES.to_string(),"max_millis":LEGACY_MAX_MILLIS,"max_memory_bytes":"536870912"}}}),
+        &serde_json::json!({"wire_version":1,"request_id":"native-startup","command":{"op":"refresh","library_id":service.library_id(),"mount_ids":[],"verification":"full_hash","embeddings":false,"operation_id":"native-startup","budget":{"max_files":LEGACY_MAX_FILES,"max_bytes":LEGACY_MAX_BYTES.to_string(),"max_millis":max_millis,"max_memory_bytes":"536870912"}}}),
     )?)?;
     let permit = service
         .native_scope(session, &request.command, None)
         .map_err(refusal)?;
-    if service.published_corpus_current(&permit) {
+    if skip_if_current && service.published_corpus_current(&permit) {
         return Ok(());
     }
     let mut scratch = holding(reservation(4 * MIB, 16 * MIB))?;
@@ -568,7 +605,7 @@ fn startup(service: &NativeLibraryService, owner: &Owner, session: &Session) -> 
             budget: Budget {
                 max_files: LEGACY_MAX_FILES,
                 max_bytes: LEGACY_MAX_BYTES,
-                max_millis: LEGACY_MAX_MILLIS,
+                max_millis,
                 max_memory_bytes: 4 * MIB,
             },
         },
@@ -595,7 +632,7 @@ fn startup(service: &NativeLibraryService, owner: &Owner, session: &Session) -> 
         budget: Budget {
             max_files: LEGACY_MAX_FILES,
             max_bytes: LEGACY_MAX_BYTES,
-            max_millis: LEGACY_MAX_MILLIS,
+            max_millis,
             max_memory_bytes: 512 * MIB,
         },
         reservation: reservation(need.memory_bytes.max(256 * MIB), need.temporary_bytes),
@@ -626,6 +663,41 @@ fn startup(service: &NativeLibraryService, owner: &Owner, session: &Session) -> 
     drop((returned, claim));
     Ok(())
 }
+
+/// One lexical refresh. Embeddings stay off. `complete` is false when the native budget refuses the job.
+#[derive(Debug, PartialEq, Eq)]
+pub struct LexicalRefresh {
+    pub complete: bool,
+    pub embeddings: bool,
+}
+
+/// Refresh one library through the native refresh owner. The command keeps embeddings off.
+pub fn refresh_lexical(root: &Path, max_millis: u64) -> Result<LexicalRefresh> {
+    let library = KnowledgeBase::open(root)?;
+    let host = NativeQueryHost::open(vec![library], false)?;
+    host.refresh(max_millis)
+}
+
+fn budget_refusal(error: &anyhow::Error) -> bool {
+    for cause in error.chain() {
+        if cause.downcast_ref::<knowledge_storage::Error>()
+            == Some(&knowledge_storage::Error::Budget)
+        {
+            return true;
+        }
+        let text = cause.to_string();
+        if text.contains("storage Budget")
+            || text.contains("wall-time budget exhausted")
+            || text.contains("previous generation remains selected")
+            || text.contains("budget exhausted")
+            || text.contains("BudgetExhausted")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 struct StartupRetained(Mutex<Option<NativeCorpusError>>);
 impl std::fmt::Debug for StartupRetained {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

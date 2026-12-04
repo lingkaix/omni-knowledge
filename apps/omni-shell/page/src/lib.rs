@@ -34,6 +34,7 @@ const DOCUMENT: &str = "<!DOCTYPE html>\n\
 <label>Tags <input id=\"omni-tags\" name=\"tags\"></label>\n\
 </form>\n\
 <ul id=\"omni-hits\"></ul>\n\
+<p><button id=\"omni-refresh\" type=\"button\">Refresh</button> <span id=\"omni-refresh-status\"></span></p>\n\
 <!--lifecycle-->\n\
 <script>\n\
 window.addEventListener('message', function (event) {\n\
@@ -44,9 +45,18 @@ window.addEventListener('message', function (event) {\n\
     if (window.nsh) window.nsh.postMessage(JSON.stringify({op:'seen', text: event.data}));\n\
     return;\n\
   }\n\
+  if (event.data.indexOf('\"op\":\"refresh\"') >= 0) {\n\
+    var status = document.getElementById('omni-refresh-status');\n\
+    if (status) status.textContent = event.data;\n\
+    return;\n\
+  }\n\
   if (event.data.indexOf('\"op\":\"filter\"') < 0) return;\n\
   var hits = document.getElementById('omni-hits');\n\
   if (hits) hits.textContent = event.data;\n\
+});\n\
+var refresh = document.getElementById('omni-refresh');\n\
+if (refresh) refresh.addEventListener('click', function () {\n\
+  if (window.nsh) window.nsh.postMessage(JSON.stringify({op:'refresh'}));\n\
 });\n\
 if (window.nsh) window.nsh.postMessage(JSON.stringify({op:'read', path:'raw/hello.md'}));\n\
 </script>\n\
@@ -72,6 +82,8 @@ mod tests {
         assert!(html.contains("ungoverned_source"));
         assert!(html.contains("omni-grep"));
         assert!(html.contains("omni-tags"));
+        assert!(html.contains("omni-refresh"));
+        assert!(!html.contains("embedding"));
         assert!(!html.contains("omni-lifecycle"));
         assert!(!html.contains("openkit_status"));
         assert!(!html.contains("published"));

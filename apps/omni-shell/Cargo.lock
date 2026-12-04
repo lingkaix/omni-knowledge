@@ -3068,6 +3068,7 @@ dependencies = [
  "omni-shell-page",
  "ui-bridge",
  "ui-filters",
+ "ui-settings",
 ]
 
 [[package]]
@@ -4998,6 +4999,15 @@ dependencies = [
 
 [[package]]
 name = "ui-filters"
+version = "0.1.0"
+dependencies = [
+ "omni-knowledge",
+ "serde_json",
+ "ui-bridge",
+]
+
+[[package]]
+name = "ui-settings"
 version = "0.1.0"
 dependencies = [
  "omni-knowledge",
