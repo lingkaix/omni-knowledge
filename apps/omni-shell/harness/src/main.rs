@@ -156,6 +156,7 @@ fn drive(dir: &Path, library: &ui_bridge::Library, disconnect: bool) -> Shown {
     while !port_file.exists() {
         if started.elapsed() > Duration::from_secs(10) {
             let _ = browser.kill();
+            let _ = browser.wait();
             eprintln!("chromium did not open a debugging port");
             std::process::exit(2);
         }
@@ -185,6 +186,7 @@ fn drive(dir: &Path, library: &ui_bridge::Library, disconnect: bool) -> Shown {
     loop {
         if deadline.elapsed() > Duration::from_secs(40) {
             let _ = browser.kill();
+            let _ = browser.wait();
             eprintln!("harness timed out before the reader finished\n{snap:?}");
             std::process::exit(1);
         }
@@ -251,6 +253,7 @@ fn drive(dir: &Path, library: &ui_bridge::Library, disconnect: bool) -> Shown {
     writeln!(input, "{}", serde_json::json!({"exit": true})).expect("exit");
     let _ = drive.wait();
     let _ = browser.kill();
+    let _ = browser.wait();
     snap.shown
 }
 
@@ -567,6 +570,7 @@ fn render_click(dir: &Path, library: &ui_bridge::Library, target: &str) -> Shown
     while !port_file.exists() {
         if started.elapsed() > Duration::from_secs(10) {
             let _ = browser.kill();
+            let _ = browser.wait();
             eprintln!("chromium did not open a debugging port");
             std::process::exit(2);
         }
@@ -593,6 +597,7 @@ fn render_click(dir: &Path, library: &ui_bridge::Library, target: &str) -> Shown
     loop {
         if deadline.elapsed() > Duration::from_secs(40) {
             let _ = browser.kill();
+            let _ = browser.wait();
             eprintln!("harness timed out before the accepted page finished\n{snap:?}");
             std::process::exit(1);
         }
@@ -619,6 +624,7 @@ fn render_click(dir: &Path, library: &ui_bridge::Library, target: &str) -> Shown
     writeln!(input, "{}", serde_json::json!({"exit": true})).expect("exit");
     let _ = drive.wait();
     let _ = browser.kill();
+    let _ = browser.wait();
     snap.shown
 }
 
@@ -668,7 +674,7 @@ fn show_fixture_edit() {
     let log = "# Fixture update log\n";
     let account = edit_account();
     publish_changes(
-        &account,
+        account,
         &dir,
         &repo,
         &library_id,
@@ -702,7 +708,7 @@ fn show_fixture_edit() {
     for width in [1100_u32, 600] {
         if width == 600 {
             publish_changes(
-                &account,
+                account,
                 &world.home,
                 &world.repo,
                 &world.library_id,
@@ -711,7 +717,7 @@ fn show_fixture_edit() {
                 &[("pages/one.md", world.original.as_str())],
             );
         }
-        edit_at_width(&work, &world, &account, &mut library, width);
+        edit_at_width(&work, &world, account, &mut library, width);
     }
     println!("chromium harness showed the typed conflict");
     let _ = fs::remove_dir_all(&work);
@@ -893,6 +899,7 @@ fn edit_at_width(
     while !port_file.exists() {
         if started.elapsed() > Duration::from_secs(10) {
             let _ = browser.kill();
+            let _ = browser.wait();
             eprintln!("chromium did not open a debugging port");
             std::process::exit(2);
         }
@@ -922,6 +929,7 @@ fn edit_at_width(
     loop {
         if deadline.elapsed() > Duration::from_secs(90) {
             let _ = browser.kill();
+            let _ = browser.wait();
             eprintln!("edit harness timed out at {width}px phase {phase}\n{snap:?}");
             std::process::exit(1);
         }
@@ -1049,6 +1057,7 @@ fn edit_at_width(
     writeln!(input, "{}", serde_json::json!({"exit": true})).expect("exit");
     let _ = drive.wait();
     let _ = browser.kill();
+    let _ = browser.wait();
 }
 
 fn reply_edit(
@@ -1059,23 +1068,23 @@ fn reply_edit(
     stale: bool,
     width: u32,
 ) -> Option<String> {
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(post) {
-        if value.get("op").and_then(|op| op.as_str()) == Some("saveText") {
-            if stale {
-                publish_changes(
-                    account,
-                    &world.home,
-                    &world.repo,
-                    &world.library_id,
-                    &format!("edit-winner-{width}"),
-                    false,
-                    &[("pages/one.md", world.winner.as_str())],
-                );
-            }
-            if let Err(error) = ui_bridge::bind_curator(library, post) {
-                eprintln!("save bind failed: {error:?}");
-                return None;
-            }
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(post)
+        && value.get("op").and_then(|op| op.as_str()) == Some("saveText")
+    {
+        if stale {
+            publish_changes(
+                account,
+                &world.home,
+                &world.repo,
+                &world.library_id,
+                &format!("edit-winner-{width}"),
+                false,
+                &[("pages/one.md", world.winner.as_str())],
+            );
+        }
+        if let Err(error) = ui_bridge::bind_curator(library, post) {
+            eprintln!("save bind failed: {error:?}");
+            return None;
         }
     }
     let reply = ui_filters::answer(library, post).or_else(|| ui_bridge::answer(library, post))?;
@@ -1351,6 +1360,7 @@ fn prove_line_endings(
     while !port_file.exists() {
         if started.elapsed() > Duration::from_secs(10) {
             let _ = browser.kill();
+            let _ = browser.wait();
             eprintln!("chromium did not open a debugging port");
             std::process::exit(2);
         }
@@ -1381,6 +1391,7 @@ fn prove_line_endings(
     loop {
         if deadline.elapsed() > Duration::from_secs(240) {
             let _ = browser.kill();
+            let _ = browser.wait();
             eprintln!("line-ending harness timed out on page {page_index} phase {phase}");
             std::process::exit(1);
         }
@@ -1483,6 +1494,7 @@ fn prove_line_endings(
     writeln!(input, "{}", serde_json::json!({"exit": true})).expect("exit");
     let _ = drive.wait();
     let _ = browser.kill();
+    let _ = browser.wait();
     if failed {
         std::process::exit(1);
     }
@@ -1502,6 +1514,6 @@ fn chromium_bin() -> String {
     std::process::exit(2);
 }
 
-fn html_url(path: &PathBuf) -> String {
+fn html_url(path: &Path) -> String {
     format!("file://{}", path.display())
 }

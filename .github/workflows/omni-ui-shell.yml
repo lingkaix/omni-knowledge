@@ -141,9 +141,13 @@ jobs:
           file "$bin"
           file "$bin" | grep -F arm64
           mkdir -p "$GITHUB_WORKSPACE/dist"
+          # -srcfolder alone sizes the intermediate volume below the app it copies.
+          app_mb=$(du -sm "$app" | awk '{print $1}')
+          margin_mb=128
           hdiutil create \
             -volname "Omni Knowledge" \
             -srcfolder "$app" \
+            -size "$((app_mb + margin_mb))m" \
             -ov \
             -format UDZO \
             "$GITHUB_WORKSPACE/dist/OmniKnowledge-macos-arm64-unsigned-adhoc.dmg"
@@ -208,21 +212,29 @@ jobs:
         with:
           name: omni-ui-shell-linux-x86_64-${{ github.sha }}
           path: dist
-      - name: Install the WebKit runtime, Xvfb, and Chromium
+      - name: Install the WebKit runtime and Xvfb
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y \
             xvfb libwebkitgtk-6.0-4 libgtk-4-1 ca-certificates file
-          if ! sudo apt-get install --no-install-recommends -y chromium; then
-            sudo apt-get install --no-install-recommends -y chromium-browser
-          fi
       - name: Chromium harness
         shell: bash
         run: |
           set -euo pipefail
           unset CARGO_TARGET_DIR
+          # The harness polls DevToolsActivePort in the host temp profile it created.
+          # Ubuntu's chromium apt package is the snap, whose private /tmp hides that file.
+          # The runner already has Google Chrome; do not install the snap.
+          if command -v google-chrome >/dev/null; then
+            export CHROMIUM=google-chrome
+          elif command -v google-chrome-stable >/dev/null; then
+            export CHROMIUM=google-chrome-stable
+          else
+            echo "preinstalled Google Chrome was not found" >&2
+            exit 1
+          fi
           rust=$(python3 -c 'import re; print(re.search(r"^rust = \"([^\"]+)\"", open("mise.toml").read(), re.M)[1])')
           rustup toolchain install "$rust" --profile minimal
           rustup override set "$rust"
@@ -247,6 +259,9 @@ jobs:
           printf '%s\n' 'GOVERNED-BODY-B' > "$lib/pages/home.md"
           printf '%s\n' 'pointer body' > "$lib/sources/ks_1.md"
           proof="$RUNNER_TEMP/bridge-proof.txt"
+          # Ubuntu 24.04's AppArmor blocks the user namespace bwrap uses for its
+          # loopback address. The WebKit sandbox stays enabled.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           xvfb-run -a timeout 60s env \
             OMNI_BRIDGE_PROOF="$proof" \
             "$bin" --root "$lib"
