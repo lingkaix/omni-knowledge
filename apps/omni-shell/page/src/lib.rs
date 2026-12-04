@@ -5,11 +5,25 @@
 /// Marker the packaged page shows, and that tests look for.
 pub const MARKER: &str = "omni-shell-ready";
 
-/// HTML loaded in the shell WebView.
-///
-/// The lifecycle field filter is inserted only when U2's projection exists.
+/// Scheme served by the shell for its bundled reader assets.
+pub const READER_SCHEME: &str = "omni-reader";
+
+/// Absolute URL prefix for the shell's bundled reader assets.
+pub const READER_ASSET_BASE: &str = "omni-reader://bundle/";
+
+/// HTML with relative asset links for browser fixtures that supply their own reader build.
 pub fn document() -> String {
-    DOCUMENT.replace(
+    document_at("")
+}
+
+/// HTML with absolute asset links for the shell's base-less inline WebView.
+pub fn bundled_document() -> String {
+    document_at(READER_ASSET_BASE)
+}
+
+/// Fill the static asset URL prefix and expose the lifecycle filter when supported.
+fn document_at(asset_base: &str) -> String {
+    DOCUMENT.replace("{{asset_base}}", asset_base).replace(
         "<!--lifecycle-->",
         &ui_filters::field_filter_markup(ui_filters::lifecycle_projection()),
     )
@@ -49,7 +63,7 @@ const DOCUMENT: &str = "<!DOCTYPE html>\n\
 <body><meta name=\"omni-reader-pin\" content=\"127eff70e5a3c937c77fc5034098febe3491ec48 ce9a5e1f993bfe800326285b634db116f5ae0f826fbc025c8fd2417b3928c89b 6519125adbfaebed1271dbb9cd5a91874f07826900b6c6632e371a5ba1ab3ee5\">\n\
 <p id=\"omni-shell-ready\">Omni Knowledge</p>\n\
 <div id=\"knowledge-ui\"></div>\n\
-<link rel=\"stylesheet\" href=\"reader.css\">\n\
+<link rel=\"stylesheet\" href=\"{{asset_base}}reader.css\">\n\
 <script>\n\
 window.__pending = {};\n\
 window.__formSeq = 0;\n\
@@ -83,7 +97,7 @@ window.addEventListener('message', function (event) {\n\
   }\n\
 });\n\
 </script>\n\
-<script src=\"reader.js\"></script>\n\
+<script src=\"{{asset_base}}reader.js\"></script>\n\
 <form id=\"omni-filters\">\n\
 <label>Grep <input id=\"omni-grep\" name=\"grep\"></label>\n\
 <label>Tags <input id=\"omni-tags\" name=\"tags\"></label>\n\
@@ -120,6 +134,16 @@ if (window.nsh) window.nsh.postMessage(JSON.stringify({op:'read', path:'raw/hell
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The native page selects the bundle while the browser fixture keeps its relative assets.
+    #[test]
+    fn bundled_page_uses_absolute_reader_asset_links() {
+        let html = bundled_document();
+        assert!(html.contains("href=\"omni-reader://bundle/reader.css\""));
+        assert!(html.contains("src=\"omni-reader://bundle/reader.js\""));
+        assert!(document().contains("href=\"reader.css\""));
+        assert!(document().contains("src=\"reader.js\""));
+    }
 
     #[test]
     fn placeholder_shows_the_marker_and_hides_import_and_edit() {
