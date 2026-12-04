@@ -189,6 +189,33 @@ for await (const chunk of process.stdin) {
       if (value !== `${before}${extra}`) {
         throw new Error(`append ${JSON.stringify(value)}`);
       }
+    } else if (command.backspace || command.deleteText) {
+      const encoded = JSON.stringify("textarea[aria-label=\"Page body\"]");
+      const needle = command.deleteText ? JSON.stringify(command.deleteText) : "null";
+      const changed = await evaluate(`(() => {
+        const el = document.querySelector(${encoded});
+        if (!el) return "missing";
+        el.focus();
+        const before = el.value;
+        const needle = ${needle};
+        let start;
+        let end;
+        if (needle === null) {
+          if (before.length === 0) return "empty";
+          start = before.length - 1;
+          end = before.length;
+        } else {
+          start = before.indexOf(needle);
+          if (start < 0) return "absent";
+          end = start + needle.length;
+        }
+        el.setSelectionRange(start, end);
+        document.execCommand("delete");
+        const value = el.value;
+        const expected = before.slice(0, start) + before.slice(end);
+        return value === expected ? "ok" : "mismatch";
+      })()`);
+      if (changed !== "ok") throw new Error(`edit ${changed}`);
     } else if (command.exit) {
       socket.close();
       process.exit(0);

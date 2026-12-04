@@ -7,7 +7,7 @@ import {
   type KnowledgeRead,
 } from './client';
 import { allowEdit, allowImport } from './capabilities';
-import { normalizeNewlines, restoreLineEndings } from './lineEndings';
+import { applyDelimiterEdit, openAccepted, reconstructDraft } from './lineEndings';
 import './knowledge.css';
 
 /** Host slots. The package does not know what the host renders here. */
@@ -72,8 +72,9 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
   const [searchQuery, setSearchQuery] = useState<string | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [editing, setEditing] = useState(false);
-  const [acceptedBytes, setAcceptedBytes] = useState('');
   const [draft, setDraft] = useState('');
+  const [styles, setStyles] = useState<string[]>([]);
+  const [endingsHold, setEndingsHold] = useState(false);
   const [conflict, setConflict] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
 
@@ -109,9 +110,11 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
     }
     try {
       const read = await client.read(node.id);
+      const opened = openAccepted(read.body ?? '');
       setSelected(read);
-      setAcceptedBytes(read.body ?? '');
-      setDraft(normalizeNewlines(read.body ?? ''));
+      setDraft(opened.draft);
+      setStyles(opened.styles);
+      setEndingsHold(false);
       setEditing(false);
       setConflict(null);
       setStatus(null);
@@ -158,11 +161,16 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
   async function save() {
     if (!selected) return;
     setConflict(null);
+    const body = reconstructDraft(draft, styles);
+    if (endingsHold || body === null) {
+      setStatus('Could not keep the line endings.');
+      return;
+    }
     try {
-      const body = restoreLineEndings(acceptedBytes, draft);
       const saved = await client.saveText(selected.node.id, body, selected.version);
-      setAcceptedBytes(body);
-      setDraft(normalizeNewlines(body));
+      const opened = openAccepted(body);
+      setDraft(opened.draft);
+      setStyles(opened.styles);
       setSelected({ ...selected, body, version: saved.version });
       setEditing(false);
       setStatus(null);
@@ -306,7 +314,17 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
                     <textarea
                       aria-label="Page body"
                       value={draft}
-                      onChange={(event) => setDraft(event.target.value)}
+                      onChange={(event) => {
+                        const next = event.currentTarget.value;
+                        const caret = event.currentTarget.selectionEnd;
+                        setDraft(next);
+                        if (typeof caret !== 'number') {
+                          setEndingsHold(true);
+                          setStatus('Could not keep the line endings.');
+                          return;
+                        }
+                        setStyles((current) => applyDelimiterEdit(current, draft, next, caret));
+                      }}
                     />
                   </label>
                   <Button onPress={() => void save()}>Save</Button>
