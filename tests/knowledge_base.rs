@@ -7,6 +7,7 @@ use retained::legacy_init;
 use omni_knowledge::status::{FolderState, StatusProbe, StatusReport};
 use omni_knowledge::{IndexOptions, KnowledgeBase, SearchMode, SearchOptions};
 use std::fs::{self, OpenOptions};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -1313,4 +1314,178 @@ fn public_add_keeps_an_earlier_file_complete() {
     assert_eq!(pointers.len(), 1);
     assert!(pointers[0].contains("raw/first.md"));
     assert!(!pointers[0].contains("raw/second.md"));
+}
+
+/// Names of derived-cache directories created directly inside one fixture parent.
+fn derived_cache_names(directory: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    if directory.is_dir() {
+        for entry in fs::read_dir(directory).unwrap() {
+            let name = entry.unwrap().file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("omni-knowledge-derived-") {
+                names.push(name.into_owned());
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
+/// A metadata write must refuse a derived cache inside the authored library before creating it.
+#[test]
+fn rev_probe_home_exclusion_on_metadata_first() {
+    if std::env::var_os("OMNI_REV_HOME_EXCL").is_some() {
+        let root = PathBuf::from(std::env::var_os("OMNI_REV_LIB").unwrap());
+        let kb = KnowledgeBase::open(&root).unwrap();
+        match kb.set_metadata("raw/note.txt", &["t".into()], Some("d")) {
+            Ok(()) => eprintln!("HOME_EXCL_CHILD_RESULT: Ok(())"),
+            Err(error) => {
+                eprintln!("HOME_EXCL_CHILD_RESULT: Err({error:#})");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    for alias in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let lib = directory.path().join("lib");
+        fs::create_dir(&lib).unwrap();
+        let kb = legacy_init(&lib, "Home exclusion").unwrap();
+        fs::write(kb.root.join("raw/note.txt"), "note\n").unwrap();
+        let parent = if alias {
+            let link = directory.path().join("alias");
+            std::os::unix::fs::symlink(&kb.root, &link).unwrap();
+            link
+        } else {
+            kb.root.clone()
+        };
+        let cache = parent.join("derived-inside");
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "rev_probe_home_exclusion_on_metadata_first",
+                "--nocapture",
+            ])
+            .env("OMNI_REV_HOME_EXCL", "1")
+            .env("OMNI_REV_LIB", &kb.root)
+            .env("OMNI_CACHE_DIR", &cache)
+            .env("TMPDIR", directory.path())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !cache.exists(),
+            "HOME_EXCL_EXISTS=true alias={alias} cache={}\n{stderr}",
+            cache.display()
+        );
+        assert!(
+            !output.status.success(),
+            "HOME_EXCL_CHILD_RESULT: Ok(()) alias={alias}\n{stderr}"
+        );
+        assert!(
+            stderr.contains("HOME_EXCL_CHILD_RESULT: Err"),
+            "alias={alias} stderr did not refuse: {stderr}"
+        );
+    }
+}
+
+/// Metadata-first and index-first must select one cache, on the library volume.
+#[test]
+fn rev_probe_two_volume_metadata_first_vs_index_first() {
+    if let Some(mode) = std::env::var_os("OMNI_REV_VOLUME_MODE") {
+        let root = PathBuf::from(std::env::var_os("OMNI_REV_LIB").unwrap());
+        let kb = KnowledgeBase::open(&root).unwrap();
+        if mode == "metadata-first" {
+            kb.set_metadata("raw/note.txt", &["t".into()], Some("d"))
+                .unwrap();
+        }
+        kb.index(&IndexOptions::default()).unwrap();
+        let report = StatusProbe::default().inspect(&kb.root);
+        assert_eq!(
+            report.folder.state,
+            FolderState::Current,
+            "{}",
+            report.folder.detail
+        );
+        return;
+    }
+    let stamp = std::process::id();
+    let low = PathBuf::from(format!("/tmp/omni-status-fix2-{stamp}"));
+    let high = PathBuf::from(format!(
+        "/home/simonx/.cache/openkit-tmp/omni-status-fix2-xdg-{stamp}"
+    ));
+    let _low_cleanup = scopeguard_remove(&low);
+    let _high_cleanup = scopeguard_remove(&high);
+    fs::create_dir_all(&low).unwrap();
+    fs::set_permissions(&low, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir_all(&high).unwrap();
+    fs::set_permissions(&high, fs::Permissions::from_mode(0o700)).unwrap();
+    let low_dev = fs::metadata(&low).unwrap().dev();
+    let high_dev = fs::metadata(&high).unwrap().dev();
+    assert_ne!(
+        low_dev, high_dev,
+        "two-volume fixture collapsed onto one device"
+    );
+    let mut selected = Vec::new();
+    for mode in ["index-first", "metadata-first"] {
+        let lib = low.join(mode);
+        fs::create_dir(&lib).unwrap();
+        let kb = legacy_init(&lib, mode).unwrap();
+        fs::write(kb.root.join("raw/note.txt"), "volume\n").unwrap();
+        let temporary = low.join(format!("{mode}-tmp"));
+        let xdg = high.join(mode);
+        fs::create_dir(&temporary).unwrap();
+        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir(&xdg).unwrap();
+        fs::set_permissions(&xdg, fs::Permissions::from_mode(0o700)).unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "rev_probe_two_volume_metadata_first_vs_index_first",
+                "--nocapture",
+            ])
+            .env("OMNI_REV_VOLUME_MODE", mode)
+            .env("OMNI_REV_LIB", &kb.root)
+            .env_remove("OMNI_CACHE_DIR")
+            .env("XDG_CACHE_HOME", &xdg)
+            .env("HOME", &high)
+            .env("TMPDIR", &temporary)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "mode={mode} exit {}\n{stderr}",
+            output.status
+        );
+        let xdg_entries = derived_cache_names(&xdg);
+        let tmp_entries = derived_cache_names(&temporary);
+        assert!(
+            xdg_entries.is_empty(),
+            "mode={mode} xdg_entries={xdg_entries:?}"
+        );
+        assert_eq!(
+            tmp_entries.len(),
+            1,
+            "mode={mode} tmp_entries={tmp_entries:?} xdg_entries={xdg_entries:?}"
+        );
+        selected.push(tmp_entries[0].clone());
+    }
+    assert_eq!(
+        selected[0], selected[1],
+        "index-first and metadata-first selected different caches: {selected:?}"
+    );
+}
+
+/// Removes a fixture directory when the probe returns, including after an assertion failure.
+fn scopeguard_remove(path: &Path) -> impl Drop {
+    struct Remove(PathBuf);
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _ = fs::remove_dir_all(path);
+    Remove(path.to_path_buf())
 }

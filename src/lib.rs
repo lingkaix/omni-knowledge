@@ -262,10 +262,47 @@ mod admitted {
         }
         Ok(())
     }
+    /// Refuse a cache whose existing ancestors, including a symlink alias, contain a library marker.
+    /// The walk happens before any directory is created and again on the canonical path.
+    fn reject_cache_inside_library(cache: &Path) -> Result<()> {
+        let mut pending = Some(cache);
+        while let Some(directory) = pending {
+            if fs::symlink_metadata(directory.join(CONFIG_FILE)).is_ok() {
+                bail!(
+                    "native cache parent is inside a library; explicit external startup required"
+                );
+            }
+            match fs::symlink_metadata(directory) {
+                Ok(_) => {
+                    let canonical = directory.canonicalize().with_context(|| {
+                        format!("derived cache ancestor {}", directory.display())
+                    })?;
+                    let mut canon = Some(canonical.as_path());
+                    while let Some(dir) = canon {
+                        if fs::symlink_metadata(dir.join(CONFIG_FILE)).is_ok() {
+                            bail!(
+                                "native cache parent is inside a library; explicit external startup required"
+                            );
+                        }
+                        canon = dir.parent();
+                    }
+                    return Ok(());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    pending = directory.parent();
+                }
+                Err(error) => {
+                    return Err(error).context("cannot inspect derived cache ancestor");
+                }
+            }
+        }
+        Ok(())
+    }
     /// Create or reuse the private configured cache. This does not start the process account.
     fn prepared_cache(root: Option<&Path>, excluded_home: Option<&Path>) -> Result<PathBuf> {
         let uid = rustix::process::geteuid().as_raw();
         let cache = configured_cache(root, uid)?;
+        reject_cache_inside_library(&cache)?;
         cache_outside_home(&cache, excluded_home)?;
         if let Some(parent) = cache.parent() {
             fs::create_dir_all(parent)?;
@@ -284,6 +321,7 @@ mod admitted {
             bail!("derived cache is not an owned private native directory");
         }
         let cache = cache.canonicalize()?;
+        reject_cache_inside_library(&cache)?;
         cache_outside_home(&cache, excluded_home)?;
         if let Some(root) = root {
             anyhow::ensure!(
@@ -295,8 +333,8 @@ mod admitted {
         Ok(cache)
     }
     /// Start the process account on the configured cache when retained storage runs first.
-    /// The next publication still qualifies the library volume and records the namespace.
-    pub(crate) fn start_configured_account() -> Result<()> {
+    /// A known library root selects the same volume index would, and excludes that home.
+    pub(crate) fn start_configured_account(root: Option<&Path>) -> Result<()> {
         if Account::current().is_ok() {
             return Ok(());
         }
@@ -306,7 +344,7 @@ mod admitted {
         if Account::current().is_ok() {
             return Ok(());
         }
-        let cache = prepared_cache(None, None)?;
+        let cache = prepared_cache(root, root)?;
         Account::start(
             File::open(&cache)?,
             Configuration {
