@@ -1,6 +1,8 @@
-//! One NSH window. The WebView loads a placeholder page.
+//! One NSH window. The WebView loads the shell page and answers scoped reads.
 //!
-//! `nsh.json` `"root"` names [`Shell`]. Edit, import, and the knowledge bridge stay out of this crate.
+//! `nsh.json` `"root"` names [`Shell`]. Import and Edit stay out of this crate.
+//! `OMNI_LIBRARY` selects the one root. `OMNI_BRIDGE_DISCONNECT` posts nothing.
+//! `OMNI_BRIDGE_PROOF` receives the page echo, then the process exits.
 
 use nsh_core::element::desktop::window as app_window;
 use nsh_core::prelude::*;
@@ -24,9 +26,27 @@ fn window_content() -> impl IntoElement {
             .element_ref(&web)
             .flex_1()
             .on_message(move |data: &str| {
-                if let Some(reply) = omni_shell_page::reply(data) {
+                if std::env::var_os("OMNI_BRIDGE_DISCONNECT").is_some() {
+                    return;
+                }
+                if let Some(reply) = bridge_reply(data) {
                     web.post_message(reply);
+                } else if let Some(reply) = omni_shell_page::reply(data) {
+                    web.post_message(reply);
+                }
+                if let Ok(path) = std::env::var("OMNI_BRIDGE_PROOF")
+                    && data.contains("\"op\":\"seen\"")
+                    && data.contains("ungoverned_source")
+                {
+                    let _ = std::fs::write(path, data);
+                    std::process::exit(0);
                 }
             }),
     )
+}
+
+fn bridge_reply(data: &str) -> Option<String> {
+    let root = std::env::var_os("OMNI_LIBRARY")?;
+    let library = ui_bridge::open(std::path::Path::new(&root)).ok()?;
+    ui_bridge::answer(&library, data)
 }

@@ -193,3 +193,76 @@ jobs:
           path: dist
           if-no-files-found: error
           retention-days: 14
+
+  linux-packaged-bridge:
+    name: linux-packaged-bridge
+    needs: [linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Download the packaged Linux shell
+        uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v4.2.1
+        with:
+          name: omni-ui-shell-linux-x86_64-${{ github.sha }}
+          path: dist
+      - name: Install the WebKit runtime, Xvfb, and Chromium
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            xvfb libwebkitgtk-6.0-0 libgtk-4-1 ca-certificates file
+          if ! sudo apt-get install --no-install-recommends -y chromium; then
+            sudo apt-get install --no-install-recommends -y chromium-browser
+          fi
+      - name: Chromium harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset CARGO_TARGET_DIR
+          rust=$(python3 -c 'import re; print(re.search(r"^rust = \"([^\"]+)\"", open("mise.toml").read(), re.M)[1])')
+          rustup toolchain install "$rust" --profile minimal
+          rustup override set "$rust"
+          cargo run --quiet --manifest-path apps/omni-shell/Cargo.toml -p omni-shell-harness
+      - name: Launch the packaged ELF under Xvfb
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar -xzf dist/OmniKnowledge-linux-x86_64.tar.gz -C "$RUNNER_TEMP"
+          bin=
+          while IFS= read -r path; do
+            if file "$path" | grep -q 'ELF 64-bit' && file "$path" | grep -q 'x86-64'; then
+              test -z "$bin"
+              bin=$path
+            fi
+          done < <(find "$RUNNER_TEMP" -type f)
+          test -n "$bin"
+          lib="$RUNNER_TEMP/library"
+          mkdir -p "$lib/raw" "$lib/pages" "$lib/sources"
+          printf '%s\n' '{"version":2,"name":"Bridge","text_root":"pages"}' > "$lib/omni-knowledge.json"
+          printf '%s\n' 'bridge raw hello' > "$lib/raw/hello.md"
+          printf '%s\n' 'GOVERNED-BODY-B' > "$lib/pages/home.md"
+          printf '%s\n' 'pointer body' > "$lib/sources/ks_1.md"
+          proof="$RUNNER_TEMP/bridge-proof.txt"
+          xvfb-run -a timeout 60s env \
+            OMNI_LIBRARY="$lib" \
+            OMNI_BRIDGE_PROOF="$proof" \
+            "$bin"
+          test -s "$proof"
+          grep -F 'bridge raw hello' "$proof"
+          if grep -F 'GOVERNED-BODY-B' "$proof"; then exit 1; fi
+          if grep -F 'published' "$proof"; then exit 1; fi
+          disconnected="$RUNNER_TEMP/bridge-disconnected.txt"
+          set +e
+          xvfb-run -a timeout 20s env \
+            OMNI_LIBRARY="$lib" \
+            OMNI_BRIDGE_PROOF="$disconnected" \
+            OMNI_BRIDGE_DISCONNECT=1 \
+            "$bin"
+          code=$?
+          set -e
+          test "$code" -ne 0
+          test ! -e "$disconnected"
