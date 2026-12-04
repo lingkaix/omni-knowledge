@@ -21,14 +21,16 @@ pub use crate::native_service::{
 };
 
 use crate::{
-    KnowledgeBase,
-    native_service::{NativeJobPlan, NativeQueryLibraryInput, NativeTupleRead},
+    KnowledgeBase, admitted,
+    native_service::{
+        IncompleteInventory, NativeJobPlan, NativeQueryLibraryInput, NativeTupleRead,
+    },
 };
 use anyhow::{Context, Result, bail};
 use knowledge_core::{
     admission::{Account, Decision, Holding, Origin},
     backend::Budget,
-    jobs::{Claim, Outcome, Priority, Reservation},
+    jobs::{Cancellation, Claim, Outcome, Priority, Reservation},
 };
 use knowledge_retrieval::Work;
 use knowledge_storage::Preflight;
@@ -39,8 +41,9 @@ use omni_service::{
 use serde::Serialize;
 use std::{
     io::{self, Write},
+    path::Path,
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 const MIB: u64 = 1024 * 1024;
@@ -113,6 +116,15 @@ fn code(error: &anyhow::Error) -> wire::ErrorCode {
         .map_or_else(|| NativeTupleQuery::failure_code(error), |error| error.0)
 }
 
+/// Checks the foreground product's supported library format before any refresh work.
+fn require_native_library(library: &KnowledgeBase) -> Result<()> {
+    anyhow::ensure!(
+        library.config.version == 2,
+        "libraries created before 7852835 are pre-release format: re-run init and re-import; use a new empty library; inventory and preview remain available"
+    );
+    Ok(())
+}
+
 /// Foreground adapter over the existing selected owners, M1 producer and ONE native query queue.
 /// Startup is an owner-launched local Refresh, before read-only agent requests are accepted.
 pub struct NativeQueryHost {
@@ -125,10 +137,7 @@ impl NativeQueryHost {
     /// Select the actual local homes, activate their native corpus, then install agent policy.
     pub fn open(libraries: Vec<KnowledgeBase>, read_only: bool) -> Result<Self> {
         anyhow::ensure!(!libraries.is_empty(), "select a local library");
-        anyhow::ensure!(
-            libraries.iter().all(|library| library.config.version == 2),
-            "libraries created before 7852835 are pre-release format: re-run init and re-import; use a new empty library; inventory and preview remain available"
-        );
+        libraries.iter().try_for_each(require_native_library)?;
         let _foreground = FOREGROUND
             .lock()
             .map_err(|_| refusal(wire::ErrorCode::Internal))?;
@@ -141,7 +150,8 @@ impl NativeQueryHost {
             let session = service
                 .connect_selected(&selection, TransportFacts::OwnerStdio)
                 .map_err(refusal)?;
-            startup(&service, &owner, &session)?;
+            let deadline = refresh_deadline(LEGACY_MAX_MILLIS)?;
+            run_refresh(&service, &owner, &session, deadline, true)?;
             services.push(service);
             selections.push(selection);
         }
@@ -540,16 +550,92 @@ impl Drop for OwnedClaim {
     }
 }
 
-fn startup(service: &NativeLibraryService, owner: &Owner, session: &Session) -> Result<()> {
+/// The result of one reader refresh with embeddings disabled.
+#[derive(Debug, PartialEq, Eq)]
+pub struct LexicalRefresh {
+    /// True once the complete new generation has been selected durably.
+    pub complete: bool,
+    /// Whether embedding work was enabled. Lexical refresh always reports false.
+    pub embeddings: bool,
+}
+
+/// Refreshes one local library within the caller's wall-time budget using the native owner.
+/// A budget refusal or incomplete inventory returns an incomplete result with the previous selector.
+pub fn refresh_lexical(root: &Path, max_millis: u64) -> Result<LexicalRefresh> {
+    let deadline = refresh_deadline(max_millis)?;
+    let library = KnowledgeBase::open(root)?;
+    require_native_library(&library)?;
+    let result = (|| {
+        remaining_refresh_millis(deadline, Instant::now())?;
+        let _foreground = FOREGROUND
+            .lock()
+            .map_err(|_| refusal(wire::ErrorCode::Internal))?;
+        remaining_refresh_millis(deadline, Instant::now())?;
+        let (_, owner) = NativeAuthority::new();
+        let (service, selection) =
+            NativeLibraryService::ordinary_local_owned(library, policy(false), &owner)?;
+        let session = service
+            .connect_selected(&selection, TransportFacts::OwnerStdio)
+            .map_err(refusal)?;
+        run_refresh(&service, &owner, &session, deadline, false)
+    })();
+    let complete = match result {
+        Ok(()) => true,
+        Err(error) if refresh_budget_refused(&error) || error.is::<IncompleteInventory>() => false,
+        Err(error) => return Err(error),
+    };
+    Ok(LexicalRefresh {
+        complete,
+        embeddings: false,
+    })
+}
+
+/// Converts the caller's finite wall allowance into the shared monotonic deadline.
+fn refresh_deadline(max_millis: u64) -> Result<Instant> {
+    wire::UnsignedInteger::new(max_millis)?;
+    Instant::now()
+        .checked_add(Duration::from_millis(max_millis))
+        .context("refresh deadline overflow")
+}
+
+/// Quotes a whole-millisecond phase against the same caller deadline.
+fn remaining_refresh_millis(deadline: Instant, now: Instant) -> Result<u64> {
+    let remaining = u64::try_from(deadline.saturating_duration_since(now).as_millis())?;
+    anyhow::ensure!(remaining > 0, admitted::Stopped(Cancellation::Deadline));
+    Ok(remaining)
+}
+
+/// Recognizes typed resource and wall-time refusals through the native error chain.
+fn refresh_budget_refused(error: &anyhow::Error) -> bool {
+    use knowledge_processing::worker::WorkerFailure;
+    code(error) == wire::ErrorCode::BudgetExhausted
+        || error.chain().any(|cause| {
+            matches!(
+                cause.downcast_ref::<admitted::Stopped>(),
+                Some(admitted::Stopped(Cancellation::Deadline))
+            ) || cause.downcast_ref::<WorkerFailure>() == Some(&WorkerFailure::Deadline)
+        })
+}
+
+/// Reconciles and activates once. Automatic startup alone may reuse a current tuple.
+fn run_refresh(
+    service: &NativeLibraryService,
+    owner: &Owner,
+    session: &Session,
+    deadline: Instant,
+    skip_if_current: bool,
+) -> Result<()> {
+    let max_millis = remaining_refresh_millis(deadline, Instant::now())?;
     let request = wire::decode_request(&serde_json::to_vec(
-        &serde_json::json!({"wire_version":1,"request_id":"native-startup","command":{"op":"refresh","library_id":service.library_id(),"mount_ids":[],"verification":"full_hash","embeddings":false,"operation_id":"native-startup","budget":{"max_files":LEGACY_MAX_FILES,"max_bytes":LEGACY_MAX_BYTES.to_string(),"max_millis":LEGACY_MAX_MILLIS,"max_memory_bytes":"536870912"}}}),
+        &serde_json::json!({"wire_version":1,"request_id":"native-refresh","command":{"op":"refresh","library_id":service.library_id(),"mount_ids":[],"verification":"full_hash","embeddings":false,"operation_id":"native-refresh","budget":{"max_files":LEGACY_MAX_FILES,"max_bytes":LEGACY_MAX_BYTES.to_string(),"max_millis":max_millis,"max_memory_bytes":"536870912"}}}),
     )?)?;
     let permit = service
         .native_scope(session, &request.command, None)
         .map_err(refusal)?;
-    if service.published_corpus_current(&permit) {
+    if skip_if_current && service.published_corpus_current(&permit) {
         return Ok(());
     }
+    let max_millis = remaining_refresh_millis(deadline, Instant::now())?;
     let mut scratch = holding(reservation(4 * MIB, 16 * MIB))?;
     let context = match holding(reservation(2 * MIB, 0)) {
         Ok(value) => value,
@@ -568,7 +654,7 @@ fn startup(service: &NativeLibraryService, owner: &Owner, session: &Session) -> 
             budget: Budget {
                 max_files: LEGACY_MAX_FILES,
                 max_bytes: LEGACY_MAX_BYTES,
-                max_millis: LEGACY_MAX_MILLIS,
+                max_millis,
                 max_memory_bytes: 4 * MIB,
             },
         },
@@ -589,13 +675,15 @@ fn startup(service: &NativeLibraryService, owner: &Owner, session: &Session) -> 
         usage.pending == 0 && usage.unsettled == 0,
         FaceRefusal(wire::ErrorCode::Busy, None)
     );
+    let claim_start = Instant::now();
+    let max_millis = remaining_refresh_millis(deadline, claim_start)?;
     let submitted = job.submit(NativeJobPlan {
-        operation_id: "native-startup",
-        job_id: "native-startup",
+        operation_id: "native-refresh",
+        job_id: "native-refresh",
         budget: Budget {
             max_files: LEGACY_MAX_FILES,
             max_bytes: LEGACY_MAX_BYTES,
-            max_millis: LEGACY_MAX_MILLIS,
+            max_millis,
             max_memory_bytes: 512 * MIB,
         },
         reservation: reservation(need.memory_bytes.max(256 * MIB), need.temporary_bytes),
@@ -603,7 +691,7 @@ fn startup(service: &NativeLibraryService, owner: &Owner, session: &Session) -> 
         max_attempts: 1,
     })?;
     let account = Account::current()?;
-    let Some(claim) = account.queue().claim(Instant::now())? else {
+    let Some(claim) = account.queue().claim(claim_start)? else {
         account.queue().cancel(submitted.job, job.key())?;
         account.queue().retire(submitted.job, job.key())?;
         bail!(FaceRefusal(wire::ErrorCode::Busy, None))
@@ -613,39 +701,54 @@ fn startup(service: &NativeLibraryService, owner: &Owner, session: &Session) -> 
         account.queue().retire(submitted.job, job.key())?;
         return Err(OwnedClaim(Some(Arc::new(claim))).into());
     }
-    let (draft, _) = job
-        .activate_corpus(claim, |_| {})
-        .map_err(|error| StartupRetained(Mutex::new(Some(error))))?;
-    let (returned, claim) = draft
-        .into_job()
-        .map_err(|draft| StartupRetained(Mutex::new(Some(draft))))?;
-    account
-        .queue()
-        .settle(&claim, returned.key(), Outcome::Completed)?;
+    let (draft, outcome, failure) = match job.activate_corpus(claim, |_| {}) {
+        Ok((draft, _)) => (draft, Outcome::Completed, None),
+        Err(error) if refresh_budget_refused(error.cause()) => {
+            let (draft, cause) = error.into_parts();
+            if draft.publication_is_durable() {
+                // The selector already committed. Optional old-data retirement can wait.
+                (draft, Outcome::Completed, None)
+            } else {
+                (draft, Outcome::Partial, Some(cause))
+            }
+        }
+        Err(error) => return Err(RefreshRetained::new(error).into()),
+    };
+    let (returned, claim) = draft.into_job().map_err(RefreshRetained::new)?;
+    account.queue().settle(&claim, returned.key(), outcome)?;
     account.queue().retire(submitted.job, returned.key())?;
-    drop((returned, claim));
-    Ok(())
+    failure.map_or(Ok(()), Err)
 }
-struct StartupRetained(Mutex<Option<NativeCorpusError>>);
-impl std::fmt::Debug for StartupRetained {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("StartupRetained")
+
+/// Retains a draft that still owns native consumers and exposes its cleanup cause.
+struct RefreshRetained {
+    _draft: Mutex<NativeCorpusDraft>,
+    cause: anyhow::Error,
+}
+impl RefreshRetained {
+    /// Moves the actual owner and cause into an error that can cross the adapter boundary.
+    fn new(error: NativeCorpusError) -> Self {
+        let (draft, cause) = error.into_parts();
+        Self {
+            _draft: Mutex::new(draft),
+            cause,
+        }
     }
 }
-impl std::fmt::Display for StartupRetained {
+impl std::fmt::Debug for RefreshRetained {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("native startup consumers remain retained")
+        f.write_str("RefreshRetained")
     }
 }
-impl std::error::Error for StartupRetained {}
-impl Drop for StartupRetained {
-    fn drop(&mut self) {
-        drop(
-            self.0
-                .get_mut()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .take(),
-        );
+impl std::fmt::Display for RefreshRetained {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("native refresh consumers remain retained")
+    }
+}
+impl std::error::Error for RefreshRetained {
+    /// Returns the real native cleanup failure while this error retains the draft.
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.cause.as_ref())
     }
 }
 

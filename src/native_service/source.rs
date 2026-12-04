@@ -219,14 +219,7 @@ impl NativeSource {
         expected: Key<'_>,
     ) -> Result<Self> {
         Self::open_controlled(library, path, permit, budget, || {
-            anyhow::ensure!(
-                std::time::Instant::now() < claim.deadline(),
-                "aggregate Refresh deadline elapsed"
-            );
-            if let Some(stop) = claim.stop_requested(expected)? {
-                return Err(admitted::Stopped(stop).into());
-            }
-            Ok(())
+            admitted::refresh_checkpoint(claim, expected)
         })
     }
     fn open_controlled(

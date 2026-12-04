@@ -1,7 +1,10 @@
 //! Actual bounded M1 -> M3 -> held representation -> SAME kernel corpus producer.
 //! Drafts retain the real job/Claim; preparing lexical components is NOT tuple activation.
 use super::*;
-use knowledge_core::admission::{Decision, Waiting};
+use knowledge_core::{
+    admission::{Decision, Waiting},
+    jobs::Cancellation,
+};
 use knowledge_processing::embedding::funded::FundedTextProvider;
 use knowledge_retrieval::KernelError;
 use knowledge_retrieval::{
@@ -352,7 +355,19 @@ impl NativeRefreshJob {
     }
 }
 impl NativeCorpusDraft {
+    /// Returns a failed draft with any remaining processing scope still owned by the draft.
     fn error(self, cause: anyhow::Error) -> NativeCorpusError {
+        let cause = match cause.downcast::<NativeRefreshScopeError>() {
+            Ok(error) => {
+                let (scope, cause) = error.into_parts();
+                self.refusals
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .push(scope);
+                cause
+            }
+            Err(cause) => cause,
+        };
         NativeCorpusError {
             cause,
             owner: Box::new(self),
@@ -367,11 +382,7 @@ impl NativeCorpusDraft {
     fn check(&self) -> Result<()> {
         self.job.cause.check()?;
         self.job.permit.check().map_err(refused_error)?;
-        let claim = self.actual_claim()?;
-        anyhow::ensure!(
-            Instant::now() < claim.deadline() && claim.stop_requested(self.job.key())?.is_none(),
-            "corpus stopped"
-        );
+        admitted::refresh_checkpoint(self.actual_claim()?, self.job.key())?;
         if let Some(files) = &self.files {
             files.check()?;
             if let Some(expected) = self.sealed_files {
@@ -620,6 +631,12 @@ impl NativeCorpusDraft {
             .extend(retained);
         anyhow::ensure!(complete, "actual SDK scopes still have live owners");
         Ok(())
+    }
+    /// Reports whether the actual selector switch finished durably before any retirement work.
+    pub(crate) fn publication_is_durable(&self) -> bool {
+        self.selection
+            .as_ref()
+            .is_some_and(|state| state.phase == selection::Phase::Durable)
     }
     /// End this synchronous draft's buffers/FDs first and return its SAME actual job and Claim
     /// without implicit success/queue settlement. A still-live native reader returns its actual owner.
@@ -924,7 +941,7 @@ impl NativeCorpusDraft {
                 anyhow::ensure!(
                     self.sources < self.actual_claim()?.budget().max_files
                         && self.source_bytes <= self.actual_claim()?.budget().max_bytes,
-                    "aggregate source budget exhausted"
+                    refused_error(wire::ErrorCode::BudgetExhausted)
                 );
                 self.phase_storage(512 * 1024 * 1024, progress)?;
                 let verification = self.actual_claim()?.budget();
@@ -1299,7 +1316,7 @@ impl NativeCorpusDraft {
         let guard_data = data.clone();
         let control = Control::guarded(
             claim.deadline(),
-            Arc::new(move || guard_data.check().is_ok()),
+            Arc::new(move || guard_data.check_for_kernel()),
         );
         let result = (|| -> Result<String> {
             let native = KernelAdapter::open_held(
@@ -1574,16 +1591,37 @@ impl DirectoryInputs {
     fn check(&self) -> Result<()> {
         self.job.cause.check()?;
         self.target.check()?;
-        anyhow::ensure!(
-            Instant::now() < self.claim.deadline()
-                && self.claim.stop_requested(self.job.key())?.is_none(),
-            "native corpus stopped"
-        );
+        admitted::refresh_checkpoint(&self.claim, self.job.key())?;
         anyhow::ensure!(
             stamp(&self.tape)? == self.version,
             "held representation changed"
         );
         Ok(())
+    }
+
+    /// Preserves the first guard refusal through the kernel's boolean cancellation boundary.
+    fn check_for_kernel(&self) -> bool {
+        let Err(cause) = self.check() else {
+            return true;
+        };
+        let mut errors = self
+            .source_errors
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if errors.is_empty() {
+            errors.push(cause);
+        }
+        false
+    }
+
+    /// Preserves the native cause when the kernel can return only its boundary error.
+    fn retain_failure(&self, cause: anyhow::Error) -> KernelError {
+        let mapped = kernel_mapped(&cause);
+        self.source_errors
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push(cause);
+        mapped
     }
 }
 struct NativeInputs(Arc<DirectoryInputs>);
@@ -1625,6 +1663,15 @@ fn read_allowance_failure(error: &anyhow::Error) -> bool {
     )
 }
 fn kernel_mapped(error: &anyhow::Error) -> KernelError {
+    if matches!(
+        error.downcast_ref::<admitted::Stopped>(),
+        Some(admitted::Stopped(Cancellation::Deadline))
+    ) {
+        return KernelError {
+            code: "resource-limited".into(),
+            message: "native corpus deadline elapsed".into(),
+        };
+    }
     if read_allowance_failure(error) {
         kernel_budget()
     } else {
@@ -1667,15 +1714,7 @@ impl ByteDirectory for NativeInputs {
             .processing(&self.0.claim, observed, self.0.claim.budget())
         {
             Ok(processing) => processing,
-            Err(cause) => {
-                let mapped = kernel_mapped(&cause);
-                self.0
-                    .source_errors
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(cause);
-                return Err(mapped);
-            }
+            Err(cause) => return Err(self.0.retain_failure(cause)),
         };
         let facts = processing.source_facts();
         if facts.0 != part.document.key.id
@@ -1728,7 +1767,7 @@ impl ByteHandle for NativeSlice {
                 .context("source scope unavailable")?
                 .check(&self.owner.claim)
         };
-        let error = |_| std::io::Error::other("actual native corpus source changed");
+        let error = |cause| std::io::Error::other(self.owner.retain_failure(cause));
         check().map_err(error)?;
         if range.start > range.end || range.end > self.length || range.len() > READ_WINDOW {
             return Err(std::io::Error::other("native range exceeds prepaid window"));

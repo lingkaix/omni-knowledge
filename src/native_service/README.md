@@ -192,4 +192,7 @@ Retain that same live Claim until the last archive/range/result is destroyed, th
 
 `prepare_corpus_refresh` initializes the existing kernel runtime before queue admission and returns the existing owned refresh job.
 Its `activate_corpus` builds, seals, selects and retires through the existing tuple owner; the caller still settles the same real job after all consumers.
+`reader_settings::refresh_lexical` selects the local owner directly and shares one caller deadline between inventory and activation.
+An expired preselection draft keeps the previous selector and retains its native failure through collection and job settlement.
+If the selector is already durable, an expiry in old-generation retirement preserves the completed refresh.
 These ports do not assert automatic CLI/MCP routing, installed artifact acceptance, external host publication or native macOS execution.

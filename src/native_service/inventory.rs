@@ -33,6 +33,16 @@ use std::sync::Arc;
 #[cfg(test)]
 thread_local! {static TEST_QUERY_INPUT_OBJECTS:std::cell::Cell<u64>=const{std::cell::Cell::new(0)};}
 
+/// A partial native scan leaves the previous corpus selected.
+#[derive(Debug)]
+pub(crate) struct IncompleteInventory;
+impl std::fmt::Display for IncompleteInventory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("native inventory scan is partial; previous generation remains selected")
+    }
+}
+impl std::error::Error for IncompleteInventory {}
+
 /// Actual native inventory owner, immutable context epoch and complete persisted scan.
 /// This is neither a serialized observation nor permission to select another library/receiver.
 pub struct NativeInventory {
@@ -636,10 +646,7 @@ impl NativeLibraryService {
             preflight,
         )?;
         permit.check().map_err(refused_error)?;
-        anyhow::ensure!(
-            reconciled.complete,
-            "native inventory scan is partial; previous generation remains selected"
-        );
+        anyhow::ensure!(reconciled.complete, IncompleteInventory);
         let scan = reconciled
             .last_complete
             .clone()

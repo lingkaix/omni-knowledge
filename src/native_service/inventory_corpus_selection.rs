@@ -317,6 +317,7 @@ impl Selection {
         owner.check()?;
         self.check(owner)?;
         self.check_expected()?;
+        admitted::refresh_checkpoint(owner.actual_claim()?, owner.job.key())?;
         let candidate = self.candidate.as_ref().expect("actual candidate");
         rustix::fs::renameat(
             &self.namespace,
@@ -434,7 +435,7 @@ impl Selection {
 }
 
 /// The published native generation can be searched as-is.
-/// Any doubt, including a newer page, wiki, or raw mtime, returns false so startup rebuilds.
+/// Any doubt, including newer file contents or directory changes, makes startup rebuild.
 impl NativeLibraryService {
     pub fn published_corpus_current(&self, permit: &Permit) -> bool {
         self.published_corpus_current_inner(permit).unwrap_or(false)
@@ -626,15 +627,11 @@ fn directory_freshness(
             }
             Err(error) => return Err(error.into()),
         };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Ok(if meta.modified()? > observed {
-            Freshness::Newer
-        } else {
-            Freshness::Current
-        });
-    }
-    if meta.modified()? > observed {
+    if newer_than_checkpoint(&meta, observed)? {
         return Ok(Freshness::Newer);
+    }
+    if !meta.is_dir() {
+        return Ok(Freshness::Current);
     }
     let dir = open_directory(root, name)?;
     if tree_newer(&dir, std::path::Path::new(name), observed, filter)? {
@@ -642,6 +639,24 @@ fn directory_freshness(
     } else {
         Ok(Freshness::Current)
     }
+}
+/// Directory change time also records membership changes after an archive restores mtime.
+fn newer_than_checkpoint(
+    meta: &std::fs::Metadata,
+    observed: std::time::SystemTime,
+) -> Result<bool> {
+    if meta.modified()? > observed {
+        return Ok(true);
+    }
+    if !meta.is_dir() {
+        return Ok(false);
+    }
+    let observed = observed.duration_since(std::time::UNIX_EPOCH)?;
+    Ok((i128::from(meta.ctime()), meta.ctime_nsec())
+        > (
+            i128::from(observed.as_secs()),
+            i64::from(observed.subsec_nanos()),
+        ))
 }
 /// Walks only retained corpus paths while checking for changes since the checkpoint.
 fn tree_newer(
@@ -661,7 +676,7 @@ fn tree_newer(
         let mut path = std::path::PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
         path.push(&name);
         let meta = std::fs::symlink_metadata(&path)?;
-        if meta.modified()? > observed {
+        if newer_than_checkpoint(&meta, observed)? {
             return Ok(true);
         }
         if meta.file_type().is_symlink() || !meta.is_dir() {

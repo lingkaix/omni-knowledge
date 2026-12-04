@@ -94,6 +94,10 @@ Label it metadata observation with an unverified digest, not a fabricated kernel
 Unavailable originals, stale observations, pending hashes/extraction/embeddings, unsupported processors, failures, and stopped work remain explicit.
 A successful complete scan can remove deleted sources from current retrieval while retaining annotations/journal tombstones.
 Offline/incomplete scans cannot manufacture deletion or silently certify current original content from cache.
+An explicit lexical refresh spends one wall budget across inventory and native corpus activation, with embeddings disabled.
+If that budget stops the work before selection, report an incomplete refresh and leave the previously selected generation in place.
+An expiry during retirement of prior generated data leaves an already durable publication complete.
+The local warm check observes directory change time as well as modification time, so timestamp-preserving copies can invalidate a corpus through changed membership.
 Exclusions apply before corpus statistics, candidate enumeration, and vector distance eligibility, not only final result filtering.
 No names, counts, snippets, or history of excluded sources leak through a public result.
 The [library corpus rules](storage.md#library-corpus-exclusions) also determine which home entries are indexed.

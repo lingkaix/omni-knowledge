@@ -445,6 +445,20 @@ mod admitted {
         }
     }
     impl std::error::Error for Stopped {}
+    /// Checks the shared deadline and cancellation state of one actual refresh claim.
+    pub(super) fn refresh_checkpoint(
+        claim: &knowledge_core::jobs::Claim,
+        key: knowledge_core::jobs::Key<'_>,
+    ) -> Result<()> {
+        if let Some(stop) = claim.stop_requested(key)? {
+            return Err(Stopped(stop).into());
+        }
+        anyhow::ensure!(
+            Instant::now() < claim.deadline(),
+            Stopped(knowledge_core::jobs::Cancellation::Deadline)
+        );
+        Ok(())
+    }
     pub(super) fn funded_checkpoint(funding: &Funding<'_>) -> Result<()> {
         checkpoint()?;
         if let Funding::Claim { claim, expected } | Funding::ClaimStage { claim, expected } =
@@ -2991,6 +3005,7 @@ pub mod native_service {
     mod models;
     #[cfg(test)]
     mod publication_tests;
+    pub mod reader_settings;
     mod source;
     use super::*;
     use base64::Engine;
@@ -3001,6 +3016,7 @@ pub mod native_service {
     };
     pub use extraction::{NativeDerivedRecipe, NativePublicationPlan};
     pub use held::{NativeEpubMember, NativeEpubPlan, NativeVideoPlan};
+    pub(crate) use inventory::IncompleteInventory;
     pub use inventory::{
         EncodedResponse, NativeBm25Run, NativeCorpusCoverage, NativeCorpusDraft, NativeCorpusError,
         NativeCorpusProgress, NativeCorpusRetirement, NativeInventory, NativeInventoryPage,
