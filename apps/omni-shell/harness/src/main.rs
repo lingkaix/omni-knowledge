@@ -10,19 +10,12 @@ use std::process::Command;
 fn main() {
     let dir = env::temp_dir().join(format!("omni-shell-harness-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(dir.join("raw")).expect("fixture");
-    fs::create_dir_all(dir.join("pages")).expect("fixture");
-    fs::write(
-        dir.join("omni-knowledge.json"),
-        r#"{"name":"Bridge","text_root":"pages"}"#,
-    )
-    .expect("marker");
+    omni_knowledge::KnowledgeBase::init(&dir, "Filters").expect("library");
     fs::write(dir.join("raw/hello.md"), "bridge raw hello\n").expect("raw");
     fs::write(dir.join("pages/home.md"), "GOVERNED-BODY-B\n").expect("home");
     note(&dir, "raw/yes.md", "alpha, beta", "positive needle\n");
     note(&dir, "raw/missing-tag.md", "alpha", "positive needle\n");
     note(&dir, "raw/missing-needle.md", "alpha, beta", "quiet line\n");
-    note(&dir, "loose.md", "alpha, beta", "positive needle\n");
 
     let library = ui_bridge::open(&dir).expect("open");
     let reply =
@@ -71,7 +64,6 @@ fn main() {
         || dom.contains("omni-lifecycle")
         || dom.contains("openkit_status")
         || !dom.contains("raw/yes.md")
-        || !dom.contains("loose.md")
         || dom.contains("missing-tag")
         || dom.contains("missing-needle")
     {

@@ -8,4 +8,4 @@ The download directory contains both archives, `LICENSE`, `NOTICES.txt`, `LAUNCH
 
 `OMNI_LIBRARY` selects that root for the packaged shell. The page reads `raw/hello.md` and shows it as `ungoverned_source`. A file under the declared text root is not read and is not labeled published. `linux-packaged-bridge` launches the Linux ELF under Xvfb. `OMNI_BRIDGE_DISCONNECT` makes that job fail.
 
-Grep and tag intersection scan raw originals and other ungoverned text. A hit must contain the text and every requested tag. The lifecycle field filter stays off the page until the query projection exists, and only then does it call the query owner.
+Grep and tag intersection call native search for this library. A hit is a native grep file that has every requested tag. The reply reports the native limit and coverage. The reader does not scan bodies or parse tags. The lifecycle field filter stays off the page until the query projection exists, and only then does it call the query owner.

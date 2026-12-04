@@ -1,9 +1,77 @@
-//! Reader filters on the native service.
+//! Native grep for the reader.
 //!
-//! U2 supplies the lifecycle projection at [`lifecycle_projection`].
-//! Until then the reader shows no lifecycle field filter, and [`field_filter`]
-//! does not call the query owner.
+//! This is `omni search --mode grep --tag`: one selected library, the grep method,
+//! exact tag filters, and the native limit. The UI maps the result. It does not scan.
 
-pub use ui_filters::{
-    Error, Hit, QueryOwner, field_filter, field_filter_markup, lifecycle_projection, search,
-};
+use std::path::Path;
+
+use omni_service::Locator;
+
+/// One file the native query returned.
+#[derive(Debug, PartialEq, Eq)]
+pub struct NativeHit {
+    pub path: String,
+    pub line: Option<u64>,
+    pub text: String,
+}
+
+/// Native grep reply, including the applied limit and coverage.
+#[derive(Debug)]
+pub struct NativeReply {
+    pub hits: Vec<NativeHit>,
+    pub limit: u64,
+    pub coverage: serde_json::Value,
+}
+
+/// The `omni search` default distinct-file limit.
+const SEARCH_LIMIT: usize = 30;
+
+/// Grep one library through the native query host.
+pub fn grep(root: &Path, needle: &str, tags: &[String]) -> anyhow::Result<NativeReply> {
+    let library = crate::KnowledgeBase::open(root)?;
+    let host = crate::mcp_native::NativeQueryHost::open(vec![library], true)?;
+    let request =
+        crate::mcp_native::legacy_request(&host, needle, "grep", tags, SEARCH_LIMIT, false, false)?;
+    host.with_query(&request, |reply| {
+        if let Some(cause) = reply.error_cause() {
+            anyhow::bail!("native query refused: {cause:#}");
+        }
+        let mut bytes = Vec::new();
+        reply.write_search(&mut bytes)?;
+        let result: omni_service::SearchResult = serde_json::from_slice(&bytes)?;
+        let mut hits = Vec::new();
+        for group in &result.groups {
+            for file in &group.files {
+                let evidence = file.evidence.first();
+                hits.push(NativeHit {
+                    path: file.source.path.as_str().to_owned(),
+                    line: evidence.and_then(|item| line_of(&item.locator)),
+                    text: evidence
+                        .map(|item| item.snippet.clone())
+                        .unwrap_or_default(),
+                });
+            }
+        }
+        let coverage = serde_json::to_value(
+            result
+                .groups
+                .iter()
+                .map(|group| &group.coverage)
+                .collect::<Vec<_>>(),
+        )?;
+        Ok(NativeReply {
+            hits,
+            limit: result.applied.limit.get(),
+            coverage,
+        })
+    })
+}
+
+fn line_of(locator: &Locator) -> Option<u64> {
+    match locator {
+        Locator::OriginalLines { start_line, .. }
+        | Locator::RepresentationLines { start_line, .. } => Some(start_line.get()),
+        Locator::Page { start_line, .. } => start_line.map(|line| line.get()),
+        _ => None,
+    }
+}
