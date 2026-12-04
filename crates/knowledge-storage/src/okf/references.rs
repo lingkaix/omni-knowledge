@@ -25,23 +25,34 @@ pub(super) fn entity(value: &str, kind: &str, versions: &[usize]) -> bool {
     })
 }
 
-/// Checks an OpenKit SHA-256 pin without claiming target byte verification.
-fn digest(value: &str) -> bool {
-    value.strip_prefix("sha256:").is_some_and(|hex| {
-        hex.len() == 64
-            && hex
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-    })
+/// Check the canonical hexadecimal spelling shared by pointer digests and reference pins.
+pub(super) fn digest_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+}
+
+/// Parse one reference and retain a valid optional SHA-256 pin without its algorithm prefix.
+pub(super) fn split_pin(value: &str) -> Option<(&str, Option<&str>)> {
+    let Some((target, pin)) = value.split_once('@') else {
+        return Some((value, None));
+    };
+    let hex = pin.strip_prefix("sha256:").filter(|hex| digest_hex(hex))?;
+    Some((target, Some(hex)))
+}
+
+/// Resolve a reference's syntactic Source identity and optional exact digest constraint.
+/// The caller must verify the current pointer and native access before accepting the evidence.
+pub fn registered_source_reference(value: &str) -> Option<(&str, Option<&str>)> {
+    let (target, pin) = split_pin(value.strip_prefix("source:")?)?;
+    entity(target, "ks", &[7]).then_some((target, pin))
 }
 
 /// Checks supported provenance-reference syntax while leaving resolution to the owning runtime.
 pub(super) fn source_reference(value: &str) -> bool {
-    if let Some(rest) = value.strip_prefix("source:") {
-        let (target, pin) = rest
-            .split_once('@')
-            .map_or((rest, None), |(id, pin)| (id, Some(pin)));
-        entity(target, "ks", &[7]) && pin.is_none_or(digest)
+    if value.starts_with("source:") {
+        registered_source_reference(value).is_some()
     } else if value.starts_with("openkit:") {
         openkit_reference(value, true)
     } else {
@@ -54,12 +65,9 @@ pub(super) fn openkit_reference(value: &str, page_only: bool) -> bool {
     let Some(rest) = value.strip_prefix("openkit:") else {
         return false;
     };
-    let (path, pin) = rest
-        .split_once('@')
-        .map_or((rest, None), |(path, pin)| (path, Some(pin)));
-    if !pin.is_none_or(digest) {
+    let Some((path, pin)) = split_pin(rest) else {
         return false;
-    }
+    };
     let mut parts = path.split('/');
     let (Some(family), Some(owner)) = (parts.next(), parts.next()) else {
         return false;

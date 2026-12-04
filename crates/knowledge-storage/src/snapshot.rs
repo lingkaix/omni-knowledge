@@ -2,7 +2,7 @@
 
 use super::*;
 use knowledge_history::Oid;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// One immutable accepted revision under the current native root and claim.
 /// Keep the claim live through delivery of any returned values.
@@ -187,10 +187,7 @@ impl<P: WritePolicy> AcceptedSnapshot<'_, P> {
         if paths.iter().all(|path| visible.contains(path)) {
             return Ok(holds);
         }
-        let schema = self.scope_schema_bounded(remaining)?;
-        let schema_bytes = schema.as_ref().map_or(0, |text| text.len() as u64);
-        charge(u64::from(schema.is_some()), schema_bytes)?;
-        remaining -= schema_bytes;
+        let mut digests = BTreeMap::new();
         for path in paths.iter().filter(|path| !visible.contains(*path)) {
             self.check()?;
             match native::parent(&self.store.root, path, false) {
@@ -207,25 +204,35 @@ impl<P: WritePolicy> AcceptedSnapshot<'_, P> {
             let Some(relative) = path.strip_prefix("pages/") else {
                 continue;
             };
-            if let Some(page) =
-                okf::inspect_published_page(library, relative, &body, schema.as_deref(), |target| {
-                    paths.contains(&format!("pages/{target}"))
-                })
-            {
-                for subject in &page.conflict_subjects {
-                    if let Some(target) = okf::local_page_reference(subject, &workspace)
-                        && visible.contains(&target)
-                        && paths.contains(&target)
-                    {
-                        match self.selected(&target) {
-                            Ok(()) => {
-                                holds.insert(target);
-                            }
-                            Err(Error::Context | Error::Unsupported) => {}
-                            Err(error) => return Err(error),
+            for subject in okf::observation_conflict_subjects(relative, &body) {
+                let Some(target) = okf::page_reference(&subject, &workspace) else {
+                    continue;
+                };
+                if !visible.contains(&target.path) || !paths.contains(&target.path) {
+                    continue;
+                }
+                match self.selected(&target.path) {
+                    Ok(()) => {}
+                    Err(Error::Context | Error::Unsupported) => continue,
+                    Err(error) => return Err(error),
+                }
+                if target.pin.is_some() {
+                    let observed = match digests.entry(target.path.clone()) {
+                        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            charge(1, 0)?;
+                            let body =
+                                self.read(&target.path, remaining)?.ok_or(Error::Recovery)?;
+                            charge(0, body.len() as u64)?;
+                            remaining -= body.len() as u64;
+                            entry.insert(hash(body.as_bytes()))
                         }
+                    };
+                    if !target.matches_digest(observed) {
+                        continue;
                     }
                 }
+                holds.insert(target.path);
             }
         }
         self.check()?;
