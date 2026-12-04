@@ -30,6 +30,11 @@ The build identity must cover the consuming Cargo.lock, resolved features/target
 The adapter passes it into actual kernel machinery checks at build/publication/open/query; changing it requires a rebuild before reuse.
 It is not a source authorization token.
 
+Held ranges check the source and operation before the first refill and after every refill.
+The last check also guards delivery of the completed buffer.
+Repeated reads of a range that fits the caller's paid read window can share one buffer.
+Each buffered read still checks the same live source and returns a slice of the charged bytes.
+
 ## Necessity And Ablation
 
 Without `Work`, adapters could silently bypass the sole process account or release live reader memory with an execution slot.

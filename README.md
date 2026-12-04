@@ -122,8 +122,9 @@ Record it as unrun if not chosen; ordinary tests do not qualify real speech reco
 
 ## Known Limits And Open Items
 
-- Native foreground refresh is bounded to 1,000 sources and 64 MiB of original input per invocation, with a 512 MiB memory ceiling.
-Text extraction uses an independent 8 MiB input/decoded limit; inspect coverage for failed, unavailable, or metadata-only sources.
+- Native foreground refresh is bounded to 1,000 sources, 2 GiB of original input, and 512 MiB of memory per invocation.
+Text extraction uses an independent 8 MiB input and decoded-text limit.
+The index report lists files that exceed the extraction limit, and canonical search reports metadata-only coverage.
 - There is no persistent CLI watch daemon; the native FSEvents API still needs Mac acceptance.
 - libraries created before 7852835 are pre-release format: re-run init and re-import.
 Initialize a new empty library and re-import the originals; the old library remains untouched and readable for inventory/preview.

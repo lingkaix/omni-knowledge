@@ -513,7 +513,9 @@ impl NativeBm25Run {
         else {
             bail!("actual Query required");
         };
-        if !query.required_tags.is_empty() {
+        if !query.required_tags.is_empty()
+            || library.inventory.scan() != library.reader.physical.data.scan
+        {
             return Ok(false);
         }
         for expected in &shard.parts {
@@ -535,7 +537,24 @@ impl NativeBm25Run {
                 return Ok(false);
             }
         }
-        Ok(true)
+        // All sources must be current before using whole-shard statistics. Only
+        // inspect their native versions here. Text and scoring come from the index.
+        for _ in &shard.parts {
+            self.query.cause.admit_object(&self.claim)?;
+        }
+        library
+            .reader
+            .permit
+            .with_root(&library.reader.physical.library, |root| {
+                Ok(shard.parts.iter().all(|part| {
+                    part.document.locator.as_deref().is_some_and(|path| {
+                        LibraryHost::open_root(root, path).is_ok_and(|file| {
+                            stamp(&file).is_ok_and(|now| now == part.original_version)
+                        })
+                    })
+                }))
+            })
+            .map_err(refused_error)
     }
     fn bind_published_winners(
         &mut self,
@@ -649,9 +668,6 @@ impl NativeBm25Run {
         let mut fast_parts = None;
         if self.published_fast_path(&shard)? {
             let cursor = self.data.as_ref().expect("actual owner").source;
-            for _ in 0..shard.parts.len() {
-                self.query.cause.admit_object(&self.claim)?;
-            }
             let (parts, end_cursor) = {
                 let library = &self.query.cause.libraries[self.library];
                 library.reader.read_parts(cursor, shard.parts.len(), &|n| {
@@ -823,11 +839,9 @@ impl NativeBm25Run {
                         // An actual owning scope refusal is NEVER downgraded to an omitted DTO row.
                         if error
                             .downcast_ref::<crate::native_service::NativeRefreshScopeError>()
-                            .is_none()
-                            && error.chain().any(|e| {
-                                e.is::<crate::native_service::source::CachedQuerySourceUnavailable>()
-                            })
-                        {
+                            .is_none() && error.chain().any(|e| {
+                            e.is::<crate::native_service::source::CachedQuerySourceUnavailable>()
+                        }) {
                             if first_source {
                                 self.data
                                     .as_mut()
@@ -2912,11 +2926,41 @@ impl NativeScanRun {
             .context("actual catalog cursor absent")?;
         anyhow::ensure!(selected.next == next, "catalog cursor changed");
         let mut found: BTreeMap<String, Vec<ScanOccurrence>> = BTreeMap::new();
+        let (keyword, case_sensitive, limit) = {
+            let wire::Command::Query { query } = self.query.cause.libraries[self.library]
+                .reader
+                .permit
+                .admitted_command()
+                .map_err(refused_error)?
+            else {
+                bail!("actual Query required");
+            };
+            (
+                query.keywords[self.keyword].clone(),
+                query.case_sensitive,
+                query.limit.get() as usize,
+            )
+        };
         if let Some(mut partition) = selected.partition {
+            // An ASCII word is a plain substring in both scan modes. A missing
+            // substring in a verified fragment cannot occur in any individual LF line.
+            // Keep the canonical kernel's validation for all remaining requests.
+            let absence = (limit <= 1000
+                && (1..=64).contains(&keyword.len())
+                && keyword.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+            .then(|| {
+                regex::bytes::RegexBuilder::new(&keyword)
+                    .case_insensitive(!case_sensitive)
+                    .size_limit(32 * 1024)
+                    .dfa_size_limit(32 * 1024)
+                    .build()
+                    .ok()
+            })
+            .flatten();
             for (slot, source) in admitted.iter().enumerate() {
-                let result = partition.scan(self.method, self.keyword, slot)?;
-                let hits = result.result()?.hits.clone();
-                partition = result.into_partition();
+                let (next, hits) =
+                    partition.scan_hits(self.method, self.keyword, slot, absence.as_ref())?;
+                partition = next;
                 let origin = source.origin;
                 let id = source.id.clone();
                 for hit in hits {
@@ -2934,21 +2978,6 @@ impl NativeScanRun {
             }
             drop(partition);
         }
-        let (keyword, case_sensitive, limit) = {
-            let wire::Command::Query { query } = self.query.cause.libraries[self.library]
-                .reader
-                .permit
-                .admitted_command()
-                .map_err(refused_error)?
-            else {
-                bail!("actual Query required");
-            };
-            (
-                query.keywords[self.keyword].clone(),
-                query.case_sensitive,
-                query.limit.get() as usize,
-            )
-        };
         for item in &admitted {
             let empty = found.get(&item.id).is_none_or(|items| items.is_empty());
             if empty
@@ -4529,8 +4558,8 @@ mod failure_code_tests {
             NativeTupleQuery::failure_code(&direct),
             wire::ErrorCode::BudgetExhausted
         );
-        let nested = anyhow::Error::from(knowledge_storage::Error::Budget)
-            .context("native query refused");
+        let nested =
+            anyhow::Error::from(knowledge_storage::Error::Budget).context("native query refused");
         assert_eq!(
             NativeTupleQuery::failure_code(&nested),
             wire::ErrorCode::BudgetExhausted

@@ -28,6 +28,7 @@ impl ArchiveSource for Source {
         Ok(&self.file)
     }
 }
+/// Verify the physical and buffered ranges retain their real memory and source leases.
 #[test]
 fn returned_bytes_retain_exact_fd_credit_and_local_live_peak_until_last_slice() {
     let home = tempfile::tempdir().unwrap();
@@ -173,6 +174,20 @@ fn returned_bytes_retain_exact_fd_credit_and_local_live_peak_until_last_slice() 
     )
     .unwrap();
     let charged = account.status().unwrap().memory_available;
+    let current = Arc::new(AtomicBool::new(true));
+    let source = Arc::new(Source {
+        file: File::open(home.path().join("actual-native-component")).unwrap(),
+        current: current.clone(),
+    });
+    let buffered = readers.open_buffered(source, 7, window).unwrap();
+    let first = buffered.read_bytes(0..8).unwrap();
+    let second = buffered.read_bytes(0..8).unwrap();
+    assert_eq!(&*first, b"xxxxxxxx");
+    assert_eq!(first.as_ptr(), second.as_ptr());
+    assert_eq!(account.status().unwrap().memory_available, charged);
+    current.store(false, Ordering::Release);
+    assert!(buffered.read_bytes(0..8).is_err());
+    drop((first, second, buffered));
     let work = match readers.into_work() {
         Ok(work) => work,
         Err(_) => panic!("exclusive actual range resources must rejoin"),

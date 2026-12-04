@@ -766,12 +766,19 @@ fn actual_corpus_m3_persists_and_publishes_all_sources_without_resident_body_or_
             },
         )
         .unwrap();
-    let first_path = reader.test_part_path(0).unwrap();
+    // The normal delivery controls also edit this original after their positive cases.
+    // Keep the later metadata controls' single changed-source fixture on that same original.
+    let (source_offset, first_path) = if mode == "normal" {
+        let path = "raw/one.md".to_owned();
+        (reader.test_source_partition(&path).unwrap().0, path)
+    } else {
+        (0, reader.test_part_path(0).unwrap())
+    };
     let actual = observed(&query_inventory, &first_path);
     let original_id = actual.source_id().to_owned();
     let before_hash = NativeSource::test_hash_read_calls();
     let (cached_source, _next) = reader
-        .current_source_at(&service, &source_permit, actual, 0)
+        .current_source_at(&service, &source_permit, actual, source_offset)
         .unwrap()
         .unwrap();
     cached_source.check().unwrap();
@@ -780,6 +787,8 @@ fn actual_corpus_m3_persists_and_publishes_all_sources_without_resident_body_or_
         before_hash,
         "current Query eligibility must use actual pinned original FD version, not synchronously hash source bodies"
     );
+    drop(cached_source);
+    drop(reader);
     // Independent actual Query scope, not the earlier primitive's already pinned source checks.
     let job_permit = service
         .native_scope(&session, &query_command, None)
@@ -815,6 +824,22 @@ fn actual_corpus_m3_persists_and_publishes_all_sources_without_resident_body_or_
         &mode,
         first_ranked.as_deref(),
     );
+    if mode == "normal" {
+        query_job::run_metadata_reclamation_controls(
+            &service,
+            &owner,
+            &session,
+            &source_root,
+            &query_inventory,
+        );
+        query_job::run_delivery_controls(
+            &service,
+            &owner,
+            &session,
+            &source_root,
+            query_inventory.scan(),
+        );
+    }
     // A real same-inode edit followed by actual stat-first M1 discovery leaves no verified
     // new digest. The opaque producer FD version must reject it without a query-time rehash.
     {
@@ -863,8 +888,16 @@ fn actual_corpus_m3_persists_and_publishes_all_sources_without_resident_body_or_
     let current_query = service
         .native_scope(&session, &query_command, None)
         .unwrap();
+    // Admit a fresh Query for the version controls after the independent delivery workload.
+    let reader = service
+        .open_corpus_tuple(
+            &owner,
+            current_query.clone(),
+            ready(NativeTupleRead::requirement()),
+        )
+        .unwrap();
     let before_stale_hash = NativeSource::test_hash_read_calls();
-    let stale = match reader.current_source_at(&service, &current_query, current, 0) {
+    let stale = match reader.current_source_at(&service, &current_query, current, source_offset) {
         Err(error) => error,
         Ok(_) => panic!(
             "a current M1 metadata row with changed original version cannot certify old cached payload"
@@ -882,20 +915,7 @@ fn actual_corpus_m3_persists_and_publishes_all_sources_without_resident_body_or_
         "stale Query dependency must not synchronously hash the changed original"
     );
     drop(current_query);
-    // Explicit fixture actor removes the actual original name. Outer native authorization
-    // remains current; the confined open refusal, not its text, identifies unavailable input.
-    let missing = observed(&stat_inventory, &first_path);
-    let missing_query = service
-        .native_scope(&session, &query_command, None)
-        .unwrap();
-    let original_path = source_root.join(&first_path);
-    let hidden_path = source_root.join("raw/fixture-missing-original");
-    fs::rename(&original_path, &hidden_path).unwrap();
-    let refused = match reader.current_source_at(&service, &missing_query, missing, 0) {
-        Err(error) => error,
-        Ok(_) => panic!("missing actual original cannot authorize cached payload"),
-    };
-    fs::rename(&hidden_path, &original_path).unwrap();
+    drop(reader);
     if mode == "vectors" {
         query_job::run_semantic_tag_exclusion(
             &service,
@@ -926,25 +946,64 @@ fn actual_corpus_m3_persists_and_publishes_all_sources_without_resident_body_or_
             &query_inventory,
             &stat_inventory,
         );
-        query_job::run_delivery_controls(
-            &service,
-            &owner,
-            &session,
-            &source_root,
-            query_inventory.scan(),
-        );
     }
+    // Renaming even an equal-byte source changes its version. Wait until the earlier
+    // stat-first metadata controls have used their still-current observation.
+    let missing = observed(&stat_inventory, &first_path);
+    let missing_query = service
+        .native_scope(&session, &query_command, None)
+        .unwrap();
+    let reader = service
+        .open_corpus_tuple(
+            &owner,
+            missing_query.clone(),
+            ready(NativeTupleRead::requirement()),
+        )
+        .unwrap();
+    let before_missing_hash = NativeSource::test_hash_read_calls();
+    let original_path = source_root.join(&first_path);
+    let hidden_path = source_root.join("raw/fixture-missing-original");
+    fs::rename(&original_path, &hidden_path).unwrap();
+    let refused = match reader.current_source_at(&service, &missing_query, missing, source_offset) {
+        Err(error) => error,
+        Ok(_) => panic!("missing actual original cannot authorize cached payload"),
+    };
+    fs::rename(&hidden_path, &original_path).unwrap();
     assert!(
         refused
             .chain()
             .any(|cause| cause.is::<crate::native_service::source::CachedQuerySourceUnavailable>()),
         "confined original absence must not be confused with a global grant failure: {refused:#}"
     );
-    assert_eq!(NativeSource::test_hash_read_calls(), before_stale_hash);
+    assert_eq!(NativeSource::test_hash_read_calls(), before_missing_hash);
     drop(missing_query);
+    drop(reader);
     drop(stat_inventory);
     drop(stat_report);
     stat_scratch.finish().unwrap();
+    // Bind a still-current original immediately before the aggregate-header replacement.
+    let header_query = service
+        .native_scope(&session, &query_command, None)
+        .unwrap();
+    let reader = service
+        .open_corpus_tuple(
+            &owner,
+            header_query.clone(),
+            ready(NativeTupleRead::requirement()),
+        )
+        .unwrap();
+    let witness_path = if first_path == "raw/page-004.md" {
+        "raw/page-005.md"
+    } else {
+        "raw/page-004.md"
+    };
+    let (witness_offset, _) = reader.test_source_partition(witness_path).unwrap();
+    let witness = observed(&query_inventory, witness_path);
+    let (cached_source, _) = reader
+        .current_source_at(&service, &header_query, witness, witness_offset)
+        .unwrap()
+        .unwrap();
+    cached_source.check().unwrap();
     // Explicit fixture actor replaces an equal-byte cache header, not a Query write capability.
     let original = File::from(
         rustix::fs::openat(

@@ -347,7 +347,8 @@ impl Backing {
         self.control.check().map_err(io::Error::other)?;
         self.source.check().map_err(io::Error::other)?;
         let file = self.source.file().map_err(io::Error::other)?;
-        if !file.metadata()?.is_file() || Version::of(&file.metadata()?) != self.version {
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || Version::of(&metadata) != self.version {
             return Err(io::Error::other("archive source drift"));
         }
         Ok(())
@@ -399,6 +400,31 @@ struct RangeHandle {
     backing: Arc<Backing>,
     extent: knowledge_package::EntryRange,
 }
+/// One paid immutable range for a parser that reads the same representation repeatedly.
+struct BufferedRange {
+    bytes: OwnedBytes,
+    range: RangeHandle,
+}
+impl std::fmt::Debug for BufferedRange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BufferedRange")
+    }
+}
+impl HasLen for BufferedRange {
+    fn len(&self) -> usize {
+        self.bytes.len()
+    }
+}
+impl FileHandle for BufferedRange {
+    /// Check the original live lease before returning a slice of the paid buffer.
+    fn read_bytes(&self, range: Range<usize>) -> io::Result<OwnedBytes> {
+        self.range.backing.check()?;
+        if range.start > range.end || range.end > self.len() {
+            return Err(io::Error::other("read outside admitted range"));
+        }
+        Ok(self.bytes.slice(range))
+    }
+}
 impl std::fmt::Debug for RangeHandle {
     /// Keep diagnostics bounded and source-free.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -436,8 +462,9 @@ impl FileHandle for RangeHandle {
             .map_err(io::Error::other)?;
         let mut bytes = vec![0; range.len()];
         let mut read = 0;
+        // An admission callback may have changed source currentness.
+        self.backing.check()?;
         while read < bytes.len() {
-            self.backing.check()?;
             let end = bytes.len().min(read + 64 * 1024);
             let n = self
                 .backing
@@ -452,9 +479,9 @@ impl FileHandle for RangeHandle {
                 ));
             }
             read += n;
+            // This check follows the completed refill and precedes the next one or delivery.
             self.backing.check()?;
         }
-        self.backing.check()?;
         Ok(OwnedBytes::new(RetainedBytes {
             bytes,
             _loan: loan,

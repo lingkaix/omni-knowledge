@@ -459,6 +459,7 @@ mod admitted {
         }
         Ok(())
     }
+    /// Admit resident snapshot input and the working copy before running a compatibility build.
     pub(super) fn memory_funded<T>(
         kb: &KnowledgeBase,
         build: bool,
@@ -520,12 +521,20 @@ mod admitted {
                     continue;
                 }
                 if entry.file_type().is_file() {
-                    if entry.file_name().to_str() == Some(CONFIG_FILE) {
+                    if matches!(
+                        entry.file_name().to_str(),
+                        Some(CONFIG_FILE | ".git" | ".omni")
+                    ) {
                         continue;
                     }
                     funded_checkpoint(funding)?;
                     let actual_length = entry.metadata()?.len();
-                    let length = actual_length.min(MAX_TEXT_BYTES as u64);
+                    // The bounded extractor returns metadata only above the input ceiling.
+                    let length = if actual_length > MAX_TEXT_BYTES as u64 {
+                        0
+                    } else {
+                        actual_length
+                    };
                     if matches!(funding, Funding::Claim { .. } | Funding::ClaimStage { .. }) {
                         let relative = entry
                             .path()
@@ -2691,7 +2700,10 @@ impl KnowledgeBase {
                     .to_str()
                     .context("source path is not UTF-8")?
                     .to_owned();
-                if relative != CONFIG_FILE && relative != ".DS_Store" {
+                if relative != CONFIG_FILE
+                    && relative != ".DS_Store"
+                    && !matches!(entry.file_name().to_str(), Some(".git" | ".omni"))
+                {
                     paths.push(relative);
                 }
             }

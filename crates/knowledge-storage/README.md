@@ -105,6 +105,7 @@ Actual index builds reserve complete working memory and generated-volume promise
 Enclosing builds lend their actual holding to JSON writes rather than double-charge the same generated output.
 Authored metadata recovery remains visible; derived index JSON recovery is outside the home on the selected same native volume.
 The retained v1 index layout is not silently converted, and auxiliary JSON publication does not claim v2 Git saved_local.
+Auxiliary JSON streams through a fixed buffer and synchronizes the candidate before checking its version and installing it.
 Read-only migration_inventory reports Core marker interpretation, pages/wiki conflicts, known legacy indexes/sidecars and unknown preserved state.
 It performs no migration, deletion, secret lookup, configuration/account action or unknown-state adoption.
 

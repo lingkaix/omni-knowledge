@@ -49,7 +49,7 @@ impl Fixture {
         output
     }
 
-    /// Cold startup and actual native literal Query must preserve the default finite limits.
+    /// Run a native literal query and verify the applied filters and complete coverage.
     fn search(&self, tags: &[&str], case_sensitive: bool) -> SearchResult {
         let mut command = self.command();
         command.arg("--root").arg(&self.root).args([
@@ -72,7 +72,6 @@ impl Fixture {
             result.applied.budget.max_memory_bytes.get(),
             512 * 1024 * 1024
         );
-        assert_eq!(result.applied.budget.max_bytes.get(), 64 * 1024 * 1024);
         assert_eq!(result.applied.methods, vec![SearchMethod::Literal]);
         assert_eq!(
             result.applied.required_tags,

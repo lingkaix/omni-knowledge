@@ -486,11 +486,6 @@ fn write_json_using<T: Serialize>(
         jobs::Reservation,
     };
     let account = native_account()?;
-    let mut size = knowledge_storage::JsonSize {
-        bytes: 0,
-        limit: account.policy().memory_bytes / 64,
-    };
-    serde_json::to_writer_pretty(&mut size, value)?;
     let mut root = path
         .parent()
         .context("JSON destination has no parent")?
@@ -504,6 +499,13 @@ fn write_json_using<T: Serialize>(
         .strip_prefix(&root)?
         .to_str()
         .context("JSON destination is not UTF-8")?;
+    let generation_file = relative.starts_with(".omni/indexes/");
+    let derived = generation_file || relative == ".omni/current.json";
+    let mut size = knowledge_storage::JsonSize {
+        bytes: 0,
+        limit: account.policy().memory_bytes / 64,
+    };
+    serde_json::to_writer_pretty(&mut size, value)?;
     let old_len = fs::symlink_metadata(path).map(|m| m.len()).unwrap_or(0);
     let marker_len = fs::metadata(root.join(CONFIG_FILE))?.len();
     let bytes = size
@@ -513,11 +515,14 @@ fn write_json_using<T: Serialize>(
         .max(old_len)
         .max(marker_len)
         .max(8192);
-    let memory = bytes
-        .checked_mul(64)
-        .and_then(|n| n.checked_add(2 * 1024 * 1024))
-        .context("JSON memory plan overflow")?;
-    let derived = relative.starts_with(".omni/indexes/") || relative == ".omni/current.json";
+    // Generated snapshot values are already resident and prepaid. Only the marker and
+    // auxiliary control data are decoded here. Serialization and hashing stream the payload.
+    let control_extent = if generation_file {
+        marker_len.max(8192)
+    } else {
+        bytes
+    };
+    let memory = json_control_memory(control_extent)?;
     let mut resources = if admitted.is_none() {
         Some(JsonResources(
             match account.reserve(
@@ -601,6 +606,14 @@ fn write_json_using<T: Serialize>(
     Ok(())
 }
 
+/// Quote the decoded control state and streaming scratch for an auxiliary JSON publication.
+fn json_control_memory(control_extent: u64) -> Result<u64> {
+    control_extent
+        .checked_mul(64)
+        .and_then(|n| n.checked_add(2 * 1024 * 1024))
+        .context("JSON memory plan overflow")
+}
+
 /// Publishes a fully built generation; a failed operation leaves the previous pointer intact.
 pub(crate) fn publish(kb: &KnowledgeBase, snapshot: &Snapshot) -> Result<(String, Vec<String>)> {
     if snapshot.version != 1
@@ -608,8 +621,8 @@ pub(crate) fn publish(kb: &KnowledgeBase, snapshot: &Snapshot) -> Result<(String
     {
         bail!("index version or library identity mismatch; rebuild this library's index");
     }
-    // Retained input Snapshot belongs to the admitted caller; reserve complete local build/runtime
-    // and new generated-byte promises BEFORE Tantivy/candidate allocation on the actual selected volume.
+    // The caller owns the resident Snapshot and has already prepared the shared lexical index.
+    // This publication pays streaming JSON scratch and generated compatibility file extents.
     let account = native_account()?;
     #[cfg(unix)]
     if account.generated_directory()?.metadata()?.dev() != fs::metadata(&kb.root)?.dev() {
@@ -617,18 +630,17 @@ pub(crate) fn publish(kb: &KnowledgeBase, snapshot: &Snapshot) -> Result<(String
     }
     let mut size = knowledge_storage::JsonSize {
         bytes: 0,
+        // Retain the established compatibility reader's manifest ceiling.
         limit: account.policy().memory_bytes / 64,
     };
-    serde_json::to_writer(&mut size, snapshot)?;
-    let scale = size
+    serde_json::to_writer_pretty(&mut size, snapshot)?;
+    let memory = json_control_memory(fs::metadata(kb.root.join(CONFIG_FILE))?.len().max(8192))?;
+    // Each shared-kernel reference corresponds to a shard containing at least one record.
+    // The manifest extent covers these small reference entries again, plus fixed control files.
+    let storage = size
         .bytes
-        .checked_mul(64)
-        .context("index resource plan overflow")?;
-    let memory = scale
-        .checked_add(128 * 1024 * 1024)
-        .context("index memory plan overflow")?;
-    let storage = scale
-        .checked_add(16 * 1024 * 1024)
+        .checked_mul(2)
+        .and_then(|n| n.checked_add(64 * 1024))
         .context("index storage plan overflow")?;
     let mut build = JsonResources(
         match account.reserve(

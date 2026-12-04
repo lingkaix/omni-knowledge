@@ -97,17 +97,8 @@ impl StageOwner {
         let started = Instant::now();
         let result = (|| {
             self.cause.check_scope_claim(&self.claim)?;
-            let library = &self.cause.libraries[self.library];
-            library.reader.check()?;
-            library
-                .inventory
-                .owner
-                .policy
-                .0
-                .lease
-                .check()
-                .map_err(refused_error)?;
-            Ok(())
+            // Query preparation binds this reader and inventory to the same selection.
+            self.cause.libraries[self.library].reader.check()
         })();
         #[cfg(test)]
         TEST_CHECK_PROFILE.with(|p| {
@@ -115,6 +106,10 @@ impl StageOwner {
             p.set((n + 1, t + started.elapsed().as_micros()))
         });
         result
+    }
+    /// Recheck the generation and the sole source used by a one-source scan.
+    fn check_scan_source(&self, source: usize) -> Result<()> {
+        check_range(self, Some(source))
     }
     fn physical(&self) -> &reader::Physical {
         &self.cause.libraries[self.library].reader.physical
@@ -313,14 +308,17 @@ impl NativeQueryStage {
             owner: self.0.clone(),
             prefix,
         });
-        let originals = Arc::new(Originals(self.0.clone()));
+        let originals = Arc::new(Originals {
+            owner: self.0.clone(),
+            scan: Mutex::new(None),
+        });
         let control = self.0.control();
         let generation = SourceGeneration::open(
             &shard.scope,
             &shard.generation,
             &admitted::build_identity(),
             components,
-            originals,
+            originals.clone(),
             &control,
         )?;
         self.check()?;
@@ -333,6 +331,7 @@ impl NativeQueryStage {
                     unavailable_objects: 0,
                 },
                 owner: self.0.clone(),
+                originals,
             }),
             next,
         }))
@@ -372,12 +371,18 @@ struct HeldFile {
     owner: Arc<StageOwner>,
     original: Option<usize>,
 }
+/// Check a component or its specific original dependency before held I/O.
+/// A source scope already checks the live claim, tuple, selected policy, and original.
 fn check_range(owner: &StageOwner, original: Option<usize>) -> Result<()> {
-    owner.check_io()?;
     if let Some(index) = original {
-        owner.sources[index].source.check()?;
+        return owner
+            .sources
+            .get(index)
+            .context("actual admitted source slot")?
+            .source
+            .check();
     }
-    Ok(())
+    owner.check_io()
 }
 impl ArchiveSource for HeldFile {
     fn check(&self) -> std::result::Result<(), knowledge_retrieval::Error> {
@@ -416,8 +421,8 @@ fn range(
     offset: u64,
     length: Option<u64>,
     original: Option<usize>,
+    buffered: bool,
 ) -> Result<Arc<dyn ByteHandle>> {
-    check_range(owner, original)?;
     let file =
         owner
             .physical()
@@ -432,6 +437,9 @@ fn range(
         owner: owner.clone(),
         original,
     });
+    if buffered {
+        return Ok(owner.readers.open_buffered(source, offset, length)?);
+    }
     Ok(owner.readers.open(source, offset, length)?)
 }
 struct Components {
@@ -460,7 +468,6 @@ impl ByteDirectory for Components {
         self.owner.check_io().map_err(|error| kernel_mapped(&error))
     }
     fn exists(&self, name: &str) -> std::result::Result<bool, KernelError> {
-        self.check()?;
         self.owner
             .physical()
             .member_exists_admitted(&self.name(name)?, || self.owner.check_io(), &|n| {
@@ -469,6 +476,7 @@ impl ByteDirectory for Components {
             .map_err(|error| kernel_mapped(&error))
     }
     fn open(&self, name: &str) -> std::result::Result<Arc<dyn ByteHandle>, KernelError> {
+        #[cfg(test)]
         self.check()?;
         #[cfg(test)]
         TEST_COMPONENT_OPENS.with(|n| n.set(n.get() + 1));
@@ -481,10 +489,20 @@ impl ByteDirectory for Components {
                 }
             });
         }
-        range(&self.owner, &self.name(name)?, 0, None, None).map_err(|error| kernel_mapped(&error))
+        range(&self.owner, &self.name(name)?, 0, None, None, false)
+            .map_err(|error| kernel_mapped(&error))
     }
 }
-struct Originals(Arc<StageOwner>);
+/// Shared representation directory for an individual kernel partition.
+struct Originals {
+    owner: Arc<StageOwner>,
+    scan: Mutex<Option<ScanBuffer>>,
+}
+/// The sole representation eligible for buffer reuse during a one-source scan.
+struct ScanBuffer {
+    source: usize,
+    handle: Option<Arc<dyn ByteHandle>>,
+}
 impl std::fmt::Debug for Originals {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("ActualTupleRepresentations")
@@ -507,25 +525,36 @@ impl StageOwner {
 }
 impl ByteDirectory for Originals {
     fn check(&self) -> std::result::Result<(), KernelError> {
-        self.0.check_io().map_err(|error| kernel_mapped(&error))
+        self.owner.check_io().map_err(|error| kernel_mapped(&error))
     }
     fn exists(&self, name: &str) -> std::result::Result<bool, KernelError> {
         self.check()?;
-        Ok(self.0.representation(name).is_some())
+        Ok(self.owner.representation(name).is_some())
     }
     fn open(&self, name: &str) -> std::result::Result<Arc<dyn ByteHandle>, KernelError> {
         self.check()?;
-        let (index, part) = self.0.representation(name).ok_or_else(kernel_error)?;
+        let (index, part) = self.owner.representation(name).ok_or_else(kernel_error)?;
         let tape_start = part.tape_start;
         let tape_length = part.tape_length;
-        range(
-            &self.0,
+        let mut scan = self.scan.lock().map_err(|_| kernel_error())?;
+        let scan = scan.as_mut().filter(|scan| index == Some(scan.source));
+        if let Some(handle) = scan.as_ref().and_then(|scan| scan.handle.as_ref()) {
+            check_range(&self.owner, index).map_err(|error| kernel_mapped(&error))?;
+            return Ok(handle.clone());
+        }
+        let handle = range(
+            &self.owner,
             "representations.data",
             tape_start,
             Some(tape_length),
             index,
+            scan.is_some(),
         )
-        .map_err(|error| kernel_mapped(&error))
+        .map_err(|error| kernel_mapped(&error))?;
+        if let Some(scan) = scan {
+            scan.handle = Some(handle.clone());
+        }
+        Ok(handle)
     }
 }
 /// One exact held generation and its eligible view, not independent component CURRENT selection.
@@ -533,6 +562,7 @@ pub struct NativeQueryPartition {
     generation: SourceGeneration,
     view: ScopeView,
     owner: Arc<StageOwner>,
+    originals: Arc<Originals>,
 }
 impl NativeQueryPartition {
     /// Consume only a BM25/keyword explicitly present in the SAME actual sealed Query.
@@ -576,6 +606,7 @@ impl NativeQueryPartition {
         Ok(NativePartitionResult {
             result,
             partition: self,
+            scan_source: None,
         })
     }
     /// Scan one ACTUAL already-admitted source through the SAME mature Exact/Regex engine.
@@ -587,7 +618,36 @@ impl NativeQueryPartition {
         keyword: usize,
         source: usize,
     ) -> Result<NativePartitionResult> {
-        self.owner.check()?;
+        let (partition, result) = self.scan_source(method, keyword, source, None)?;
+        Ok(NativePartitionResult {
+            result: result.context("canonical scan result required")?,
+            partition,
+            scan_source: Some(source),
+        })
+    }
+    /// Return only body matches for the whole-library controller's file ranking.
+    pub(in super::super) fn scan_hits(
+        self,
+        method: wire::SearchMethod,
+        keyword: usize,
+        source: usize,
+        absence: Option<&regex::bytes::Regex>,
+    ) -> Result<(Self, Vec<knowledge_retrieval::Hit>)> {
+        let (partition, result) = self.scan_source(method, keyword, source, absence)?;
+        Ok((
+            partition,
+            result.map_or_else(Vec::new, |result| result.hits),
+        ))
+    }
+    /// Scan through the kernel unless the verified representation excludes a plain keyword.
+    fn scan_source(
+        self,
+        method: wire::SearchMethod,
+        keyword: usize,
+        source: usize,
+        absence: Option<&regex::bytes::Regex>,
+    ) -> Result<(Self, Option<SearchResult>)> {
+        self.owner.check_scan_source(source)?;
         let wire::Command::Query { query } = self.owner.cause.libraries[self.owner.library]
             .reader
             .permit
@@ -635,41 +695,77 @@ impl NativeQueryPartition {
             .get(source)
             .context("actual admitted source slot")?
             .clone();
-        let result = self.generation.search(
-            knowledge_retrieval::Query {
-                mode,
-                query: text,
-                scopes: vec![ScopeView {
-                    scope: self.view.scope.clone(),
-                    documents: vec![document],
-                    unavailable_objects: 0,
-                }],
-                limit: query.limit.get() as usize,
-            },
-            &self.owner.control(),
-        )?;
-        self.owner.check()?;
-        Ok(NativePartitionResult {
-            result,
-            partition: self,
-        })
+        *self.originals.scan.lock().map_err(|_| kernel_error())? = Some(ScanBuffer {
+            source,
+            handle: None,
+        });
+        let result = (|| -> Result<Option<SearchResult>> {
+            if let Some(absence) = absence
+                && let Content::Representation {
+                    path,
+                    digest,
+                    size,
+                    complete: true,
+                    ..
+                } = &document.content
+                && *size <= TEXT_WINDOW as u64
+                && let Ok(handle) = self.originals.open(path)
+                && let Ok(bytes) = handle.read_bytes(0..handle.len())
+                && bytes.len() as u64 == *size
+                && std::str::from_utf8(&bytes).is_ok()
+                && hex::encode(Sha256::digest(&bytes)) == *digest
+                && !absence.is_match(&bytes)
+            {
+                return Ok(None);
+            }
+            Ok(Some(self.generation.search(
+                knowledge_retrieval::Query {
+                    mode,
+                    query: text,
+                    scopes: vec![ScopeView {
+                        scope: self.view.scope.clone(),
+                        documents: vec![document],
+                        unavailable_objects: 0,
+                    }],
+                    limit: query.limit.get() as usize,
+                },
+                &self.owner.control(),
+            )?))
+        })();
+        self.originals
+            .scan
+            .lock()
+            .map_err(|_| kernel_error())?
+            .take();
+        let result = result?;
+        self.owner.check_scan_source(source)?;
+        Ok((self, result))
     }
 }
 /// Results retain every actual source, FD, whole-tuple pin, Claim and query/read credit.
 pub struct NativePartitionResult {
     result: SearchResult,
     partition: NativeQueryPartition,
+    scan_source: Option<usize>,
 }
 impl NativePartitionResult {
+    /// Borrow the result after checking its generation and source dependencies.
     pub fn result(&self) -> Result<&SearchResult> {
-        self.partition.owner.check()?;
+        self.check()?;
         Ok(&self.result)
     }
+    /// Check dependencies of the whole lexical result or the one-source scan result.
     pub fn check(&self) -> Result<()> {
-        self.partition.owner.check()
+        match self.scan_source {
+            Some(source) => self.partition.owner.check_scan_source(source),
+            None => self.partition.owner.check(),
+        }
     }
+    /// Destroy result data and return the same generation for the next search.
     pub fn into_partition(self) -> NativeQueryPartition {
-        let Self { result, partition } = self;
+        let Self {
+            result, partition, ..
+        } = self;
         drop(result);
         partition
     }

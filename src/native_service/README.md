@@ -1,5 +1,15 @@
 # Compiled native source / processing / delivery boundary
 
+The native tuple reader reuses sealed component records when they fit within its prepaid metadata memory.
+The reader checks the held manifest and each opened component against the selected generation.
+For a larger manifest, it reads component records in bounded frames.
+Ordinary local cached queries bind the verified inventory row to the pinned source once.
+Subsequent reads check the live selection, current source path, and complete held version while retaining the actual inventory row.
+BM25 checks each admitted source's native version before using whole-shard statistics.
+If a version changed, the existing eligible-source path computes statistics for the current subset.
+For a plain word, the whole-file scan can prove absence in a fully verified representation before invoking the kernel.
+The kernel checks possible matches and other patterns, and the controller applies the existing metadata fallback.
+
 Public types: `omni_knowledge::native_service::{NativeLibraryService, NativeSource, NativeProcessing, NativeJobPlan}`. Runtime/authority types remain in `omni_service::{runtime,authority}`. This is an additive native SDK surface, NOT another wire command, scheduler, pool, permission DTO, or competing writer.
 
 ## Canonical M1 asset consumer

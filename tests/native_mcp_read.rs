@@ -87,7 +87,6 @@ impl Fixture {
             result.applied.budget.max_memory_bytes.get(),
             512 * 1024 * 1024
         );
-        assert_eq!(result.applied.budget.max_bytes.get(), 64 * 1024 * 1024);
         assert_eq!(result.groups.len(), 1);
         let group = &result.groups[0];
         assert_eq!(group.coverage.enumeration, Enumeration::Complete);

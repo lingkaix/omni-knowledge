@@ -20,6 +20,7 @@ use omni_knowledge::{
 };
 use std::collections::BTreeSet;
 use std::fs;
+use std::process::Command;
 use std::sync::{Arc, Barrier};
 
 /// Create a disposable retained v1 component fixture; current imports use v2 separately.
@@ -252,6 +253,86 @@ fn regex_enumerates_all_fixture_lines_and_literal_punctuation_stays_literal() {
         coordinates(&literal),
         vec![("raw/scan-a.txt", Some(4)), ("raw/scan-b.txt", Some(4))]
     );
+}
+
+/// Public grep preserves Unicode case folding, LF boundaries, and separate metadata evidence.
+#[test]
+fn cli_grep_keeps_unicode_casefolded_body_matches() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("library");
+    let cache = fixture.path().join("generated");
+    let command = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_omni"));
+        command.env("OMNI_CACHE_DIR", &cache);
+        command
+    };
+    let initialized = command()
+        .arg("init")
+        .arg(&root)
+        .args(["--name", "Grep case folding", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        initialized.status.success(),
+        "{}",
+        String::from_utf8_lossy(&initialized.stderr)
+    );
+    fs::write(root.join("raw/plain-body.md"), "Unrelated\nKILOſCAN\n").unwrap();
+    fs::write(root.join("raw/kiloscan-reference.md"), "Unrelated\n").unwrap();
+    fs::write(root.join("raw/split.md"), "KILO\nSCAN\n").unwrap();
+
+    let search = |case_sensitive| {
+        let mut grep = command();
+        grep.arg("--root").arg(&root).args([
+            "search",
+            "KILOSCAN",
+            "--mode",
+            "grep",
+            "--canonical",
+            "--json",
+        ]);
+        if case_sensitive {
+            grep.arg("--case-sensitive");
+        }
+        let output = grep.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let result: omni_service::SearchResult = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            result.applied.methods,
+            vec![omni_service::SearchMethod::Regex]
+        );
+        assert_eq!(result.groups.len(), 1);
+        result.groups.into_iter().next().unwrap().files
+    };
+    let files = search(false);
+    assert_eq!(files.len(), 2);
+    let body = files
+        .iter()
+        .find(|hit| hit.source.path.as_str() == "raw/plain-body.md")
+        .expect("Unicode casefolded fragment must remain a grep candidate");
+    assert!(body.evidence.iter().any(|evidence| {
+        evidence.kind == omni_service::EvidenceKind::VerifiedMatch
+            && evidence.snippet.contains("KILOſCAN")
+            && matches!(
+                &evidence.locator,
+                omni_service::Locator::OriginalLines { start_line, end_line, .. }
+                    if start_line.get() == 2 && end_line.get() == 2
+            )
+    }));
+    let metadata = files
+        .iter()
+        .find(|hit| hit.source.path.as_str() == "raw/kiloscan-reference.md")
+        .expect("filename fallback must survive a negative body check");
+    assert!(metadata.evidence.iter().all(|evidence| {
+        evidence.kind == omni_service::EvidenceKind::MetadataObservation
+            && matches!(evidence.locator, omni_service::Locator::Unlocated)
+    }));
+    assert!(!metadata.evidence.is_empty());
+    assert!(search(true).is_empty());
 }
 
 /// Fragment multiplicity changes evidence, not the dense file vote in each method list.

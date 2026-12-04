@@ -3,7 +3,7 @@ use crate::{
     bootstrap::{Bounds, Preflight},
     *,
 };
-use std::io::Write;
+use std::io::{BufWriter, Write};
 /// Establish/reuse the ONE native account for retained callers that have no earlier service startup.
 /// The caller selects an actual external private cache parent; declarations never choose it.
 pub fn start_resources(parent: &Path) -> Result<&'static Account, Error> {
@@ -60,7 +60,7 @@ impl Write for JsonSize {
 /// Stream bounded serialization directly to an exclusive candidate, without truncate/replace.
 struct Bounded<'a> {
     /// Exact operation-owned native candidate.
-    file: &'a mut File,
+    file: &'a mut BufWriter<File>,
     /// Remaining admitted bytes.
     left: u64,
 }
@@ -74,9 +74,9 @@ impl Write for Bounded<'_> {
         self.left -= b.len() as u64;
         Ok(b.len())
     }
-    /// All writes are direct and synchronized separately.
+    /// Flush the bounded serialization buffer before the caller synchronizes the candidate.
     fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+        self.file.flush()
     }
 }
 impl<P: WritePolicy> Store<P> {
@@ -151,7 +151,7 @@ impl<P: WritePolicy> Store<P> {
         let mut journal = journal::Journal::open(&lane.journal, &self.writer, b.control())?;
         journal.append(operation, &fp, None, "auxiliary_intent")?;
         native::control_new(&dir, "auxiliary.json", &(1u32, path, expected))?;
-        let mut file = native::create_file(&dir, "new-0")?;
+        let mut file = BufWriter::with_capacity(8192, native::create_file(&dir, "new-0")?);
         serde_json::to_writer_pretty(
             Bounded {
                 file: &mut file,
@@ -161,7 +161,8 @@ impl<P: WritePolicy> Store<P> {
         )
         .map_err(|_| Error::Budget)?;
         file.write_all(b"\n").map_err(|_| Error::Io)?;
-        file.sync_all().map_err(|_| Error::Io)?;
+        file.flush().map_err(|_| Error::Io)?;
+        file.get_ref().sync_all().map_err(|_| Error::Io)?;
         drop(file);
         dir.sync_all().map_err(|_| Error::Io)?;
         let candidate = native::version(

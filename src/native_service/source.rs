@@ -173,17 +173,31 @@ impl NativeSource {
             return Err(CachedQuerySourceUnavailable.into());
         }
         observed.check_file(&file)?;
+        if let Some(expected) = &observed.observation().version {
+            anyhow::ensure!(
+                expected.digest == digest,
+                "M1 verified source bytes differ from the held native input"
+            );
+        }
         dependency(&file)?;
         LibraryHost::track_version(library, path.as_str(), &file, &before, permit)
             .map_err(refused_error)?;
         let context = selected_context(library, permit)?;
+        permit
+            .reserve_result(256 + observed.source_id().len() as u64 * 8)
+            .map_err(refused_error)?;
+        let identity = wire::Id::new(observed.source_id())?;
         let file = Arc::new(file);
         let checked = file.clone();
         permit
-            .retain_check(Arc::new(move || dependency(&checked).is_ok()))
+            .retain_check(Arc::new(move || {
+                // Keep the exact M1 row and its paid page alive. The live path and complete
+                // tuple stamp checks certify the same pinned ordinary-local original inode.
+                let _observation = &observed;
+                dependency(&checked).is_ok()
+            }))
             .map_err(refused_error)?;
-        let identity = wire::Id::new(observed.source_id())?;
-        Self {
+        let source = Self {
             file,
             library: library.clone(),
             path,
@@ -192,8 +206,9 @@ impl NativeSource {
             wire_source: identity,
             version: digest,
             permit: permit.clone(),
-        }
-        .bind_observed(observed)
+        };
+        source.check()?;
+        Ok(source)
     }
     pub(super) fn open_claim(
         library: &wire::Id,

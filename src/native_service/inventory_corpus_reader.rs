@@ -27,11 +27,11 @@ pub(super) struct Physical {
     parent: File,
     namespace: File,
     namespace_name: String,
+    namespace_identity: (u64, u64),
     pub stage: File,
-    pub readers: File,
-    pub header: File,
+    _readers: File,
+    _header: File,
     pub members: File,
-    source: File,
     pub(super) library: wire::Id,
     lease: SelectionLease,
     pub pointer: selection::Pointer,
@@ -39,6 +39,8 @@ pub(super) struct Physical {
     header_version: [u64; 8],
     members_version: [u64; 8],
     readers_version: [u64; 8],
+    // Retain validated member records when they fit the reader's prepaid metadata envelope.
+    member_lookup: Option<Vec<tuple::Member>>,
     pub(super) input_reads: query::ReadAllowance,
     input_limit: u64,
     input_objects_limit: u64,
@@ -72,6 +74,25 @@ fn same(a: &File, b: &File) -> Result<bool> {
     let b = b.metadata()?;
     Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
 }
+/// Check a name against the pinned identity without following a replacement symlink.
+fn same_named(directory: &File, name: &str, identity: (u64, u64)) -> Result<bool> {
+    let named = rustix::fs::statat(directory, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)?;
+    Ok((named.st_dev as _, named.st_ino as _) == identity)
+}
+/// Read the version of a still-named sealed member without following symlinks.
+fn named_stamp(directory: &File, name: &str) -> Result<[u64; 8]> {
+    let named = rustix::fs::statat(directory, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)?;
+    Ok([
+        named.st_dev as _,
+        named.st_ino as _,
+        named.st_size as _,
+        named.st_mtime as _,
+        named.st_mtime_nsec as _,
+        named.st_ctime as _,
+        named.st_ctime_nsec as _,
+        named.st_nlink as _,
+    ])
+}
 fn read_small(
     file: &File,
     mut check: impl FnMut() -> Result<()>,
@@ -99,24 +120,12 @@ impl Physical {
     pub(super) fn member_exists_admitted(
         &self,
         name: &str,
-        mut check: impl FnMut() -> Result<()>,
+        check: impl FnMut() -> Result<()>,
         admit: &impl Fn(u64) -> Result<()>,
     ) -> Result<bool> {
-        self.check()?;
-        let mut offset = 0;
-        while offset < self.members_version[2] {
-            check()?;
-            let (member, next) =
-                read_frame_admitted::<tuple::Member>(&self.members, offset, admit)?;
-            offset = next;
-            if member.name == name {
-                self.check()?;
-                check()?;
-                return Ok(!member.directory);
-            }
-        }
-        self.check()?;
-        Ok(false)
+        Ok(self
+            .lookup_member(name, check, admit, |member| Ok(!member.directory))?
+            .unwrap_or(false))
     }
     #[cfg(test)]
     pub(super) fn open_verified(
@@ -131,75 +140,108 @@ impl Physical {
     pub(super) fn open_verified_admitted(
         &self,
         name: &str,
-        mut check: impl FnMut() -> Result<()>,
+        check: impl FnMut() -> Result<()>,
         admit: &impl Fn(u64) -> Result<()>,
     ) -> Result<File> {
-        self.check()?;
-        let mut offset = 0;
-        while offset < self.members_version[2] {
-            check()?;
-            let (member, next) =
-                read_frame_admitted::<tuple::Member>(&self.members, offset, admit)?;
-            offset = next;
-            if member.name == name {
-                anyhow::ensure!(!member.directory, "tuple component is not a regular file");
-                let file = tuple::open_member(&self.stage, name)?;
-                anyhow::ensure!(
-                    file.metadata()?.is_file() && stamp(&file)? == member.version,
-                    "tuple component identity/version changed"
-                );
+        self.lookup_member(name, check, admit, |member| {
+            anyhow::ensure!(!member.directory, "tuple component is not a regular file");
+            let file = tuple::open_member(&self.stage, name)?;
+            anyhow::ensure!(
+                file.metadata()?.is_file() && stamp(&file)? == member.version,
+                "tuple component identity/version changed"
+            );
+            Ok(file)
+        })?
+        .context("required component is absent from complete tuple")
+    }
+    /// Find one record in the held manifest, using the caller's exact scope and tuple check.
+    /// A retained record supplies sealed metadata only. Opening a component still checks its live version.
+    fn lookup_member<T>(
+        &self,
+        name: &str,
+        mut check: impl FnMut() -> Result<()>,
+        admit: &impl Fn(u64) -> Result<()>,
+        use_member: impl FnOnce(&tuple::Member) -> Result<T>,
+    ) -> Result<Option<T>> {
+        check()?;
+        let result = if let Some(lookup) = &self.member_lookup {
+            lookup
+                .binary_search_by(|member| member.name.as_str().cmp(name))
+                .ok()
+                .map(|index| use_member(&lookup[index]))
+                .transpose()?
+        } else {
+            let mut offset = 0;
+            let mut result = None;
+            while offset < self.members_version[2] {
+                let (member, next) =
+                    read_frame_admitted::<tuple::Member>(&self.members, offset, admit)?;
+                offset = next;
+                if member.name == name {
+                    result = Some(use_member(&member)?);
+                    break;
+                }
                 check()?;
-                self.check()?;
-                return Ok(file);
             }
-        }
-        bail!("required component is absent from complete tuple")
+            result
+        };
+        check()?;
+        Ok(result)
     }
     pub fn check(&self) -> Result<()> {
         self.lease.check().map_err(refused_error)?;
+        self.check_components()
+    }
+    /// Verify the held generation after its owner has checked the exact selection.
+    fn check_components(&self) -> Result<()> {
+        // The account directory is fixed for this process and its exact FD is held here.
+        Account::current()?;
         anyhow::ensure!(
-            same(&Account::current()?.generated_directory()?, &self.parent)?,
-            "tuple generated owner changed"
-        );
-        anyhow::ensure!(
-            same(
-                &open(&self.parent, &self.namespace_name, true)?,
-                &self.namespace
-            )?,
+            same_named(&self.parent, &self.namespace_name, self.namespace_identity)?,
             "tuple namespace identity changed"
         );
         anyhow::ensure!(
-            same(
-                &open(&self.namespace, &self.pointer.stage, true)?,
-                &self.stage
+            same_named(
+                &self.namespace,
+                &self.pointer.stage,
+                self.pointer.stage_root
             )?,
             "pinned tuple generation identity changed"
         );
-        anyhow::ensure!(
-            stamp(&self.header)? == self.header_version
-                && stamp(&self.members)? == self.members_version
-                && stamp(&self.readers)? == self.readers_version,
-            "pinned tuple metadata version changed"
-        );
-        for (name, file) in [
-            ("tuple.json", &self.header),
-            ("members.rows", &self.members),
-            ("READERS", &self.readers),
+        // The held descriptors pin the original inodes. An exact named stamp
+        // checks both retained identity and current metadata in one observation.
+        for (name, version) in [
+            ("tuple.json", self.header_version),
+            ("members.rows", self.members_version),
+            ("READERS", self.readers_version),
         ] {
             anyhow::ensure!(
-                same(&open(&self.stage, name, false)?, file)?,
-                "pinned tuple metadata identity changed"
+                named_stamp(&self.stage, name)? == version,
+                "pinned tuple metadata version changed"
             );
         }
         Ok(())
     }
-    fn verify_all(&self, mut check: impl FnMut() -> Result<()>) -> Result<()> {
+    /// Verify each sealed member before use and reuse the decoded records if they fit.
+    /// Large manifests keep the existing streamed lookup, with the same input accounting.
+    fn verify_all(
+        &self,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<Option<Vec<tuple::Member>>> {
+        // Leave the rest of the prepaid envelope for query checks and transient frame decoding.
+        // Only the live vector slots and member names belong to the lookup.
+        let slots = self
+            .data
+            .members
+            .checked_mul(size_of::<tuple::Member>() as u64);
+        let mut remaining = slots.and_then(|slots| (READER_MEMORY / 4).checked_sub(slots));
+        let mut lookup = remaining.map(|_| Vec::with_capacity(self.data.members as usize));
         let mut offset = 0;
         let mut count = 0;
         while offset < self.members_version[2] {
             check()?;
             self.input_reads.admit_object(self.input_objects_limit)?;
-            let (member, next) =
+            let (mut member, next) =
                 read_frame_admitted::<tuple::Member>(&self.members, offset, &|n| {
                     self.input_reads.admit(n, self.input_limit)
                 })?;
@@ -216,13 +258,30 @@ impl Physical {
             );
             offset = next;
             count += 1;
+            anyhow::ensure!(count <= self.data.members, "excess tuple members");
+            remaining =
+                remaining.and_then(|bytes| bytes.checked_sub(member.name.capacity() as u64));
+            if remaining.is_none() {
+                lookup = None;
+            } else if let Some(lookup) = &mut lookup {
+                member.sha256 = None;
+                lookup.push(member);
+            }
         }
         anyhow::ensure!(
             count == self.data.members,
             "whole tuple member coverage differs"
         );
         self.check()?;
-        check()
+        check()?;
+        if let Some(lookup) = &mut lookup {
+            lookup.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+            anyhow::ensure!(
+                lookup.windows(2).all(|pair| pair[0].name != pair[1].name),
+                "duplicate tuple member"
+            );
+        }
+        Ok(lookup)
     }
 }
 pub(super) struct TuplePart {
@@ -249,7 +308,8 @@ impl TuplePart {
         Ok(())
     }
     fn check(&self, file: &File) -> Result<()> {
-        self.physical.check()?;
+        // The exact selection was bound before registering this dependency on the permit.
+        self.physical.check_components()?;
         anyhow::ensure!(
             stamp(&self.source_rows)? == self.rows_version
                 && stamp(file)? == self.data.original_version,
@@ -415,19 +475,8 @@ impl NativeTupleRead {
             "tuple query deadline elapsed"
         );
         self.permit.check().map_err(refused_error)?;
-        self.physical.check()?;
-        let actual = self
-            .permit
-            .with_selected_context(&self.physical.library, |root, _, _| {
-                root.metadata().map_err(refused)
-            })
-            .map_err(refused_error)?;
-        let held = self.physical.source.metadata()?;
-        anyhow::ensure!(
-            (actual.dev(), actual.ino()) == (held.dev(), held.ino()),
-            "actual Query selected root changed"
-        );
-        Ok(())
+        // The retained permit matched the exact immutable selection at construction.
+        self.physical.check_components()
     }
     /// Immutable whole-tuple identity data. It grants no source, model or component permission.
     pub fn generation(&self) -> Result<&str> {
@@ -597,6 +646,8 @@ impl NativeLibraryService {
         #[cfg(test)]
         TEST_INPUT_OPENS.set(TEST_INPUT_OPENS.get() + 1);
         let namespace = open(&parent, &namespace_name, true)?;
+        let namespace_meta = namespace.metadata()?;
+        let namespace_identity = (namespace_meta.dev(), namespace_meta.ino());
         let writer = open(&namespace, "WRITER", false)?;
         let check = || -> Result<()> {
             anyhow::ensure!(Instant::now() < deadline, "tuple query deadline elapsed");
@@ -708,29 +759,33 @@ impl NativeLibraryService {
             parent,
             namespace,
             namespace_name,
+            namespace_identity,
             stage,
-            readers,
+            _readers: readers,
             header_version: stamp(&header)?,
-            header,
+            _header: header,
             members,
             members_version,
-            source,
             library: self.library.clone(),
             lease,
             pointer,
             data,
             readers_version,
+            member_lookup: None,
             input_reads,
             input_limit: max_bytes,
             input_objects_limit: max_objects,
             _funding: inputs.funding.take().expect("actual paid reader lifetime"),
         });
-        let reader = NativeTupleRead {
+        let mut reader = NativeTupleRead {
             physical,
             permit: inputs.permit,
             deadline,
         };
-        reader.physical.verify_all(|| reader.check())?;
+        let lookup = reader.physical.verify_all(|| reader.check())?;
+        Arc::get_mut(&mut reader.physical)
+            .expect("reader is the only owner before publication")
+            .member_lookup = lookup;
         reader.check()?;
         drop(pointer_file);
         drop(writer); // Actual aggregate pin now protects unopened components.

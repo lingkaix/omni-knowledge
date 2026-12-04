@@ -82,6 +82,38 @@ impl HeldRangeReaders {
         offset: u64,
         length: u64,
     ) -> Result<Arc<dyn FileHandle>, Error> {
+        Ok(Arc::new(self.open_range(source, offset, length)?))
+    }
+    /// Reuse a paid buffer for repeated reads of one immutable range that fits the read window.
+    /// Larger ranges keep streaming. Buffered reads still check the original live source lease.
+    pub fn open_buffered(
+        &self,
+        source: Arc<dyn ArchiveSource>,
+        offset: u64,
+        length: u64,
+    ) -> Result<Arc<dyn FileHandle>, Error> {
+        let range = self.open_range(source, offset, length)?;
+        if length > self.window {
+            return Ok(Arc::new(range));
+        }
+        let bytes = range.read_bytes(0..range.len()).map_err(|error| {
+            match error
+                .get_ref()
+                .and_then(|cause| cause.downcast_ref::<Error>())
+            {
+                Some(Error::ReadBudget) => Error::ReadBudget,
+                _ => Error::Inventory,
+            }
+        })?;
+        Ok(Arc::new(BufferedRange { bytes, range }))
+    }
+    /// Bind a range to the same source lease and concurrent memory envelope.
+    fn open_range(
+        &self,
+        source: Arc<dyn ArchiveSource>,
+        offset: u64,
+        length: u64,
+    ) -> Result<RangeHandle, Error> {
         self.control.check()?;
         source.check()?;
         let file = source.file()?;
@@ -105,9 +137,9 @@ impl HeldRangeReaders {
         });
         source.check()?;
         self.control.check()?;
-        Ok(Arc::new(RangeHandle {
+        Ok(RangeHandle {
             backing,
             extent: knowledge_package::EntryRange { offset, length },
-        }))
+        })
     }
 }

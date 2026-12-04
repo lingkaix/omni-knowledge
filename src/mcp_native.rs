@@ -44,14 +44,16 @@ use std::{
 };
 
 const MIB: u64 = 1024 * 1024;
-/// Startup keeps the pre-raise file cap and 120 s clock. Its byte ceiling is the
-/// query ceiling, so a corpus past 64 MiB can publish. A query counts the bytes
-/// and objects it reads now. Historical journal observations used only to find
-/// the checkpoint are not charged, and a current published corpus is searched in place.
+/// Automatic refresh bounds the local source count and original bytes hashed.
 const LEGACY_MAX_FILES: u64 = 1_000;
 const LEGACY_MAX_BYTES: u64 = QUERY_MAX_BYTES;
-/// The 180 s query clock is the binding guard. The byte cap is a ceiling above the walk.
-const QUERY_MAX_FILES: u64 = 4_096;
+/// Allow a cold refresh to verify and journal the local inventory on a busy volume.
+/// Foreground queries over a current tuple have their own deadline.
+const LEGACY_MAX_MILLIS: u64 = 600_000;
+/// Local refresh already bounds the source count. A foreground query also counts generated
+/// shard members and repeated observations, so an independent object ceiling would vary with
+/// partitioning. The byte, clock, and memory ceilings still apply, as do explicit Query budgets.
+const QUERY_MAX_FILES: u64 = wire::MAX_SAFE_INTEGER;
 /// MiniZip on that corpus exhausted 64 MiB (67_108_788 bytes), 96 MiB
 /// (100_653_358 bytes), and 256 MiB (268_435_316 bytes, 1494 objects).
 /// 384 MiB finished the same walk.
@@ -540,7 +542,7 @@ impl Drop for OwnedClaim {
 
 fn startup(service: &NativeLibraryService, owner: &Owner, session: &Session) -> Result<()> {
     let request = wire::decode_request(&serde_json::to_vec(
-        &serde_json::json!({"wire_version":1,"request_id":"native-startup","command":{"op":"refresh","library_id":service.library_id(),"mount_ids":[],"verification":"full_hash","embeddings":false,"operation_id":"native-startup","budget":{"max_files":LEGACY_MAX_FILES,"max_bytes":LEGACY_MAX_BYTES.to_string(),"max_millis":120000,"max_memory_bytes":"536870912"}}}),
+        &serde_json::json!({"wire_version":1,"request_id":"native-startup","command":{"op":"refresh","library_id":service.library_id(),"mount_ids":[],"verification":"full_hash","embeddings":false,"operation_id":"native-startup","budget":{"max_files":LEGACY_MAX_FILES,"max_bytes":LEGACY_MAX_BYTES.to_string(),"max_millis":LEGACY_MAX_MILLIS,"max_memory_bytes":"536870912"}}}),
     )?)?;
     let permit = service
         .native_scope(session, &request.command, None)
@@ -566,7 +568,7 @@ fn startup(service: &NativeLibraryService, owner: &Owner, session: &Session) -> 
             budget: Budget {
                 max_files: LEGACY_MAX_FILES,
                 max_bytes: LEGACY_MAX_BYTES,
-                max_millis: 120000,
+                max_millis: LEGACY_MAX_MILLIS,
                 max_memory_bytes: 4 * MIB,
             },
         },
@@ -593,7 +595,7 @@ fn startup(service: &NativeLibraryService, owner: &Owner, session: &Session) -> 
         budget: Budget {
             max_files: LEGACY_MAX_FILES,
             max_bytes: LEGACY_MAX_BYTES,
-            max_millis: 120000,
+            max_millis: LEGACY_MAX_MILLIS,
             max_memory_bytes: 512 * MIB,
         },
         reservation: reservation(need.memory_bytes.max(256 * MIB), need.temporary_bytes),

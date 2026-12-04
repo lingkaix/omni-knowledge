@@ -441,7 +441,9 @@ impl NativeLibraryService {
     }
     fn published_corpus_current_inner(&self, permit: &Permit) -> Result<bool> {
         let root = permit
-            .with_selected_context(&self.library, |root, _, _| root.try_clone().map_err(refused))
+            .with_selected_context(&self.library, |root, _, _| {
+                root.try_clone().map_err(refused)
+            })
             .map_err(refused_error)?;
         let root_meta = root.metadata()?;
         let original_root = (root_meta.dev(), root_meta.ino());
@@ -511,11 +513,12 @@ impl NativeLibraryService {
         let observed = offset_to_system(observed)?;
         let pages = directory_freshness(&root, "pages", observed)?;
         let wiki = directory_freshness(&root, "wiki", observed)?;
-        Ok(match (pages, wiki) {
-            (Freshness::Missing, Freshness::Missing) => false,
-            (Freshness::Newer, _) | (_, Freshness::Newer) => false,
-            _ => true,
-        })
+        Ok(!matches!(
+            (pages, wiki),
+            (Freshness::Missing, Freshness::Missing)
+                | (Freshness::Newer, _)
+                | (_, Freshness::Newer)
+        ))
     }
 }
 enum Freshness {
@@ -577,9 +580,7 @@ fn latest_complete_checkpoint(journal: &File) -> Result<Option<(String, String)>
             let Some(scan) = checkpoint.get("scan").and_then(|item| item.as_str()) else {
                 continue;
             };
-            let Some(observed_at) = checkpoint
-                .get("observed_at")
-                .and_then(|item| item.as_str())
+            let Some(observed_at) = checkpoint.get("observed_at").and_then(|item| item.as_str())
             else {
                 continue;
             };
@@ -603,15 +604,14 @@ fn directory_freshness(
     use std::os::unix::io::AsRawFd;
     // Stat the child itself. /proc/self/fd/<root> is only an intermediate link, so
     // symlink_metadata does not follow `name` and does not stat the fd symlink.
-    let meta = match std::fs::symlink_metadata(format!(
-        "/proc/self/fd/{}/{}",
-        root.as_raw_fd(),
-        name
-    )) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Freshness::Missing),
-        Err(error) => return Err(error.into()),
-    };
+    let meta =
+        match std::fs::symlink_metadata(format!("/proc/self/fd/{}/{}", root.as_raw_fd(), name)) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Freshness::Missing);
+            }
+            Err(error) => return Err(error.into()),
+        };
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Ok(if meta.modified()? > observed {
             Freshness::Newer

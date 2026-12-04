@@ -633,7 +633,9 @@ pub(super) fn run_whole_bm25(
     let byte_budget = match mode {
         "query-byte-budget" => 1,
         "query-byte-phase" => 22 * 1024 * 1024,
-        "query-range-budget" => 20 * 1024 * 1024,
+        // The fixture now streams roughly 6 MiB total. Four MiB admits kernel opens
+        // while still exercising the actual execution data ceiling.
+        "query-range-budget" => 4 * 1024 * 1024,
         _ => 64 * 1024 * 1024,
     };
     let account = Account::current().unwrap();
@@ -656,9 +658,8 @@ pub(super) fn run_whole_bm25(
     );
     if input_limited {
         let examined = NativeInventory::test_input_objects() - input_before;
-        let inventory = inventory.expect(
-            "checkpoint bind counts only this query, not historical journal observations",
-        );
+        let inventory = inventory
+            .expect("checkpoint bind counts only this query, not historical journal observations");
         assert_eq!(
             inventory.owner.input_objects, 0,
             "historical journal observations are not query objects"
@@ -1215,51 +1216,53 @@ fn observation_id(inventory: &NativeInventory, wanted: &str) -> String {
         offset = next;
     }
 }
-fn inventory_page_keys(inventory: &NativeInventory) -> Vec<Vec<(String, String)>> {
+/// Find two distinct current fixture paths whose order across actual metadata pages causes eviction.
+fn reclamation_paths(
+    inventory: &NativeInventory,
+    root: &std::path::Path,
+) -> Option<(String, String)> {
     let mut offset = 0u64;
-    let mut pages = Vec::new();
+    let mut previous_max: Option<String> = None;
     loop {
         let page = inventory
             .page(
                 offset,
                 Budget {
-                    max_files: 1000,
-                    max_bytes: 8 * 1024 * 1024,
-                    max_millis: 60000,
-                    max_memory_bytes: 1024 * 1024,
+                    max_files: 64,
+                    max_bytes: 64 * 1024 * 1024,
+                    max_millis: 120000,
+                    max_memory_bytes: 2 * 1024 * 1024,
                 },
-                holding(2 * 1024 * 1024, 0),
+                holding(2 * 1024 * 1024 + 128 * 1024, 0),
             )
             .unwrap();
         let next = page.next_offset();
         let complete = page.complete();
-        pages.push(
-            page.observations()
-                .map(|row| {
-                    (
-                        row.observation().stat.path.as_str().to_owned(),
-                        row.source_id().to_owned(),
-                    )
-                })
-                .collect(),
-        );
+        let mut page_max = None;
+        for row in page.sources() {
+            let path = row.observation().stat.path.as_str();
+            let Ok(file) = File::open(root.join(path)) else {
+                continue;
+            };
+            if row.check_file(&file).is_err() {
+                continue;
+            }
+            if let Some(previous) = &previous_max
+                && path < previous.as_str()
+            {
+                return Some((previous.clone(), path.to_owned()));
+            }
+            if page_max.as_deref().is_none_or(|max| path > max) {
+                page_max = Some(path.to_owned());
+            }
+        }
+        previous_max = previous_max.max(page_max);
         if complete {
-            break;
+            return None;
         }
         assert!(next > offset, "inventory replay made no progress");
         offset = next;
     }
-    pages
-}
-fn later_page_has_earlier_key(pages: &[Vec<(String, String)>]) -> bool {
-    pages.iter().enumerate().any(|(index, page)| {
-        page.iter().any(|key| {
-            pages
-                .iter()
-                .take(index)
-                .any(|earlier| earlier.iter().any(|previous| key < previous))
-        })
-    })
 }
 pub(super) fn run_semantic_tag_exclusion(
     service: &NativeLibraryService,
@@ -2103,21 +2106,51 @@ pub(super) fn run_canonical_metadata_controls(
     assert_eq!(NativeMetadataRun::test_frontmatter_max_admitted(), 65536);
     drop(refreshed);
     fs::write(&bound_path, original_page).unwrap();
-    let pages = inventory_page_keys(query_inventory);
-    assert!(pages.len() > 1, "corpus inventory pages={}", pages.len());
-    assert!(
-        later_page_has_earlier_key(&pages),
-        "metadata reclamation needs a later page with an earlier path key"
-    );
-    let reclaim_scan = scan.to_owned();
     let live = open_live(
         service,
         owner,
         session,
-        &reclaim_scan,
+        scan,
         LiveQueryOptions {
             keywords: &[],
             methods: &["files", "tags"],
+            required_tags: &[],
+            case_sensitive: false,
+            limit: 10,
+            max_files: 1000,
+            max_bytes: 64 * 1024 * 1024,
+            max_millis: 1,
+            bm25: false,
+            job: "canonical-deadline",
+        },
+    );
+    let mut run = live.query.start_metadata(live.claim.clone(), 0).unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+    assert!(run.step(service).is_failed());
+    let (query, claim) = run
+        .finish()
+        .unwrap_or_else(|_| panic!("deadline metadata finish retained a scope"));
+    drop((query, claim));
+    live.finish();
+}
+/// Prove that an evicted source releases its replay page while the next candidate remains pinned.
+pub(super) fn run_metadata_reclamation_controls(
+    service: &NativeLibraryService,
+    owner: &Owner,
+    session: &Session,
+    source_root: &std::path::Path,
+    query_inventory: &NativeInventory,
+) {
+    let (earlier, later) = reclamation_paths(query_inventory, source_root)
+        .expect("metadata reclamation needs a later page with an earlier current path key");
+    let live = open_live(
+        service,
+        owner,
+        session,
+        query_inventory.scan(),
+        LiveQueryOptions {
+            keywords: &[&earlier, &later],
+            methods: &["files"],
             required_tags: &[],
             case_sensitive: false,
             limit: 1,
@@ -2146,6 +2179,7 @@ pub(super) fn run_canonical_metadata_controls(
         NativeMetadataRun::test_evictions() > evictions_before,
         "a later smaller path must evict the previous metadata candidate"
     );
+    assert_eq!(run.hits().unwrap().next().unwrap().path.as_str(), later);
     assert_eq!(
         run.test_reclaimable_pages(),
         0,
@@ -2164,32 +2198,6 @@ pub(super) fn run_canonical_metadata_controls(
     let (query, claim) = run
         .finish()
         .unwrap_or_else(|_| panic!("page reclamation finish retained a scope or page"));
-    drop((query, claim));
-    live.finish();
-    let live = open_live(
-        service,
-        owner,
-        session,
-        scan,
-        LiveQueryOptions {
-            keywords: &[],
-            methods: &["files", "tags"],
-            required_tags: &[],
-            case_sensitive: false,
-            limit: 10,
-            max_files: 1000,
-            max_bytes: 64 * 1024 * 1024,
-            max_millis: 1,
-            bm25: false,
-            job: "canonical-deadline",
-        },
-    );
-    let mut run = live.query.start_metadata(live.claim.clone(), 0).unwrap();
-    std::thread::sleep(Duration::from_millis(5));
-    assert!(run.step(service).is_failed());
-    let (query, claim) = run
-        .finish()
-        .unwrap_or_else(|_| panic!("deadline metadata finish retained a scope"));
     drop((query, claim));
     live.finish();
 }
@@ -2320,43 +2328,6 @@ pub(super) fn run_delivery_controls(
     );
     finish_run(run.finish(), "tag-miss scan");
     live.finish();
-    let one_path = source_root.join("raw/one.md");
-    let original_one = fs::read(&one_path).unwrap();
-    let before = ranked_literal(
-        service,
-        owner,
-        session,
-        scan,
-        "Native first",
-        &[],
-        "delivery-literal-before",
-    );
-    assert!(
-        before.paths.iter().any(|path| path == "raw/one.md"),
-        "unique one.md phrase missing before mutation: {:?}",
-        before.paths
-    );
-    fs::write(&one_path, "mutated original without the marker\n").unwrap();
-    let after = ranked_literal(
-        service,
-        owner,
-        session,
-        scan,
-        "Native first",
-        &[],
-        "delivery-literal-after",
-    );
-    assert!(
-        !after.paths.iter().any(|path| path == "raw/one.md"),
-        "changed original must be omitted"
-    );
-    assert!(
-        after.unavailable > before.unavailable,
-        "changed original must count unavailable before={} after={}",
-        before.unavailable,
-        after.unavailable
-    );
-    fs::write(&one_path, original_one).unwrap();
     let native = {
         let live = open_live(
             service,
@@ -2643,6 +2614,46 @@ pub(super) fn run_delivery_controls(
         }
     }
     live.finish();
+
+    // Restore the fixture bytes after the negative case, after all current-source controls.
+    // The write still changes the native version, so the original tuple remains stale for this path.
+    let one_path = source_root.join("raw/one.md");
+    let original_one = fs::read(&one_path).unwrap();
+    let before = ranked_literal(
+        service,
+        owner,
+        session,
+        scan,
+        "Native first",
+        &[],
+        "delivery-literal-before",
+    );
+    assert!(
+        before.paths.iter().any(|path| path == "raw/one.md"),
+        "unique one.md phrase missing before mutation: {:?}",
+        before.paths
+    );
+    fs::write(&one_path, "mutated original without the marker\n").unwrap();
+    let after = ranked_literal(
+        service,
+        owner,
+        session,
+        scan,
+        "Native first",
+        &[],
+        "delivery-literal-after",
+    );
+    assert!(
+        !after.paths.iter().any(|path| path == "raw/one.md"),
+        "changed original must be omitted"
+    );
+    assert!(
+        after.unavailable > before.unavailable,
+        "changed original must count unavailable before={} after={}",
+        before.unavailable,
+        after.unavailable
+    );
+    fs::write(&one_path, original_one).unwrap();
 }
 struct LiteralRank {
     paths: Vec<String>,
