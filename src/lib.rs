@@ -266,6 +266,104 @@ mod admitted {
         }
         Ok(())
     }
+    /// Refuse a cache whose existing ancestors, including a symlink alias, contain a library marker.
+    /// The walk happens before any directory is created and again on the canonical path.
+    fn reject_cache_inside_library(cache: &Path) -> Result<()> {
+        let mut pending = Some(cache);
+        while let Some(directory) = pending {
+            if fs::symlink_metadata(directory.join(CONFIG_FILE)).is_ok() {
+                bail!(
+                    "native cache parent is inside a library; explicit external startup required"
+                );
+            }
+            match fs::symlink_metadata(directory) {
+                Ok(_) => {
+                    let canonical = directory.canonicalize().with_context(|| {
+                        format!("derived cache ancestor {}", directory.display())
+                    })?;
+                    let mut canon = Some(canonical.as_path());
+                    while let Some(dir) = canon {
+                        if fs::symlink_metadata(dir.join(CONFIG_FILE)).is_ok() {
+                            bail!(
+                                "native cache parent is inside a library; explicit external startup required"
+                            );
+                        }
+                        canon = dir.parent();
+                    }
+                    return Ok(());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    pending = directory.parent();
+                }
+                Err(error) => {
+                    return Err(error).context("cannot inspect derived cache ancestor");
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Create or reuse the private configured cache. This does not start the process account.
+    fn prepared_cache(root: Option<&Path>, excluded_home: Option<&Path>) -> Result<PathBuf> {
+        let uid = rustix::process::geteuid().as_raw();
+        let cache = configured_cache(root, uid)?;
+        reject_cache_inside_library(&cache)?;
+        cache_outside_home(&cache, excluded_home)?;
+        if let Some(parent) = cache.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        match fs::create_dir(&cache) {
+            Ok(()) => fs::set_permissions(&cache, fs::Permissions::from_mode(0o700))?,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+        let metadata = fs::symlink_metadata(&cache)?;
+        if !metadata.is_dir()
+            || metadata.file_type().is_symlink()
+            || metadata.uid() != uid
+            || metadata.mode() & 0o7777 != 0o700
+        {
+            bail!("derived cache is not an owned private native directory");
+        }
+        let cache = cache.canonicalize()?;
+        reject_cache_inside_library(&cache)?;
+        cache_outside_home(&cache, excluded_home)?;
+        if let Some(root) = root {
+            anyhow::ensure!(
+                !cache.starts_with(root.canonicalize()?)
+                    && fs::metadata(&cache)?.dev() == fs::metadata(root)?.dev(),
+                "legacy publication cache differs from its actual target volume"
+            );
+        }
+        Ok(cache)
+    }
+    /// Start the process account on the configured cache when retained storage runs first.
+    /// A known library root selects the same volume index would, and excludes that home.
+    pub(crate) fn start_configured_account(root: Option<&Path>) -> Result<()> {
+        if Account::current().is_ok() {
+            return Ok(());
+        }
+        let _start = START
+            .lock()
+            .map_err(|_| anyhow::anyhow!("native startup unavailable"))?;
+        if Account::current().is_ok() {
+            return Ok(());
+        }
+        let cache = prepared_cache(root, root)?;
+        Account::start(
+            File::open(&cache)?,
+            Configuration {
+                memory_bytes: None,
+                storage_bytes: None,
+            },
+            Scheduling {
+                max_pending: 1024,
+                max_records: 8192,
+                max_descriptor_bytes: 8 * 1024 * 1024,
+                per_mount: 2,
+            },
+        )?;
+        Ok(())
+    }
     /// Legacy publication/read placement retains its target-volume qualification.
     fn native_for_build(root: Option<&Path>) -> Result<&'static Native> {
         native_selected(root, root)
@@ -287,34 +385,7 @@ mod admitted {
             cache_outside_home(&native.cache, excluded_home)?;
             return Ok(native);
         }
-        let uid = rustix::process::geteuid().as_raw();
-        let cache = configured_cache(root, uid)?;
-        cache_outside_home(&cache, excluded_home)?;
-        if let Some(parent) = cache.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        match fs::create_dir(&cache) {
-            Ok(()) => fs::set_permissions(&cache, fs::Permissions::from_mode(0o700))?,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.into()),
-        }
-        let metadata = fs::symlink_metadata(&cache)?;
-        if !metadata.is_dir()
-            || metadata.file_type().is_symlink()
-            || metadata.uid() != uid
-            || metadata.mode() & 0o7777 != 0o700
-        {
-            bail!("derived cache is not an owned private native directory");
-        }
-        let cache = cache.canonicalize()?;
-        cache_outside_home(&cache, excluded_home)?;
-        if let Some(root) = root {
-            anyhow::ensure!(
-                !cache.starts_with(root.canonicalize()?)
-                    && fs::metadata(&cache)?.dev() == fs::metadata(root)?.dev(),
-                "legacy publication cache differs from its actual target volume"
-            );
-        }
+        let cache = prepared_cache(root, excluded_home)?;
         let account = match Account::current() {
             Ok(account) => account,
             Err(knowledge_core::admission::Error::NotStarted) => Account::start(

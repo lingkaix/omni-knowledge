@@ -133,7 +133,7 @@ fn snapshot_memory(encoded: u64) -> Result<JsonResources> {
         .checked_mul(64)
         .and_then(|n| n.checked_add(2 * 1024 * 1024))
         .context("snapshot memory plan overflow")?;
-    match native_account()?.reserve(
+    match native_account(None)?.reserve(
         Reservation {
             memory_bytes: bytes,
             temporary_bytes: 0,
@@ -145,22 +145,14 @@ fn snapshot_memory(encoded: u64) -> Result<JsonResources> {
     }
 }
 /// Native startup reuse for retained callers; never create a second pool or silently reset overrides.
-fn native_account() -> Result<&'static knowledge_core::admission::Account> {
+/// `root` is the authored library when the caller knows it, so first start matches index.
+fn native_account(root: Option<&Path>) -> Result<&'static knowledge_core::admission::Account> {
     use knowledge_core::admission::{Account, Error};
     match Account::current() {
         Ok(a) => Ok(a),
         Err(Error::NotStarted) => {
-            let parent = std::env::temp_dir().canonicalize()?;
-            let mut ancestor = Some(parent.as_path());
-            while let Some(directory) = ancestor {
-                if fs::symlink_metadata(directory.join(CONFIG_FILE)).is_ok() {
-                    bail!(
-                        "native cache parent is inside a library; explicit external startup required"
-                    )
-                }
-                ancestor = directory.parent();
-            }
-            Ok(knowledge_storage::start_resources(&parent)?)
+            crate::admitted::start_configured_account(root)?;
+            Account::current().map_err(Into::into)
         }
         Err(e) => Err(e.into()),
     }
@@ -171,7 +163,7 @@ impl SearchSnapshotCache {
     fn insert(&mut self, key: SearchCacheKey, snapshot: Arc<Snapshot>) {
         let mut size = knowledge_storage::JsonSize {
             bytes: 0,
-            limit: native_account()
+            limit: native_account(None)
                 .expect("native fixture account")
                 .policy()
                 .memory_bytes
@@ -418,7 +410,7 @@ pub(crate) fn import_pointer(
         backend::Budget,
         jobs::Reservation,
     };
-    let account = native_account()?;
+    let account = native_account(Some(&kb.root))?;
     let extent = (bytes.len() as u64)
         .max(fs::metadata(kb.root.join(CONFIG_FILE))?.len())
         .max(8192);
@@ -485,7 +477,6 @@ fn write_json_using<T: Serialize>(
         backend::Budget,
         jobs::Reservation,
     };
-    let account = native_account()?;
     let mut root = path
         .parent()
         .context("JSON destination has no parent")?
@@ -495,6 +486,7 @@ fn write_json_using<T: Serialize>(
             bail!("native JSON destination has no selected library")
         }
     }
+    let account = native_account(Some(&root))?;
     let relative = path
         .strip_prefix(&root)?
         .to_str()
@@ -637,7 +629,7 @@ pub(crate) fn publish(kb: &KnowledgeBase, snapshot: &Snapshot) -> Result<(String
     check_index_filter(&read_config(&kb.root)?, snapshot)?;
     // The caller owns the resident Snapshot and has already prepared the shared lexical index.
     // This publication pays streaming JSON scratch and generated compatibility file extents.
-    let account = native_account()?;
+    let account = native_account(Some(&kb.root))?;
     #[cfg(unix)]
     if account.generated_directory()?.metadata()?.dev() != fs::metadata(&kb.root)?.dev() {
         bail!("legacy generated volume differs from the selected native account");

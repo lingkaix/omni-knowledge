@@ -7,6 +7,7 @@ use retained::legacy_init;
 use omni_knowledge::status::{FolderState, StatusProbe, StatusReport};
 use omni_knowledge::{IndexOptions, KnowledgeBase, SearchMode, SearchOptions};
 use std::fs::{self, OpenOptions};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -561,6 +562,18 @@ fn untagged_import_writes_a_source_pointer_and_search_finds_it() {
         })
         .unwrap();
     assert!(hits.iter().any(|hit| hit.path == "raw/plain-note.md"));
+}
+
+/// A metadata write can start the process account before any index. Status must still read the
+/// directory that index publishes, including when this test is the first account user in the process.
+#[test]
+fn status_reads_the_cache_a_metadata_write_started() {
+    let (_dir, kb) = library();
+    fs::write(kb.root.join("raw/note.txt"), "account boundary token\n").unwrap();
+    kb.set_metadata("raw/note.txt", &["boundary".into()], Some("kept"))
+        .unwrap();
+    kb.index(&IndexOptions::default()).unwrap();
+    assert_index_current(&StatusProbe::default().inspect(&kb.root));
 }
 
 /// A current native index stays current when a worktree git file appears, and the detail is visible.
@@ -1301,4 +1314,188 @@ fn public_add_keeps_an_earlier_file_complete() {
     assert_eq!(pointers.len(), 1);
     assert!(pointers[0].contains("raw/first.md"));
     assert!(!pointers[0].contains("raw/second.md"));
+}
+
+/// Names of derived-cache directories created directly inside one fixture parent.
+fn derived_cache_names(directory: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    if directory.is_dir() {
+        for entry in fs::read_dir(directory).unwrap() {
+            let name = entry.unwrap().file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("omni-knowledge-derived-") {
+                names.push(name.into_owned());
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
+/// A metadata write must refuse a derived cache inside the authored library before creating it.
+#[test]
+fn rev_probe_home_exclusion_on_metadata_first() {
+    if std::env::var_os("OMNI_REV_HOME_EXCL").is_some() {
+        let root = PathBuf::from(std::env::var_os("OMNI_REV_LIB").unwrap());
+        let kb = KnowledgeBase::open(&root).unwrap();
+        match kb.set_metadata("raw/note.txt", &["t".into()], Some("d")) {
+            Ok(()) => eprintln!("HOME_EXCL_CHILD_RESULT: Ok(())"),
+            Err(error) => {
+                eprintln!("HOME_EXCL_CHILD_RESULT: Err({error:#})");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    for alias in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let lib = directory.path().join("lib");
+        fs::create_dir(&lib).unwrap();
+        let kb = legacy_init(&lib, "Home exclusion").unwrap();
+        fs::write(kb.root.join("raw/note.txt"), "note\n").unwrap();
+        let parent = if alias {
+            let link = directory.path().join("alias");
+            std::os::unix::fs::symlink(&kb.root, &link).unwrap();
+            link
+        } else {
+            kb.root.clone()
+        };
+        let cache = parent.join("derived-inside");
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "rev_probe_home_exclusion_on_metadata_first",
+                "--nocapture",
+            ])
+            .env("OMNI_REV_HOME_EXCL", "1")
+            .env("OMNI_REV_LIB", &kb.root)
+            .env("OMNI_CACHE_DIR", &cache)
+            .env("TMPDIR", directory.path())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !cache.exists(),
+            "HOME_EXCL_EXISTS=true alias={alias} cache={}\n{stderr}",
+            cache.display()
+        );
+        assert!(
+            !output.status.success(),
+            "HOME_EXCL_CHILD_RESULT: Ok(()) alias={alias}\n{stderr}"
+        );
+        assert!(
+            stderr.contains("HOME_EXCL_CHILD_RESULT: Err"),
+            "alias={alias} stderr did not refuse: {stderr}"
+        );
+    }
+}
+
+/// Metadata-first and index-first must select one cache, on the library volume.
+#[test]
+fn rev_probe_two_volume_metadata_first_vs_index_first() {
+    if let Some(mode) = std::env::var_os("OMNI_REV_VOLUME_MODE") {
+        let root = PathBuf::from(std::env::var_os("OMNI_REV_LIB").unwrap());
+        let kb = KnowledgeBase::open(&root).unwrap();
+        if mode == "metadata-first" {
+            kb.set_metadata("raw/note.txt", &["t".into()], Some("d"))
+                .unwrap();
+        }
+        kb.index(&IndexOptions::default()).unwrap();
+        let report = StatusProbe::default().inspect(&kb.root);
+        assert_eq!(
+            report.folder.state,
+            FolderState::Current,
+            "{}",
+            report.folder.detail
+        );
+        return;
+    }
+    let workspace_temp = Path::new(env!("CARGO_MANIFEST_DIR")).join("temp");
+    fs::create_dir_all(&workspace_temp).unwrap();
+    let high = tempfile::tempdir_in(&workspace_temp).unwrap();
+    let high_dev = fs::metadata(high.path()).unwrap().dev();
+    let low_parent = ["/dev/shm", "/tmp"]
+        .into_iter()
+        .find(|candidate| {
+            let path = Path::new(candidate);
+            let Ok(probe) = tempfile::tempdir_in(path) else {
+                return false;
+            };
+            fs::metadata(probe.path()).unwrap().dev() != high_dev
+        })
+        .unwrap_or("/tmp");
+    let low = tempfile::tempdir_in(low_parent).unwrap();
+    let low_dev = fs::metadata(low.path()).unwrap().dev();
+    let distinct = low_dev != high_dev;
+    eprintln!(
+        "rev_probe volume branch: {} low_dev={low_dev} high_dev={high_dev}",
+        if distinct {
+            "two-volume"
+        } else {
+            "single-volume"
+        }
+    );
+    let mut selected = Vec::new();
+    for mode in ["index-first", "metadata-first"] {
+        let lib = low.path().join(mode);
+        fs::create_dir(&lib).unwrap();
+        let kb = legacy_init(&lib, mode).unwrap();
+        fs::write(kb.root.join("raw/note.txt"), "volume\n").unwrap();
+        let temporary = low.path().join(format!("{mode}-tmp"));
+        let xdg = high.path().join(mode);
+        fs::create_dir(&temporary).unwrap();
+        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir(&xdg).unwrap();
+        fs::set_permissions(&xdg, fs::Permissions::from_mode(0o700)).unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "rev_probe_two_volume_metadata_first_vs_index_first",
+                "--nocapture",
+            ])
+            .env("OMNI_REV_VOLUME_MODE", mode)
+            .env("OMNI_REV_LIB", &kb.root)
+            .env_remove("OMNI_CACHE_DIR")
+            .env("XDG_CACHE_HOME", &xdg)
+            .env("HOME", high.path())
+            .env("TMPDIR", &temporary)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "mode={mode} exit {}\n{stderr}",
+            output.status
+        );
+        let xdg_entries = derived_cache_names(&xdg);
+        let tmp_entries = derived_cache_names(&temporary);
+        let chosen = if distinct {
+            assert!(
+                xdg_entries.is_empty(),
+                "mode={mode} xdg_entries={xdg_entries:?}"
+            );
+            assert_eq!(
+                tmp_entries.len(),
+                1,
+                "mode={mode} tmp_entries={tmp_entries:?} xdg_entries={xdg_entries:?}"
+            );
+            tmp_entries[0].clone()
+        } else {
+            assert_eq!(
+                xdg_entries.len() + tmp_entries.len(),
+                1,
+                "mode={mode} tmp_entries={tmp_entries:?} xdg_entries={xdg_entries:?}"
+            );
+            xdg_entries
+                .into_iter()
+                .chain(tmp_entries)
+                .next()
+                .expect("one selected cache")
+        };
+        selected.push(chosen);
+    }
+    assert_eq!(
+        selected[0], selected[1],
+        "index-first and metadata-first selected different caches: {selected:?}"
+    );
 }
