@@ -141,9 +141,13 @@ jobs:
           file "$bin"
           file "$bin" | grep -F arm64
           mkdir -p "$GITHUB_WORKSPACE/dist"
+          # -srcfolder alone sizes the intermediate volume below the app it copies.
+          app_mb=$(du -sm "$app" | awk '{print $1}')
+          margin_mb=128
           hdiutil create \
             -volname "Omni Knowledge" \
             -srcfolder "$app" \
+            -size "$((app_mb + margin_mb))m" \
             -ov \
             -format UDZO \
             "$GITHUB_WORKSPACE/dist/OmniKnowledge-macos-arm64-unsigned-adhoc.dmg"
@@ -254,6 +258,9 @@ jobs:
           printf '%s\n' 'GOVERNED-BODY-B' > "$lib/pages/home.md"
           printf '%s\n' 'pointer body' > "$lib/sources/ks_1.md"
           proof="$RUNNER_TEMP/bridge-proof.txt"
+          # Ubuntu 24.04's AppArmor blocks the user namespace bwrap uses for its
+          # loopback address. The WebKit sandbox stays enabled.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           xvfb-run -a timeout 60s env \
             OMNI_BRIDGE_PROOF="$proof" \
             "$bin" --root "$lib"
