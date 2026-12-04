@@ -84,7 +84,9 @@ def write_project(project: Path, name: str, source: Path, crates: list[str]) -> 
         dependencies.extend([
             'anyhow = "1"',
             'serde_json = "1"',
-            'zip = { version = "4", default-features = false, features = ["deflate"] }',
+            # zip 4 is not in the repository lock. Its cfg(fuzzing) dependency
+            # enables arbitrary/derive, which then requires derive_arbitrary.
+            'zip = { version = "=9.0.5", default-features = false, features = ["deflate"] }',
         ])
     else:
         dependencies.append('serde_json = "1"')

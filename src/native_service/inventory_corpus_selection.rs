@@ -646,13 +646,19 @@ fn newer_than_checkpoint(stat: &rustix::fs::Stat, observed: std::time::SystemTim
         i128::from(observed.as_secs()),
         u64::from(observed.subsec_nanos()),
     );
-    if (i128::from(stat.st_mtime), stat.st_mtime_nsec) > observed {
+    // Linux reports nsec as u64 and macOS as i64. A negative nsec is not newer.
+    if file_clock(stat.st_mtime, stat.st_mtime_nsec).is_some_and(|clock| clock > observed) {
         return Ok(true);
     }
     if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::Directory {
         return Ok(false);
     }
-    Ok((i128::from(stat.st_ctime), stat.st_ctime_nsec) > observed)
+    Ok(file_clock(stat.st_ctime, stat.st_ctime_nsec).is_some_and(|clock| clock > observed))
+}
+/// Seconds plus a non-negative nanosecond fraction, on either platform's stat type.
+fn file_clock(sec: impl Into<i128>, nsec: impl TryInto<u64>) -> Option<(i128, u64)> {
+    let nsec = nsec.try_into().ok()?;
+    Some((sec.into(), nsec))
 }
 /// Walks only retained corpus paths while checking for changes since the checkpoint.
 fn tree_newer(
