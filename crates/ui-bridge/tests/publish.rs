@@ -113,7 +113,7 @@ impl Fixture {
             File::open(root.join("cache")).unwrap(),
             Configuration {
                 memory_bytes: Some(512 * MIB),
-                storage_bytes: Some(1024 * MIB),
+                storage_bytes: None,
             },
             Scheduling {
                 max_pending: 8,
