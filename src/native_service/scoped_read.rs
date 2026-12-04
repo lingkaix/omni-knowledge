@@ -44,6 +44,18 @@ pub fn browse(
     cursor: Option<&str>,
     limit: u32,
 ) -> Result<Vec<Entry>, Error> {
+    browse_outside(root, path, cursor, limit, None)
+}
+
+/// List `path`, omitting one directory prefix and everything under it.
+/// The omitted prefix is not a visibility decision. The caller names a tree it will list elsewhere.
+pub fn browse_outside(
+    root: &Path,
+    path: &str,
+    cursor: Option<&str>,
+    limit: u32,
+    skip: Option<&str>,
+) -> Result<Vec<Entry>, Error> {
     if cursor.is_some() {
         return Err(Error::UnsupportedCursor);
     }
@@ -52,7 +64,14 @@ pub fn browse(
     }
     let opened = open(root)?;
     let mut found = Vec::new();
-    collect(&opened.service, &opened.session, path, limit, &mut found)?;
+    collect(
+        &opened.service,
+        &opened.session,
+        path,
+        limit,
+        skip,
+        &mut found,
+    )?;
     found.sort_by(|left, right| left.path.cmp(&right.path));
     Ok(found)
 }
@@ -150,6 +169,7 @@ fn collect(
     session: &Session,
     path: &str,
     limit: u32,
+    skip: Option<&str>,
     found: &mut Vec<Entry>,
 ) -> Result<(), Error> {
     let page = call(
@@ -181,11 +201,19 @@ fn collect(
         if found.len() > limit as usize {
             return Err(Error::BudgetExhausted);
         }
-        if directory {
-            collect(service, session, child, limit, found)?;
+        if directory && !skipped(child, skip) {
+            collect(service, session, child, limit, skip, found)?;
         }
     }
     Ok(())
+}
+
+/// True when `path` is the directory the caller asked this walk not to enter.
+fn skipped(path: &str, skip: Option<&str>) -> bool {
+    let Some(skip) = skip.filter(|prefix| !prefix.is_empty()) else {
+        return false;
+    };
+    path == skip || path.starts_with(&format!("{skip}/"))
 }
 
 fn listed_file(

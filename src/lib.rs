@@ -2982,7 +2982,7 @@ pub mod native_service {
     use knowledge_retrieval::Work;
     pub use models::NativeEmbeddingSelection;
     use omni_service as wire;
-    pub use source::{NativeJobPlan, NativeProcessing, NativeSource};
+    pub use source::{AccessClass, NativeJobPlan, NativeProcessing, NativeSource, access_class};
     use std::os::unix::fs::MetadataExt;
     use std::sync::Mutex;
     use std::time::{Duration, Instant};

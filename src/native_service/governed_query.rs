@@ -566,13 +566,18 @@ fn project_pages(
     if let Some(current) = rules.current {
         visible_refs.retain(|path| current.visible_refs.contains(path));
     }
+    let cited = conforming
+        .iter()
+        .filter(|(path, _)| visible_refs.contains(*path))
+        .map(|(path, digest)| (path.clone(), digest.clone()))
+        .collect::<BTreeMap<_, _>>();
     let mut eligible = Vec::new();
     let mut reverse = BTreeMap::<String, Vec<Arc<str>>>::new();
     let mut resolver = ReferenceResolver {
         permit,
         library,
         workspace: &workspace,
-        pages: &conforming,
+        pages: &cited,
         registered: BTreeMap::new(),
         scope,
         spend,
@@ -704,7 +709,9 @@ pub(crate) fn write_notebook(
     )?;
     settle_history((|| {
         let scope = job.scope();
-        let history = LocalHistory::open(kb, &job.claim)?
+        let history = LocalHistory::open(kb, &job.claim)
+            .inspect_err(collect_unsettled)
+            .map_err(|_| refused_error(wire::ErrorCode::Offline))?
             .ok_or_else(|| refused_error(wire::ErrorCode::NotFound))?;
         let current = history
             .accepted_snapshot(&scope)?

@@ -856,3 +856,116 @@ fn accepted_page_ignores_later_home_bytes() {
         assert!(!offline.to_string().contains("Original"), "{offline}");
     });
 }
+
+/// A governed subdirectory listing must come from History even if the working tree has more nodes.
+#[test]
+fn governed_browse_ignores_unpublished_working_paths_and_budget() {
+    isolated(
+        "governed_browse_ignores_unpublished_working_paths_and_budget",
+        |fixture| {
+            fs::create_dir_all(fixture.home.join("pages/notebook/work-only")).unwrap();
+            fs::write(
+                fixture.home.join("pages/notebook/work-only/draft.md"),
+                "not published",
+            )
+            .unwrap();
+            let bridge = fixture.bridge();
+            let roomy = answer(
+                &bridge,
+                &json!({"op":"browse","path":"pages/notebook","limit":20}),
+            );
+            let bounded = answer(
+                &bridge,
+                &json!({"op":"browse","path":"pages/notebook","limit":1}),
+            );
+            let expected = json!([{"path":PAGE_PATH,"kind":"governed"}]);
+            assert_eq!(
+                (roomy["entries"].clone(), bounded["entries"].clone()),
+                (expected.clone(), expected),
+                "roomy {roomy}; limit 1 {bounded}"
+            );
+        },
+    );
+}
+
+/// Unopenable History must fail with the same offline status on each governed bridge operation.
+#[test]
+fn unopenable_history_is_offline_on_all_bridge_operations() {
+    isolated(
+        "unopenable_history_is_offline_on_all_bridge_operations",
+        |fixture| {
+            let old = fixture.repo.with_extension("review-held");
+            fs::rename(&fixture.repo, &old).unwrap();
+            DirBuilder::new().mode(0o700).create(&fixture.repo).unwrap();
+            let bridge = fixture.bridge();
+            let operations = [
+                json!({"op":"browse","path":"pages/notebook","limit":1000}),
+                json!({"op":"read","path":PAGE_PATH}),
+                json!({"op":"search","query":"Original"}),
+            ];
+            let replies = operations.map(|req| answer(&bridge, &req));
+            let codes = replies.each_ref().map(|reply| reply["code"].as_str());
+            assert_eq!(codes, [Some("offline"); 3], "{replies:?}");
+        },
+    );
+}
+
+/// Raw grep remains usable in the shared reader after the library opts into History.
+#[test]
+fn shared_reader_search_keeps_hits_from_raw_originals() {
+    isolated(
+        "shared_reader_search_keeps_hits_from_raw_originals",
+        |fixture| {
+            let ungoverned = fixture.home.with_file_name("ungoverned-control");
+            omni_knowledge::KnowledgeBase::init(&ungoverned, "Ungoverned control").unwrap();
+            for root in [&fixture.home, &ungoverned] {
+                fs::write(root.join("raw/find-me.md"), "reviewrawonlybeacon\n").unwrap();
+            }
+            let request = json!({"op":"search","query":"reviewrawonlybeacon"});
+            let control = answer(&ui_bridge::open(&ungoverned).unwrap(), &request);
+            assert!(
+                control["hits"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|hit| hit["path"] == "raw/find-me.md"),
+                "{control}"
+            );
+            let governed = answer(&fixture.bridge(), &request);
+            assert!(
+                governed["hits"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|hit| hit["path"] == "raw/find-me.md"),
+                "{governed}"
+            );
+        },
+    );
+}
+
+/// A BM25 term accepted by U2 must remain searchable even if it is not a valid regex.
+#[test]
+fn bm25_search_is_not_rejected_by_the_raw_grep_fallback() {
+    isolated(
+        "bm25_search_is_not_rejected_by_the_raw_grep_fallback",
+        |fixture| {
+            let needle = "Original [";
+            let control = omni_knowledge::native_service::reader_filters::query(
+                &fixture.home,
+                needle,
+                "bm25",
+                &[],
+            )
+            .unwrap();
+            assert!(control.hits.iter().any(|hit| hit.path == PAGE_PATH));
+            let reply = answer(&fixture.bridge(), &json!({"op":"search","query":needle}));
+            assert!(
+                reply["hits"]
+                    .as_array()
+                    .is_some_and(|hits| hits.iter().any(|hit| hit["path"] == PAGE_PATH)),
+                "{reply}"
+            );
+        },
+    );
+}
