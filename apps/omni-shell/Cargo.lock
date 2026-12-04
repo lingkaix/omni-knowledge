@@ -1662,6 +1662,7 @@ dependencies = [
  "nsh-platform-macos",
  "omni-shell-page",
  "ui-bridge",
+ "ui-filters",
 ]
 
 [[package]]
@@ -1671,6 +1672,7 @@ dependencies = [
  "omni-shell-page",
  "serde_json",
  "ui-bridge",
+ "ui-filters",
 ]
 
 [[package]]
@@ -1678,6 +1680,7 @@ name = "omni-shell-page"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "ui-filters",
 ]
 
 [[package]]
@@ -2514,6 +2517,14 @@ name = "ui-bridge"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+]
+
+[[package]]
+name = "ui-filters"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "ui-bridge",
 ]
 
 [[package]]
