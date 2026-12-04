@@ -1,2 +1,4 @@
 /target/
 shell/.nsh/
+__pycache__/
+*.pyc

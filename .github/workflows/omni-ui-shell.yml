@@ -65,6 +65,7 @@ jobs:
           set -euo pipefail
           unset CARGO_TARGET_DIR
           cargo test --locked -p omni-shell-page -- --test-threads=1
+          python3 download_test.py
       - name: Package the Linux shell
         shell: bash
         working-directory: apps/omni-shell/shell
@@ -152,5 +153,43 @@ jobs:
         with:
           name: omni-ui-shell-macos-arm64-${{ github.sha }}
           path: dist/OmniKnowledge-macos-arm64-unsigned-adhoc.dmg
+          if-no-files-found: error
+          retention-days: 14
+
+  download:
+    name: Checksums, notices, and launch line
+    needs: [linux, macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Download the Linux archive
+        uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v4.2.1
+        with:
+          name: omni-ui-shell-linux-x86_64-${{ github.sha }}
+          path: dist
+      - name: Download the macOS disk image
+        uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v4.2.1
+        with:
+          name: omni-ui-shell-macos-arm64-${{ github.sha }}
+          path: dist
+      - name: Write checksums, notices, and the launch line
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 apps/omni-shell/download_test.py
+          python3 apps/omni-shell/download.py assemble dist
+          (cd dist && sha256sum -c SHA256SUMS)
+          test "$(tr -d '\n' < dist/LAUNCH.txt)" = 'OmniKnowledge --root /absolute/path/to/library'
+          grep -F 'Import is hidden.' dist/NOTICES.txt
+          grep -F 'Edit is hidden.' dist/NOTICES.txt
+          test -f dist/LICENSE
+      - name: Upload the download directory
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: omni-ui-shell-download-${{ github.sha }}
+          path: dist
           if-no-files-found: error
           retention-days: 14

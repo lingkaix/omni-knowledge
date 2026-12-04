@@ -3,3 +3,5 @@
 NSH 0.8.1 window for Omni Knowledge. The crate is `shell/`. It shows one window and a placeholder page. It does not browse, edit, import, or publish.
 
 `nsh package` in `shell/` builds the Linux directory and `.tar.gz`, and the macOS `.app`. The workflow `.github/workflows/omni-ui-shell.yml` wraps the `.app` in an unsigned ad-hoc disk image and does not launch the Mac app. Linux linking needs WebKitGTK 6.0.
+
+The download directory contains both archives, `LICENSE`, `NOTICES.txt`, `LAUNCH.txt`, and `SHA256SUMS`. Check it from that directory with `sha256sum -c SHA256SUMS`. The launch line names one library root: `OmniKnowledge --root /absolute/path/to/library`. This reader hides Import and Edit.
