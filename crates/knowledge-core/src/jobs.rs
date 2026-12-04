@@ -454,7 +454,30 @@ impl Queue {
     /// unadmitted strings, Invalid for empty identities/zero attempts, or Exhausted without counter wrap.
     /// Identical retained operation delivery needs no new capacity; key aliases require receipt/text capacity.
     pub fn submit(&self, s: Submission<'_>) -> Result<Submitted, JobError> {
-        self.lock()?.submit(s)
+        self.lock()?.submit(s, true)
+    }
+
+    /// Admits a new synchronous operation only when this executor can claim it immediately.
+    /// The single lock keeps a competing executor from claiming this submission during admission.
+    pub(crate) fn submit_foreground(
+        &self,
+        submission: Submission<'_>,
+        now: Instant,
+    ) -> Result<Option<Claim>, JobError> {
+        let mut i = self.lock()?;
+        if i.jobs
+            .iter()
+            .any(|job| matches!(job.state, State::Queued | State::Unsettled { .. }))
+        {
+            return Ok(None);
+        }
+        let submitted = i.submit(submission, false)?;
+        let claim = self.claim_next(&mut i, now);
+        if !matches!(&claim, Ok(Some(_))) {
+            i.cancel(submitted.job, submission.key, Cancellation::Requested)?;
+            i.retire(submitted.job, submission.key)?;
+        }
+        claim
     }
 
     /// Return bounded owned counts, including abandoned-but-unsettled promises; poison fails closed.
@@ -476,6 +499,11 @@ impl Queue {
     /// Clock requires actual checked_add failure, not a guessed host duration range.
     pub fn claim(&self, now: Instant) -> Result<Option<Claim>, JobError> {
         let mut i = self.lock()?;
+        self.claim_next(&mut i, now)
+    }
+
+    /// Claims the next eligible operation while the caller holds the queue lock.
+    fn claim_next(&self, i: &mut Inner, now: Instant) -> Result<Option<Claim>, JobError> {
         if let Some(extra) = &mut i.extra {
             extra.refresh().map_err(|_| JobError::Capacity)?;
         }
@@ -674,30 +702,34 @@ impl Queue {
     /// This ends their volatile idempotency window; never retires filesystem bytes, journals or pins.
     /// Active, queued and offline-waiting work returns State; lifetime counters never reset.
     pub fn retire(&self, job: u64, expected: Key<'_>) -> Result<(), JobError> {
-        let mut i = self.lock()?;
-        let j = i.get(job, expected)?;
+        self.lock()?.retire(job, expected)
+    }
+}
+
+impl Inner {
+    /// Removes a terminal job and its exact receipt group under the queue lock.
+    fn retire(&mut self, job: u64, expected: Key<'_>) -> Result<(), JobError> {
+        let j = self.get(job, expected)?;
         if !matches!(j.state, State::Finished(_)) {
             return Err(JobError::State);
         }
-        let bytes = i
+        let bytes = self
             .receipts
             .iter()
             .filter(|r| r.job == job)
             .try_fold(j.bytes, |n, r| n.checked_add(r.bytes))
             .ok_or(JobError::State)?;
-        i.bytes = i.bytes.checked_sub(bytes).ok_or(JobError::State)?;
-        i.receipts.retain(|r| r.job != job);
-        let n = i
+        self.bytes = self.bytes.checked_sub(bytes).ok_or(JobError::State)?;
+        self.receipts.retain(|r| r.job != job);
+        let n = self
             .jobs
             .iter()
             .position(|j| j.number == job)
             .ok_or(JobError::Unknown)?;
-        i.jobs.remove(n);
+        self.jobs.remove(n);
         Ok(())
     }
-}
 
-impl Inner {
     /// Compute live state counts without a growing history or stale priority entries.
     pub(crate) fn usage(&self) -> Usage {
         Usage {
@@ -825,7 +857,7 @@ impl Inner {
         Ok(j.state)
     }
     /// Admit with bounded aliases and charge all text before copying; no partial logical admission.
-    fn submit(&mut self, s: Submission<'_>) -> Result<Submitted, JobError> {
+    fn submit(&mut self, s: Submission<'_>, allow_reuse: bool) -> Result<Submitted, JobError> {
         if s.operation_id.is_empty()
             || s.job_id.is_empty()
             || !valid_key(s.key)
@@ -839,7 +871,7 @@ impl Inner {
                 .iter()
                 .find(|j| j.number == r.job)
                 .ok_or(JobError::Unknown)?;
-            if r.job_id != s.job_id || !j.intent(s) {
+            if !allow_reuse || r.job_id != s.job_id || !j.intent(s) {
                 return Err(JobError::Conflict);
             }
             return Ok(Submitted {
@@ -849,7 +881,7 @@ impl Inner {
         }
         let existing = self.jobs.iter().position(|j| j.key.matches(s.key));
         if let Some(n) = existing
-            && !self.jobs[n].intent(s)
+            && (!allow_reuse || !self.jobs[n].intent(s))
         {
             return Err(JobError::Conflict);
         }

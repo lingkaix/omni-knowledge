@@ -195,4 +195,5 @@ Its `activate_corpus` builds, seals, selects and retires through the existing tu
 `reader_settings::refresh_lexical` selects the local owner directly and shares one caller deadline between inventory and activation.
 An expired preselection draft keeps the previous selector and retains its native failure through collection and job settlement.
 If the selector is already durable, an expiry in old-generation retirement preserves the completed refresh.
+Foreground refresh claims only its own fresh job and collects its draft before settling and retiring the job and its receipts for every outcome.
 These ports do not assert automatic CLI/MCP routing, installed artifact acceptance, external host publication or native macOS execution.

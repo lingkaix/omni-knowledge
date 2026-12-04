@@ -670,86 +670,45 @@ fn run_refresh(
         holding(NativeRefreshJob::metadata_requirement())?,
     )?;
     let need = job.corpus_requirement()?;
-    let usage = Account::current()?.queue().usage()?;
-    anyhow::ensure!(
-        usage.pending == 0 && usage.unsettled == 0,
-        FaceRefusal(wire::ErrorCode::Busy, None)
-    );
     let claim_start = Instant::now();
     let max_millis = remaining_refresh_millis(deadline, claim_start)?;
-    let submitted = job.submit(NativeJobPlan {
-        operation_id: "native-refresh",
-        job_id: "native-refresh",
-        budget: Budget {
-            max_files: LEGACY_MAX_FILES,
-            max_bytes: LEGACY_MAX_BYTES,
-            max_millis,
-            max_memory_bytes: 512 * MIB,
+    let Some(claim) = job.claim_foreground(
+        NativeJobPlan {
+            operation_id: "native-refresh",
+            job_id: "native-refresh",
+            budget: Budget {
+                max_files: LEGACY_MAX_FILES,
+                max_bytes: LEGACY_MAX_BYTES,
+                max_millis,
+                max_memory_bytes: 512 * MIB,
+            },
+            reservation: reservation(need.memory_bytes.max(256 * MIB), need.temporary_bytes),
+            priority: Priority::Normal,
+            max_attempts: 1,
         },
-        reservation: reservation(need.memory_bytes.max(256 * MIB), need.temporary_bytes),
-        priority: Priority::Normal,
-        max_attempts: 1,
-    })?;
-    let account = Account::current()?;
-    let Some(claim) = account.queue().claim(claim_start)? else {
-        account.queue().cancel(submitted.job, job.key())?;
-        account.queue().retire(submitted.job, job.key())?;
+        claim_start,
+    )?
+    else {
         bail!(FaceRefusal(wire::ErrorCode::Busy, None))
     };
-    if claim.job() != submitted.job {
-        account.queue().cancel(submitted.job, job.key())?;
-        account.queue().retire(submitted.job, job.key())?;
-        return Err(OwnedClaim(Some(Arc::new(claim))).into());
-    }
     let (draft, outcome, failure) = match job.activate_corpus(claim, |_| {}) {
         Ok((draft, _)) => (draft, Outcome::Completed, None),
-        Err(error) if refresh_budget_refused(error.cause()) => {
+        Err(error) => {
             let (draft, cause) = error.into_parts();
-            if draft.publication_is_durable() {
-                // The selector already committed. Optional old-data retirement can wait.
-                (draft, Outcome::Completed, None)
+            if refresh_budget_refused(&cause) {
+                if draft.publication_is_durable() {
+                    // The selector already committed. Optional old-data retirement can wait.
+                    (draft, Outcome::Completed, None)
+                } else {
+                    (draft, Outcome::Partial, Some(cause))
+                }
             } else {
-                (draft, Outcome::Partial, Some(cause))
+                (draft, Outcome::Failed, Some(cause))
             }
         }
-        Err(error) => return Err(RefreshRetained::new(error).into()),
     };
-    let (returned, claim) = draft.into_job().map_err(RefreshRetained::new)?;
-    account.queue().settle(&claim, returned.key(), outcome)?;
-    account.queue().retire(submitted.job, returned.key())?;
+    draft.finish_foreground(outcome)?;
     failure.map_or(Ok(()), Err)
-}
-
-/// Retains a draft that still owns native consumers and exposes its cleanup cause.
-struct RefreshRetained {
-    _draft: Mutex<NativeCorpusDraft>,
-    cause: anyhow::Error,
-}
-impl RefreshRetained {
-    /// Moves the actual owner and cause into an error that can cross the adapter boundary.
-    fn new(error: NativeCorpusError) -> Self {
-        let (draft, cause) = error.into_parts();
-        Self {
-            _draft: Mutex::new(draft),
-            cause,
-        }
-    }
-}
-impl std::fmt::Debug for RefreshRetained {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("RefreshRetained")
-    }
-}
-impl std::fmt::Display for RefreshRetained {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("native refresh consumers remain retained")
-    }
-}
-impl std::error::Error for RefreshRetained {
-    /// Returns the real native cleanup failure while this error retains the draft.
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.cause.as_ref())
-    }
 }
 
 enum ReplyContent<'a> {

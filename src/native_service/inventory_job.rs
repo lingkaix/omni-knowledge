@@ -124,6 +124,18 @@ impl NativeRefreshJob {
     }
     /// Submit to the existing sole scheduler. No per-source child jobs or second queue exist.
     pub fn submit(&self, plan: NativeJobPlan<'_>) -> Result<Submitted> {
+        Ok(Account::current()?.submit(self.submission(plan)?)?)
+    }
+    /// Obtains the exact freshly submitted Claim for a synchronous foreground refresh.
+    pub(crate) fn claim_foreground(
+        &self,
+        plan: NativeJobPlan<'_>,
+        now: Instant,
+    ) -> Result<Option<Claim>> {
+        Ok(Account::current()?.submit_foreground(self.submission(plan)?, now)?)
+    }
+    /// Checks the sealed Refresh and borrows the native job key and budget for queue admission.
+    fn submission<'a>(&'a self, plan: NativeJobPlan<'a>) -> Result<Submission<'a>> {
         self.cause.check()?;
         self.permit.check().map_err(refused_error)?;
         let wire::Command::Refresh { budget, .. } =
@@ -138,7 +150,7 @@ impl NativeRefreshJob {
                 && plan.budget.max_memory_bytes <= budget.max_memory_bytes.get(),
             "Refresh job exceeds actual admitted budget"
         );
-        Ok(Account::current()?.submit(Submission {
+        Ok(Submission {
             key: self.key(),
             operation_id: plan.operation_id,
             job_id: plan.job_id,
@@ -146,7 +158,7 @@ impl NativeRefreshJob {
             reservation: plan.reservation,
             priority: plan.priority,
             max_attempts: plan.max_attempts,
-        })?)
+        })
     }
     /// Stream existing paid M1 pages without accumulating a source table or source FDs.
     pub fn page(

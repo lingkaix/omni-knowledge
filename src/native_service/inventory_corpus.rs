@@ -3,7 +3,7 @@
 use super::*;
 use knowledge_core::{
     admission::{Decision, Waiting},
-    jobs::Cancellation,
+    jobs::{Cancellation, Outcome},
 };
 use knowledge_processing::embedding::funded::FundedTextProvider;
 use knowledge_retrieval::KernelError;
@@ -667,17 +667,25 @@ impl NativeCorpusDraft {
         if let Err(cause) = self.cleanup_scopes() {
             return Err(self.error(cause));
         }
-        self.page.take();
-        self.provider.take();
-        self.vectors.take();
-        self.tuple.take();
-        self.files.take();
-        self.selection.take();
-        self.work.take();
+        self.release_resources();
         match self.claim.take() {
             Some(claim) => Ok((self.job.clone(), claim)),
             None => Err(self.error(anyhow::anyhow!("actual Claim still in native producer"))),
         }
+    }
+
+    /// Collects the synchronous lexical foreground operation, then settles and retires its job.
+    pub(crate) fn finish_foreground(mut self, outcome: Outcome) -> Result<()> {
+        self.collect();
+        let claim = self
+            .claim
+            .as_ref()
+            .context("actual refresh Claim unavailable")?;
+        let queue = claim.owner();
+        queue.settle(claim, self.job.key(), outcome)?;
+        queue.retire(claim.job(), self.job.key())?;
+        self.claim.take();
+        Ok(())
     }
     /// Stream actual source pages and mature M3 exactly once, producing persistent held lexical inputs.
     /// Waiting reports the actual Core decision while this owner keeps all buffers/FDs/Claim live.
@@ -1378,9 +1386,8 @@ impl NativeCorpusDraft {
         self.shards += 1;
         Ok(())
     }
-}
-impl Drop for NativeCorpusDraft {
-    fn drop(&mut self) {
+    /// Finishes outstanding publication and source ownership before releasing draft resources.
+    fn collect(&mut self) {
         // A possibly switched pointer is actual foreground work, never a static residue then exit.
         while self.resolve_publication().is_err() {
             std::thread::sleep(Duration::from_millis(250));
@@ -1403,6 +1410,11 @@ impl Drop for NativeCorpusDraft {
                 }
             }
         }
+        self.release_resources();
+    }
+
+    /// Destroys all draft consumers before releasing their metadata and write-window loan.
+    fn release_resources(&mut self) {
         self.page.take();
         self.provider.take();
         self.vectors.take();
@@ -1410,14 +1422,16 @@ impl Drop for NativeCorpusDraft {
         self.files.take();
         self.selection.take();
         self.work.take();
+    }
+}
+impl Drop for NativeCorpusDraft {
+    fn drop(&mut self) {
+        self.collect();
         if let Some(claim) = self.claim.take() {
-            let _ = Account::current().and_then(|a| {
-                a.queue()
-                    .settle(
-                        &claim,
-                        self.job.key(),
-                        knowledge_core::jobs::Outcome::Failed,
-                    )
+            let _ = Account::current().and_then(|account| {
+                account
+                    .queue()
+                    .settle(&claim, self.job.key(), Outcome::Failed)
                     .map_err(Into::into)
             });
         }

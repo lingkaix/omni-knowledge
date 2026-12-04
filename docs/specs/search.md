@@ -97,6 +97,7 @@ Offline/incomplete scans cannot manufacture deletion or silently certify current
 An explicit lexical refresh spends one wall budget across inventory and native corpus activation, with embeddings disabled.
 If that budget stops the work before selection, report an incomplete refresh and leave the previously selected generation in place.
 An expiry during retirement of prior generated data leaves an already durable publication complete.
+A refused foreground refresh collects its draft and retires its volatile job and receipts before returning, so a later call in the same process can retry.
 The local warm check observes directory change time as well as modification time, so timestamp-preserving copies can invalidate a corpus through changed membership.
 Exclusions apply before corpus statistics, candidate enumeration, and vector distance eligibility, not only final result filtering.
 No names, counts, snippets, or history of excluded sources leak through a public result.

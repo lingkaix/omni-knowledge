@@ -254,6 +254,9 @@ Identical retained operation delivery is a no-op; identical-key work shares one 
 Reuse of a retained operation/job/key with different budget, reservation, priority, attempt bound or key intent returns Conflict rather than silently changing admitted work.
 Terminal keys also deduplicate; only explicit terminal `retire` forgets the whole job and all its aliases.
 Retirement frees only these volatile records, not bytes, pins, journals, processor output or external effects.
+`Account::submit_foreground` admits and claims a fresh synchronous operation under the same queue lock.
+If other work is queued or running, or the new operation cannot be claimed, the call leaves no new job or receipt.
+This path refuses retained operation or key reuse.
 
 `Key` binds stable host context/library/mount/source identity, verified source-byte version, immutable recipe and complete effective processor/dependency fingerprint.
 Use the existing cache `ProcessorIdentity::fingerprint` facts where applicable; the queue has no second hasher/processor catalog and cannot prove those facts current or admitted.

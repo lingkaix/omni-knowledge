@@ -158,6 +158,159 @@ fn ready_holding(account: &Account, need: Reservation) -> admission::Holding {
     }
 }
 
+/// A foreground executor claims only a fresh submission and leaves unrelated work in place.
+#[test]
+fn foreground_admission_claims_fresh_work_without_altering_other_receipts() {
+    let _guard = serial();
+    let owner = account();
+    let queue = owner.queue();
+    let before = queue.usage().expect("initial queue usage");
+    let version = synthetic_digest(b"public-admission-foreground-version");
+    let recipe = synthetic_digest(b"public-admission-foreground-recipe");
+    let processor = synthetic_digest(b"public-admission-foreground-processor");
+    let foreground = Submission {
+        operation_id: "op-public-foreground",
+        job_id: "job-public-foreground",
+        key: key(
+            "public-foreground",
+            "lib",
+            "foreground",
+            "src/foreground",
+            &version,
+            &recipe,
+            &processor,
+        ),
+        budget: Budget {
+            max_memory_bytes: MIB,
+            max_millis: 60_000,
+            ..budget()
+        },
+        reservation: Reservation {
+            memory_bytes: MIB,
+            temporary_bytes: 0,
+        },
+        priority: Priority::Normal,
+        max_attempts: 1,
+    };
+    let independent = Submission {
+        operation_id: "op-independent-foreground-control",
+        job_id: "job-independent-foreground-control",
+        key: key(
+            "public-foreground",
+            "lib",
+            "independent",
+            "src/independent",
+            &version,
+            &recipe,
+            &processor,
+        ),
+        priority: Priority::Pinned,
+        ..foreground
+    };
+    let submitted = owner.submit(independent).expect("queue independent job");
+    assert!(submitted.created);
+    let queued = queue.usage().expect("usage with independent queued job");
+    assert!(
+        owner
+            .submit_foreground(foreground, Instant::now())
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(queue.usage().unwrap(), queued);
+    let untouched = queue.status(submitted.job, independent.key).unwrap();
+    assert_eq!(untouched.state, State::Queued);
+    assert_eq!(untouched.attempts, 0);
+
+    let independent_claim = queue.claim(Instant::now()).unwrap().unwrap();
+    assert_eq!(independent_claim.job(), submitted.job);
+    let running = queue.usage().unwrap();
+    assert!(
+        owner
+            .submit_foreground(foreground, Instant::now())
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(queue.usage().unwrap(), running);
+    assert_eq!(
+        independent_claim.stop_requested(independent.key).unwrap(),
+        None
+    );
+    queue
+        .settle(&independent_claim, independent.key, Outcome::Completed)
+        .unwrap();
+    let terminal = queue
+        .usage()
+        .expect("usage with independent terminal receipt");
+    assert!(matches!(
+        owner.submit_foreground(independent, Instant::now()),
+        Err(Error::Queue(JobError::Conflict))
+    ));
+    let alias = Submission {
+        operation_id: "op-independent-foreground-alias",
+        job_id: "job-independent-foreground-alias",
+        ..independent
+    };
+    assert!(matches!(
+        owner.submit_foreground(alias, Instant::now()),
+        Err(Error::Queue(JobError::Conflict))
+    ));
+    assert_eq!(queue.usage().unwrap(), terminal);
+
+    let available = owner.status().unwrap().memory_available;
+    assert!(available >= foreground.reservation.memory_bytes);
+    let mut pressure = ready_holding(
+        owner,
+        Reservation {
+            memory_bytes: available,
+            temporary_bytes: 0,
+        },
+    );
+    assert!(
+        owner
+            .submit_foreground(foreground, Instant::now())
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(queue.usage().unwrap(), terminal);
+    assert_eq!(owner.status().unwrap().memory_available, 0);
+    pressure
+        .finish()
+        .expect("release standalone memory pressure");
+
+    let now = Instant::now();
+    let claim = owner.submit_foreground(foreground, now).unwrap().unwrap();
+    assert_ne!(claim.job(), submitted.job);
+    assert_eq!(claim.budget(), foreground.budget);
+    assert_eq!(claim.deadline(), now + std::time::Duration::from_secs(60));
+    assert_eq!(claim.stop_requested(foreground.key).unwrap(), None);
+    let claimed = queue.usage().unwrap();
+    assert_eq!(claimed.jobs, terminal.jobs + 1);
+    assert_eq!(claimed.records, terminal.records + 1);
+    assert_eq!(claimed.pending, terminal.pending);
+    assert_eq!(claimed.unsettled, terminal.unsettled + 1);
+    assert_eq!(
+        claimed.reserved.memory_bytes,
+        foreground.reservation.memory_bytes
+    );
+    queue
+        .settle(&claim, foreground.key, Outcome::Completed)
+        .unwrap();
+    queue.retire(claim.job(), foreground.key).unwrap();
+
+    assert_eq!(queue.usage().unwrap(), terminal);
+    let same_independent = owner
+        .submit(independent)
+        .expect("independent receipt still usable");
+    assert_eq!(same_independent.job, submitted.job);
+    assert!(!same_independent.created);
+    assert_eq!(
+        queue.status(submitted.job, independent.key).unwrap().state,
+        State::Finished(Outcome::Completed)
+    );
+    queue.retire(submitted.job, independent.key).unwrap();
+    assert_eq!(queue.usage().unwrap(), before);
+}
+
 #[test]
 fn start_and_current_share_one_process_owner_and_one_queue() {
     let _guard = serial();

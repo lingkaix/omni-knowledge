@@ -11,6 +11,7 @@ use std::fmt;
 use std::fs::File;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Instant;
 mod native;
 
 /// The only actual process owner; standalone Queue fixtures cannot mint process holdings.
@@ -351,6 +352,17 @@ impl Account {
     pub fn submit(&self, submission: Submission<'_>) -> Result<Submitted, Error> {
         too_large(submission.reservation, self.policy)?;
         Ok(self.queue.submit(submission)?)
+    }
+    /// Admits and immediately claims a fresh synchronous operation on the existing queue.
+    /// Waiting or claim refusal leaves no new job or receipt. Matching retained inactive work conflicts.
+    /// A successful caller owns collection, settlement and retirement of the returned Claim.
+    pub fn submit_foreground(
+        &self,
+        submission: Submission<'_>,
+        now: Instant,
+    ) -> Result<Option<Claim>, Error> {
+        too_large(submission.reservation, self.policy)?;
+        Ok(self.queue.submit_foreground(submission, now)?)
     }
     /// Inspect actual queued contention without adding a state/tag to the frozen jobs API or wire DTO.
     pub fn job_status(&self, job: u64, expected: Key<'_>) -> Result<JobStatus, Error> {
