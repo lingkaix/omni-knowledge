@@ -342,6 +342,7 @@ struct PageRow {
 }
 
 /// Accepted pages and their disposable subject and reverse link indexes.
+/// Page and edge keys are library-relative paths under the selected manifest text root.
 #[derive(Default)]
 struct PublishedProjection {
     pages: Vec<(String, PageRow)>,
@@ -375,6 +376,8 @@ fn refresh_pages(
     )?;
     let id = Uuid::parse_str(snapshot.library_id())?;
     let workspace = okf::workspace_id(id);
+    let text_root = snapshot.text_root();
+    let prefix = format!("{text_root}/");
     let mut view = PublishedProjection::default();
     for path in snapshot.page_paths()? {
         if readable(permit, library, &wire::RelativePath::new(path.as_str())?)? {
@@ -393,22 +396,30 @@ fn refresh_pages(
             continue;
         };
         spend.add(job, 0, content.len() as u64)?;
-        let Some(page) = path.strip_prefix("pages/").and_then(|relative| {
+        let Some(page) = path.strip_prefix(&prefix).and_then(|relative| {
             okf::inspect_published_page(id, relative, &content, schema.as_deref(), |target| {
-                view.paths.contains(&format!("pages/{target}"))
+                view.paths.contains(&format!("{prefix}{target}"))
             })
         }) else {
             continue;
         };
         for subject in &page.conflict_subjects {
-            if let Some(target) = okf::local_page_reference(subject, &workspace) {
+            if let Some(target) = okf::local_page_reference_in_root(subject, &workspace, text_root)
+            {
                 holds.insert(target);
             }
         }
         let eligible = page.eligible(now, include_inactive);
         let conflict = page.unresolved_conflict(now);
         if (eligible || conflict)
-            && references_readable(permit, library, &workspace, &view.paths, &page.source_refs)?
+            && references_readable(
+                permit,
+                library,
+                &workspace,
+                text_root,
+                &view.paths,
+                &page.source_refs,
+            )?
         {
             view.unresolved_conflicts += usize::from(conflict);
             if eligible {
@@ -431,15 +442,18 @@ fn refresh_pages(
             }
         }
         for target in std::mem::take(&mut facts.supersedes) {
-            view.superseded_by.entry(target).or_default().insert(index);
+            view.superseded_by
+                .entry(okf::page_id_path(text_root, &target))
+                .or_default()
+                .insert(index);
         }
         let markdown = std::mem::take(&mut facts.local_links)
             .into_iter()
-            .map(|target| format!("pages/{target}"));
+            .map(|target| format!("{prefix}{target}"));
         let citations = facts
             .source_refs
             .iter()
-            .filter_map(|target| okf::local_page_reference(target, &workspace));
+            .filter_map(|target| okf::local_page_reference_in_root(target, &workspace, text_root));
         for target in markdown.chain(citations) {
             view.linked_from.entry(target).or_default().insert(index);
         }
@@ -524,11 +538,12 @@ fn references_readable(
     permit: &Permit,
     library: &wire::Id,
     workspace: &str,
+    text_root: &str,
     paths: &BTreeSet<String>,
     references: &[String],
 ) -> Result<bool> {
     for reference in references {
-        if let Some(target) = okf::local_page_reference(reference, workspace) {
+        if let Some(target) = okf::local_page_reference_in_root(reference, workspace, text_root) {
             if !paths.contains(&target) {
                 return Ok(false);
             }

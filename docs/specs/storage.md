@@ -81,7 +81,8 @@ Effect also requires descriptive `basis` and an offset timestamp in `last_checke
 Claim requires a finite `confidence` from zero through one.
 An Observation with a conflict assessment requires canonical OpenKit references in `subject_refs`.
 When present on a Claim or Observation, `conflict_status` is `unresolved` or `resolved`.
-`supersedes` carries authored page IDs.
+`supersedes` carries authored page IDs such as `topic/older-rule`.
+Omni resolves these IDs to Markdown files under the selected manifest text root.
 
 The four Omni-local fields are optional for existing pages.
 `decision_level` is `L0`, `L1`, or `L2`.

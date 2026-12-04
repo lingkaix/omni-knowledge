@@ -4,22 +4,25 @@
 import json
 import os
 from pathlib import Path
+import selectors
+import shlex
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 
 SUBJECT = "v021:swe-review"
-RULE = "pages/eng-reviewer-1204.md"
-SECOND = "pages/second-rule.md"
 SCHEMA = "schema/scope-schema.yaml"
 
 
-def exercise(journey, ruling):
+def exercise(journey, ruling, text_root="pages"):
     """Prove the CLI contract using a journey that owns only disposable state."""
     pin = "2001-01-01T00:00:00Z"
-    uri = (f"openkit:page/workspace/{journey.workspace}/"
-           "kb_018fd2fb-90e5-7000-8000-000000000001/held")
+    scope = (f"openkit:page/workspace/{journey.workspace}/"
+             "kb_018fd2fb-90e5-7000-8000-000000000001")
+    rule = f"{text_root}/eng-reviewer-1204.md"
+    second = f"{text_root}/second-rule.md"
 
     def write(path, body, **overrides):
         """Write one fixture page with the specified governed facts."""
@@ -35,24 +38,27 @@ def exercise(journey, ruling):
         }
         fields.update(overrides)
         yaml = "\n".join(f"{key}: {json.dumps(value)}" for key, value in fields.items())
-        (journey.home / path).write_text(f"---\n{yaml}\n---\n\n{body}\n")
+        target = journey.home / text_root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(f"---\n{yaml}\n---\n\n{body}\n")
 
     # An adopted baseline alone is insufficient. A real Storage publication provides the receipt.
     assert journey.ordinary("rules", "--applies-to", SUBJECT).returncode != 0
-    write(RULE, ruling + "\n\n[Broken](./absent.md) and [Present](./second-rule.md).",
-          enforced_by=["none"], review_by=pin, supersedes=["pages/retired.md"])
-    write(SECOND, "Additional review rule. 東京", applies_to=[SUBJECT, "second-subject"],
-          enforced_by=["check:review"])
-    write("pages/retired.md", "Retired rule.", openkit_status="superseded")
-    write("pages/draft.md", "Draft rule.", openkit_status="draft")
-    write("pages/restricted.md", "Restricted rule.", sensitivity="restricted")
-    write("pages/expired.md", "Expired rule.", stale_after=pin)
-    write("pages/event.md", "Event-expired rule.", valid_until_event="fixture:closed")
-    write("pages/held.md", "Conflicted rule.")
-    write("pages/unrelated.md", "Rule for a different task.", applies_to=["unrelated"])
-    write("pages/conflict.md", "An unresolved observation.", type="Observation",
-          conflict_status="unresolved", subject_refs=[uri])
-    (journey.home / "pages/invalid.md").write_text("# Invalid rule")
+    write("eng-reviewer-1204.md", ruling + "\n\n[Broken](./absent.md) and [Present](./second-rule.md).",
+          enforced_by=["none"], review_by=pin,
+          supersedes=["u4-probe/retired", "u4-probe/missing", "absent"])
+    write("second-rule.md", "Additional review rule. 東京", applies_to=[SUBJECT, "second-subject"],
+          enforced_by=["check:review"], source_refs=[f"{scope}/eng-reviewer-1204"])
+    write("u4-probe/retired.md", "Retired rule.", openkit_status="superseded", status="deprecated")
+    write("draft.md", "Draft rule.", openkit_status="draft", status="draft")
+    write("restricted.md", "Restricted rule.", sensitivity="restricted")
+    write("expired.md", "Expired rule.", stale_after=pin)
+    write("event.md", "Event-expired rule.", valid_until_event="fixture:closed")
+    write("held.md", "Conflicted rule.")
+    write("unrelated.md", "Rule for a different task.", applies_to=["unrelated"])
+    write("conflict.md", "An unresolved observation.", type="Observation",
+          conflict_status="unresolved", subject_refs=[f"{scope}/held"])
+    (journey.home / text_root / "invalid.md").write_text("# Invalid rule")
     base = journey.baseline()
     assert journey.ordinary("rules", "--applies-to", SUBJECT).returncode != 0
     schema = (
@@ -74,31 +80,47 @@ def exercise(journey, ruling):
 
     complete = rules()
     assert complete["complete"] and complete["omitted_rule_ids"] == []
-    assert [rule["id"] for rule in complete["rules"]] == [RULE, SECOND]
+    assert [rule["id"] for rule in complete["rules"]] == [rule, second]
     assert ruling in complete["rules"][0]["content"]
     journey.call("index", "--force")
     assert rules() == complete
-    (journey.home / RULE).write_text("Unpublished live edit.")
+    (journey.home / rule).write_text("Unpublished live edit.")
     assert rules() == complete
     assert rules("--budget-bytes", "0") == {
-        "rules": [], "complete": False, "omitted_rule_ids": [RULE, SECOND],
+        "rules": [], "complete": False, "omitted_rule_ids": [rule, second],
     }
     size = len(json.dumps(complete["rules"], ensure_ascii=False, separators=(",", ":")).encode())
     assert rules("--budget-bytes", str(size)) == complete
     tight = rules("--budget-bytes", str(size - 1))
     assert tight["complete"] is False
-    assert tight["rules"] == complete["rules"][:1] and tight["omitted_rule_ids"] == [SECOND]
+    assert tight["rules"] == complete["rules"][:1] and tight["omitted_rule_ids"] == [second]
     assert journey.call("rules", "--applies-to", SUBJECT.upper()) == {
         "rules": [], "complete": True, "omitted_rule_ids": [],
     }
     health = journey.call("health")
     assert health["unbacked_active_rules"] == 1 and health["overdue_reviews"] == 1
-    assert health["unresolved_conflicts"] == 1 and health["broken_links"] == 1
+    assert health["unresolved_conflicts"] == 1
+    # The Markdown and supersession references to absent.md share one broken pair.
+    assert health["broken_links"] == 2, health
+    marker = journey.home / "omni-knowledge.json"
+    marker_bytes = marker.read_bytes()
+    config = json.loads(marker_bytes)
+    try:
+        config["exposure"].setdefault("excluded_paths", []).extend([
+            f"{text_root}/u4-probe/missing.md",
+            f"{text_root}/conflict.md",
+        ])
+        marker.write_text(json.dumps(config))
+        health_with_exclusion = journey.call("health")
+        assert health_with_exclusion["broken_links"] == 1, health_with_exclusion
+        assert rules() == complete
+    finally:
+        marker.write_bytes(marker_bytes)
     assert health["pending_proposals"] == 1 and health["max_pending_proposal_age_seconds"] >= 0
 
     # Publishing the new schema changes eligibility and clears the pending count.
     journey.publish(pending, "publish-event-state")
-    assert [rule["id"] for rule in rules()["rules"]] == [RULE, "pages/event.md", SECOND]
+    assert [rule["id"] for rule in rules()["rules"]] == [rule, f"{text_root}/event.md", second]
     health = journey.call("health")
     assert health["pending_proposals"] == 0 and health["max_pending_proposal_age_seconds"] is None
 
@@ -106,10 +128,11 @@ def exercise(journey, ruling):
 class Journey:
     """Run CLI operations with a private native cache and external History repository."""
 
-    def __init__(self, binary, root):
+    def __init__(self, binary, root, text_root):
         """Initialize a fresh selected library and a restricted child environment."""
         self.binary = binary.resolve()
         self.home = root / "library"
+        self.text_root = text_root
         self.env = {
             "PATH": os.defpath, "LC_ALL": "C.UTF-8", "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_CONFIG_GLOBAL": "/dev/null", "OMNI_CACHE_DIR": str(root / "cache"),
@@ -118,7 +141,13 @@ class Journey:
             "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
         }
         self.call("init", str(self.home))
-        library = json.loads((self.home / "omni-knowledge.json").read_text())["library_id"]
+        marker = self.home / "omni-knowledge.json"
+        config = json.loads(marker.read_bytes())
+        if config["text_root"] != text_root:
+            (self.home / config["text_root"]).rename(self.home / text_root)
+            config["text_root"] = text_root
+            marker.write_text(json.dumps(config))
+        library = config["library_id"]
         self.workspace = "ws_" + str(uuid.uuid5(
             uuid.UUID("41710f31-94f8-5e51-9589-1744ce75680d"), "omni:library:" + library))
         self.repo = root / "history" / library
@@ -147,20 +176,38 @@ class Journey:
             ["git", "--git-dir", str(self.repo), *args], env=self.env, timeout=30).decode().strip()
 
     def approve(self, token, *args):
-        """Answer the explicit curator prompt in an isolated PTY using system script."""
-        import shlex
-        result = subprocess.run(
-            ["script", "-qec", shlex.join(self.argv(*args)), "/dev/null"],
-            input=f"approve {token}\n", text=True, capture_output=True, env=self.env, timeout=45)
-        assert result.returncode == 0, (args[0], result.returncode, result.stdout)
-        return next(json.loads(line) for line in reversed(result.stdout.splitlines())
-                    if line.startswith("{"))
+        """Wait for the curator prompt before answering it on the isolated terminal."""
+        argv = ["script", "-qec", shlex.join(self.argv(*args)), "/dev/null"]
+        prompt = f'Type "approve {token}" to confirm.'.encode()
+        captured = bytearray()
+        deadline = time.monotonic() + 45
+        with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, env=self.env) as process:
+            try:
+                with selectors.DefaultSelector() as reader:
+                    reader.register(process.stdout, selectors.EVENT_READ)
+                    while prompt not in captured:
+                        assert reader.select(max(0, deadline - time.monotonic())), args[0]
+                        chunk = os.read(process.stdout.fileno(), 65536)
+                        assert chunk, (args[0], captured.decode())
+                        captured.extend(chunk)
+                reply, _ = process.communicate(f"approve {token}\n".encode(),
+                                               timeout=max(0, deadline - time.monotonic()))
+                captured.extend(reply)
+                output = captured.decode()
+                assert process.returncode == 0, (args[0], process.returncode, output)
+                return next(json.loads(line) for line in reversed(output.splitlines())
+                            if line.startswith("{"))
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.communicate(timeout=5)
 
     def baseline(self):
         """Bind a matching authored baseline through the actual curator command."""
         self.git("init", "--bare", "--quiet", "--template=", "--object-format=sha1")
         self.repo.chmod(0o700)
-        self.git(f"--work-tree={self.home}", "add", "--", "omni-knowledge.json", "pages")
+        self.git(f"--work-tree={self.home}", "add", "--", "omni-knowledge.json", self.text_root)
         base = self.git("commit-tree", self.git("write-tree"), "-m", "Fixture baseline")
         self.git("update-ref", "refs/heads/main", base)
         assert self.approve("bind", "history-bind", "--baseline", "refs/heads/main",
@@ -183,5 +230,7 @@ class Journey:
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory(prefix="governed-rules-", dir=Path.cwd()) as directory:
-        exercise(Journey(Path(sys.argv[1]), Path(directory)), "Review SWE code before landing.")
+    for text_root in ("pages", "wiki"):
+        with tempfile.TemporaryDirectory(prefix="governed-rules-", dir=Path.cwd()) as directory:
+            journey = Journey(Path(sys.argv[1]), Path(directory), text_root)
+            exercise(journey, "Review SWE code before landing.", text_root)

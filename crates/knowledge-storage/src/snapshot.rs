@@ -72,6 +72,11 @@ impl<P: WritePolicy> AcceptedSnapshot<'_, P> {
         &self.context.library_id
     }
 
+    /// Return the selected manifest's text root for resolving paths in this snapshot.
+    pub fn text_root(&self) -> &str {
+        &self.context.text_root
+    }
+
     /// Return the pinned accepted revision, even if the accepted head advances later.
     pub fn revision(&self) -> &Oid {
         &self.revision
@@ -153,6 +158,8 @@ impl<P: WritePolicy> AcceptedSnapshot<'_, P> {
         self.check()?;
         let library = uuid::Uuid::parse_str(self.library_id()).map_err(|_| Error::Context)?;
         let workspace = okf::workspace_id(library);
+        let text_root = self.text_root();
+        let prefix = format!("{text_root}/");
         let paths: BTreeSet<_> = self
             .history
             .read_page_paths(&self.revision, self.scope.claim)?
@@ -180,16 +187,17 @@ impl<P: WritePolicy> AcceptedSnapshot<'_, P> {
             };
             charge(0, body.len() as u64)?;
             remaining -= body.len() as u64;
-            let Some(relative) = path.strip_prefix("pages/") else {
+            let Some(relative) = path.strip_prefix(&prefix) else {
                 continue;
             };
             if let Some(page) =
                 okf::inspect_published_page(library, relative, &body, schema.as_deref(), |target| {
-                    paths.contains(&format!("pages/{target}"))
+                    paths.contains(&format!("{prefix}{target}"))
                 })
             {
                 for subject in &page.conflict_subjects {
-                    if let Some(target) = okf::local_page_reference(subject, &workspace)
+                    if let Some(target) =
+                        okf::local_page_reference_in_root(subject, &workspace, text_root)
                         && visible.contains(&target)
                         && paths.contains(&target)
                     {

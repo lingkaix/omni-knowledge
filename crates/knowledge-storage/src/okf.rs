@@ -2,7 +2,10 @@
 
 mod governed;
 mod references;
-pub use governed::{PublishedPage, inspect_published_page, local_page_reference};
+pub use governed::{
+    PublishedPage, inspect_published_page, local_page_reference, local_page_reference_in_root,
+    page_id_path,
+};
 mod schema;
 mod yaml;
 

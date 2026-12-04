@@ -121,9 +121,22 @@ pub fn inspect_published_page(
     })
 }
 
-/// Project a valid same-Workspace page reference to its canonical library-relative path.
-/// The portable Workspace ID identifies the selected local library in standalone Omni.
+/// Map a validated OKF page ID to its Markdown path under the manifest's text root.
+pub fn page_id_path(text_root: &str, id: &str) -> String {
+    format!("{text_root}/{id}.md")
+}
+
+/// Project a valid same-Workspace page reference under the default pages root.
 pub fn local_page_reference(reference: &str, workspace: &str) -> Option<String> {
+    local_page_reference_in_root(reference, workspace, "pages")
+}
+
+/// Resolve a same-Workspace page reference under the selected manifest text root.
+pub fn local_page_reference_in_root(
+    reference: &str,
+    workspace: &str,
+    text_root: &str,
+) -> Option<String> {
     if !references::openkit_reference(reference, true) {
         return None;
     }
@@ -135,5 +148,5 @@ pub fn local_page_reference(reference: &str, workspace: &str) -> Option<String> 
     }
     let (_, path) = path.split_once('/')?;
     let decoded = percent_decode_str(path).decode_utf8().ok()?;
-    Some(format!("pages/{decoded}.md"))
+    Some(page_id_path(text_root, &decoded))
 }
