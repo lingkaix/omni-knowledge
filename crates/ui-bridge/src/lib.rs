@@ -57,6 +57,12 @@ pub struct Body {
     pub text: String,
     pub truncated: bool,
     pub limit: u64,
+    /// Accepted snapshot revision. Absent for a raw or ungoverned read.
+    pub version: Option<String>,
+    /// Logical page id. Absent for a raw or ungoverned read.
+    pub page_id: Option<String>,
+    /// Library that owns the accepted page. Absent for a raw or ungoverned read.
+    pub library_id: Option<String>,
 }
 
 /// A scoped read failed closed.
@@ -182,6 +188,9 @@ pub fn read(library: &Library, path: &str, offset: u64, length: u64) -> Result<B
                 text: String::from_utf8_lossy(&range.bytes).into_owned(),
                 truncated: range.truncated,
                 limit: length,
+                version: None,
+                page_id: None,
+                library_id: None,
             })
         }
     }
@@ -209,16 +218,27 @@ pub fn answer(library: &Library, message: &str) -> Option<String> {
                 .and_then(|item| item.as_u64())
                 .unwrap_or(READ_LIMIT_MAX);
             Some(match read(library, path, 0, length) {
-                Ok(body) => serde_json::json!({
-                    "op": "read",
-                    "label": body.label,
-                    "path": body.path,
-                    "text": body.text,
-                    "truncated": body.truncated,
-                    "limit": body.limit,
-                    "text_root": library.text_root,
-                })
-                .to_string(),
+                Ok(body) => {
+                    let mut reply = serde_json::json!({
+                        "op": "read",
+                        "label": body.label,
+                        "path": body.path,
+                        "text": body.text,
+                        "truncated": body.truncated,
+                        "limit": body.limit,
+                        "text_root": library.text_root,
+                    });
+                    if let Some(version) = body.version {
+                        reply["version"] = serde_json::Value::String(version);
+                    }
+                    if let Some(page_id) = body.page_id {
+                        reply["page_id"] = serde_json::Value::String(page_id);
+                    }
+                    if let Some(library_id) = body.library_id {
+                        reply["library_id"] = serde_json::Value::String(library_id);
+                    }
+                    reply.to_string()
+                }
                 Err(error) => error_json(&error, path),
             })
         }
@@ -411,11 +431,33 @@ fn accepted_body(
             page_id: id,
             revision: None,
         },
-        false,
+        true,
         &mut output,
     )
     .map_err(|error| owner_error(&error))?;
-    let mut text = String::from_utf8(output).map_err(|_| Error::Invalid)?;
+    let output = String::from_utf8(output).map_err(|_| Error::Invalid)?;
+    let value: serde_json::Value =
+        serde_json::from_str(output.trim()).map_err(|_| Error::Invalid)?;
+    let mut text = value
+        .get("content")
+        .and_then(|item| item.as_str())
+        .ok_or(Error::Invalid)?
+        .to_owned();
+    let version = value
+        .get("notebook_revision")
+        .and_then(|item| item.as_str())
+        .ok_or(Error::Invalid)?
+        .to_owned();
+    let page_id = value
+        .get("page_id")
+        .and_then(|item| item.as_str())
+        .ok_or(Error::Invalid)?
+        .to_owned();
+    let library_id = value
+        .get("library_id")
+        .and_then(|item| item.as_str())
+        .ok_or(Error::Invalid)?
+        .to_owned();
     let truncated = text.len() as u64 > length;
     if truncated {
         let mut end = length as usize;
@@ -430,6 +472,9 @@ fn accepted_body(
         text,
         truncated,
         limit: length,
+        version: Some(version),
+        page_id: Some(page_id),
+        library_id: Some(library_id),
     })
 }
 

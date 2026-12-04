@@ -856,3 +856,127 @@ fn accepted_page_ignores_later_home_bytes() {
         assert!(!offline.to_string().contains("Original"), "{offline}");
     });
 }
+
+/// The acceptance page: `title: One`, an unknown key, and the two body lines, with `\n` endings.
+fn fixture_page(library: &str) -> String {
+    let workspace = okf::workspace_id(library.parse().unwrap());
+    format!(
+        "---\ntype: Decision\ntitle: One\nschema_version: openkit-scope-knowledge-schema-v1\n\
+         openkit_status: active\nreview_state: user-authored\nsensitivity: normal\nfreshness: current\n\
+         created_at: 2024-01-01T00:00:00Z\nupdated_at: 2024-01-01T00:00:00Z\n\
+         scope: {{kind: workspace, workspaceId: {workspace}}}\n\
+         required_features: [openkit.knowledge-owner-scope.v1, openkit.knowledge-git-notebook.v1]\n\
+         source_refs: []\nx-kept: yes\n---\n# Section\nsecond line\n"
+    )
+}
+
+/// Replace the cited page through native Storage so the UI save starts from those exact bytes.
+fn install_page(fixture: &Fixture, id: &str, text: &str) -> Oid {
+    fixture.check(id, |history, store, scope| {
+        let result = store
+            .apply(
+                history,
+                &Request {
+                    operation_id: id.into(),
+                    base: history.head(scope.claim).unwrap(),
+                    destination: Destination::Accepted,
+                    changes: vec![Change {
+                        path: PAGE_PATH.into(),
+                        text: Some(text.to_owned()),
+                    }],
+                },
+                &[Expected {
+                    path: PAGE_PATH.into(),
+                    version: store.observe(PAGE_PATH, scope).unwrap(),
+                }],
+                scope,
+            )
+            .unwrap();
+        assert_eq!(result.phase, Phase::SavedLocal);
+        result.prepared.unwrap().candidate.unwrap()
+    })
+}
+
+/// The message the editor posts, including the transport id the page uses to match the reply.
+fn editor_save(read: &Value, body: &str) -> Value {
+    json!({
+        "op": "saveText",
+        "id": "r-edit",
+        "library_id": read["library_id"],
+        "page_id": read["page_id"],
+        "expected_version": read["version"],
+        "body": body,
+    })
+}
+
+/// End, type `!`, save, and reopen: one commit, and the only added byte is that character.
+#[test]
+fn fixture_edit_appends_one_character_and_keeps_line_endings() {
+    isolated(
+        "fixture_edit_appends_one_character_and_keeps_line_endings",
+        |fixture| {
+            let page = fixture_page(&fixture.library);
+            assert!(page.contains("title: One"), "{page}");
+            assert!(page.contains("x-kept: yes"), "{page}");
+            assert!(page.contains("# Section\nsecond line\n"), "{page}");
+            assert!(!page.contains('\r'), "{page}");
+            let installed = install_page(&fixture, "install-fixture-edit", &page);
+            let mut bridge = fixture.bridge();
+            let read = answer(&bridge, &json!({"op":"read","path":PAGE_PATH}));
+            assert_eq!(read["label"], "accepted", "{read}");
+            assert_eq!(read["text"], page, "{read}");
+            assert_eq!(read["version"], installed.as_str(), "{read}");
+            assert_eq!(read["page_id"], PAGE, "{read}");
+            assert_eq!(read["library_id"], fixture.library, "{read}");
+            let draft = format!("{page}!");
+            let message = editor_save(&read, &draft);
+            let before = fixture.accepted("before-fixture-edit");
+            approve(&mut bridge, &message);
+            let reply = answer(&bridge, &message);
+            let published = saved(&reply, true);
+            assert_eq!(fixture.home_bytes(), draft.as_bytes());
+            let reopened = answer(&bridge, &json!({"op":"read","path":PAGE_PATH}));
+            assert_eq!(reopened["text"], draft, "{reopened}");
+            let shown = reopened["text"].as_str().unwrap();
+            assert!(shown.contains("x-kept: yes"), "{shown}");
+            assert!(shown.contains("# Section\nsecond line\n!"), "{shown}");
+            assert!(!shown.contains('\r'), "{shown}");
+            let commits = fixture.accepted("after-fixture-edit");
+            assert_eq!(commits.first(), Some(&published));
+            assert_eq!(commits.len(), before.len() + 1);
+            let same = editor_save(&reopened, &draft);
+            approve(&mut bridge, &same);
+            assert_eq!(saved(&answer(&bridge, &same), false), published);
+            assert_eq!(
+                fixture.accepted("unchanged-fixture-edit").len(),
+                commits.len()
+            );
+        },
+    );
+}
+
+/// A stale base returns the typed conflict and leaves the losing draft out of the saved file.
+#[test]
+fn stale_fixture_save_keeps_the_draft_and_reports_the_typed_conflict() {
+    isolated(
+        "stale_fixture_save_keeps_the_draft_and_reports_the_typed_conflict",
+        |fixture| {
+            let page = fixture_page(&fixture.library);
+            install_page(&fixture, "install-fixture-stale", &page);
+            let mut bridge = fixture.bridge();
+            let read = answer(&bridge, &json!({"op":"read","path":PAGE_PATH}));
+            let draft = format!("{page}!");
+            let message = editor_save(&read, &draft);
+            approve(&mut bridge, &message);
+            let winner = page.replace("second line\n", "winner line\n");
+            let winning = install_page(&fixture, "fixture-stale-winner", &winner);
+            let conflict = answer(&bridge, &message);
+            refuses(&conflict, "conflict");
+            assert_eq!(conflict["kind"], "version-conflict", "{conflict}");
+            assert_eq!(conflict["currentVersion"], winning.as_str(), "{conflict}");
+            assert_eq!(conflict["draft"], draft, "{conflict}");
+            assert_eq!(fixture.home_bytes(), winner.as_bytes());
+            assert_ne!(fixture.home_bytes(), draft.as_bytes());
+        },
+    );
+}

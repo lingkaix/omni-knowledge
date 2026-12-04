@@ -1,5 +1,6 @@
 import { createRoot } from "react-dom/client";
 import { KnowledgeBrowser } from "./KnowledgeBrowser";
+import { allowEdit } from "./capabilities";
 import type { KnowledgeClient, KnowledgeNode, KnowledgeRead } from "./client";
 
 interface Bridge {
@@ -36,8 +37,16 @@ function call(message: Record<string, unknown>): Promise<Record<string, unknown>
         reject(new Error("invalid"));
         return;
       }
-      if (value.op === "error") reject(new Error(String(value.code ?? "error")));
-      else resolve(value);
+      if (value.op === "error") {
+        if (
+          value.kind === "version-conflict" &&
+          typeof value.currentVersion === "string"
+        ) {
+          reject({ kind: "version-conflict", currentVersion: value.currentVersion });
+          return;
+        }
+        reject(new Error(String(value.code ?? "error")));
+      } else resolve(value);
     });
     try {
       bridge().postMessage(body);
@@ -70,6 +79,12 @@ function listed(
   return entry.path !== textRoot && !entry.path.startsWith(`${textRoot}/`);
 }
 
+const pages = new Map<string, { libraryId: string; pageId: string }>();
+
+function acceptedRevision(version: string): boolean {
+  return /^[0-9a-f]{40}$/.test(version);
+}
+
 const client: KnowledgeClient = {
   async list() {
     const reply = await call({ op: "browse", path: "", limit: 1000 });
@@ -93,7 +108,17 @@ const client: KnowledgeClient = {
     ) {
       throw new Error("hidden");
     }
-    return { node: node(id), body: reply.text, version: reply.label === "accepted" ? "accepted" : "0" };
+    if (
+      reply.label === "accepted" &&
+      typeof reply.version === "string" &&
+      acceptedRevision(reply.version) &&
+      typeof reply.page_id === "string" &&
+      typeof reply.library_id === "string"
+    ) {
+      pages.set(id, { libraryId: reply.library_id, pageId: reply.page_id });
+      return { node: node(id), body: reply.text, version: reply.version };
+    }
+    return { node: node(id), body: reply.text, version: "0" };
   },
   async search(query: string) {
     const reply = await call({ op: "search", query });
@@ -111,8 +136,19 @@ const client: KnowledgeClient = {
       nextCursor: null,
     };
   },
-  async saveText() {
-    throw new Error("hidden");
+  async saveText(id: string, body: string, expectedVersion: string) {
+    if (!allowEdit) throw new Error("hidden");
+    const page = pages.get(id);
+    if (!page || !acceptedRevision(expectedVersion)) throw new Error("hidden");
+    const reply = await call({
+      op: "saveText",
+      library_id: page.libraryId,
+      page_id: page.pageId,
+      expected_version: expectedVersion,
+      body,
+    });
+    if (typeof reply.version !== "string") throw new Error("invalid");
+    return { version: reply.version };
   },
   async importFile() {
     throw new Error("hidden");
@@ -122,3 +158,6 @@ const client: KnowledgeClient = {
 export function mount(root: HTMLElement) {
   createRoot(root).render(<KnowledgeBrowser client={client} parentId={null} />);
 }
+
+const host = document.getElementById("knowledge-ui");
+if (host) mount(host);

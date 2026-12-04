@@ -50,6 +50,11 @@ function isPdf(mediaType: string): boolean {
   return mediaType === 'application/pdf';
 }
 
+/** An accepted History revision. Raw and ungoverned reads stay at version `0`. */
+function acceptedRevision(version: string): boolean {
+  return /^[0-9a-f]{40}$/.test(version);
+}
+
 /**
  * Shared knowledge browser.
  * Necessity: OpenKit and omni need one browse, search, preview, edit, and import surface.
@@ -283,16 +288,21 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
               selected.body ? (
               <p>{selected.body}</p>
             ) : null}
-            {allowEdit && reading && extensions?.node ? null : allowEdit &&
-              selected.body !== null &&
-              !isImage(selected.node.mediaType) &&
-              !isPdf(selected.node.mediaType) ? (
+            {allowEdit &&
+            selected.body !== null &&
+            acceptedRevision(selected.version) &&
+            !isImage(selected.node.mediaType) &&
+            !isPdf(selected.node.mediaType) ? (
               editing ? (
                 <div>
-                  <TextField value={draft} onChange={setDraft}>
-                    <Label>Page body</Label>
-                    <Input />
-                  </TextField>
+                  <label>
+                    Page body
+                    <textarea
+                      aria-label="Page body"
+                      value={draft}
+                      onChange={(event) => setDraft(event.target.value)}
+                    />
+                  </label>
                   <Button onPress={() => void save()}>Save</Button>
                 </div>
               ) : (
