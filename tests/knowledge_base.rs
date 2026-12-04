@@ -4,10 +4,11 @@ use omni_knowledge as fixture_library;
 mod retained;
 use retained::legacy_init;
 
-use omni_knowledge::status::{FolderState, StatusProbe};
+use omni_knowledge::status::{FolderState, StatusProbe, StatusReport};
 use omni_knowledge::{IndexOptions, KnowledgeBase, SearchMode, SearchOptions};
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// Returns the current manifest path without altering the published pointer.
 fn manifest_path(root: &Path) -> PathBuf {
@@ -562,22 +563,32 @@ fn untagged_import_writes_a_source_pointer_and_search_finds_it() {
     assert!(hits.iter().any(|hit| hit.path == "raw/plain-note.md"));
 }
 
+/// A current native index stays current when a worktree git file appears, and the detail is visible.
+fn assert_index_current(report: &StatusReport) {
+    assert_eq!(
+        report.folder.state,
+        FolderState::Current,
+        "{}",
+        report.folder.detail
+    );
+    assert_eq!(report.folder.added, 0, "{}", report.folder.detail);
+}
+
 /// A regular worktree git file is not a source and does not mark a fresh index stale.
 #[test]
 fn worktree_git_file_stays_outside_the_index() {
     let directory = tempfile::tempdir().unwrap();
     let kb = KnowledgeBase::init(directory.path(), "Worktree git file").unwrap();
-    fs::write(kb.root.join(".git"), "gitdir: /tmp/omni-u0-not-used\n").unwrap();
     kb.index(&IndexOptions::default()).unwrap();
+    assert_index_current(&StatusProbe::default().inspect(&kb.root));
+    fs::write(kb.root.join(".git"), "gitdir: /tmp/omni-u0-not-used\n").unwrap();
+    assert_index_current(&StatusProbe::default().inspect(&kb.root));
     assert!(kb.list().unwrap().iter().all(|record| {
         !record
             .path
             .split('/')
             .any(|part| part == ".git" || part == ".omni")
     }));
-    let report = StatusProbe::default().inspect(&kb.root);
-    assert_eq!(report.folder.added, 0, "{}", report.folder.detail);
-    assert_eq!(report.folder.state, FolderState::Current);
 }
 
 /// Repeated reconciliation retains only two recognized generations and preserves unexpected content.
@@ -1061,4 +1072,232 @@ fn dangling_child_marker_blocks_parent_index_and_deeper_path_management() {
         fs::read_to_string(child.join("grandchild/note.txt")).unwrap(),
         "isolatedchildtoken"
     );
+}
+
+/// One public CLI process, with its cache and temporary files beside the fixture.
+fn omni(home: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_omni"));
+    command
+        .env("HOME", home.join("home"))
+        .env("TMPDIR", home.join("temporary"))
+        .env("OMNI_CACHE_DIR", home.join("cache"));
+    command
+}
+
+/// Initialize a version-2 library through the public CLI.
+fn init_public(home: &Path) -> PathBuf {
+    for name in ["home", "temporary"] {
+        fs::create_dir(home.join(name)).unwrap();
+    }
+    let cache = home.join("cache");
+    fs::create_dir(&cache).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let root = home.join("library");
+    let output = omni(home)
+        .arg("init")
+        .arg(&root)
+        .args(["--name", "Import fixture", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "init: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    root
+}
+
+/// Run `omni add` and return the process status without printing file bodies.
+fn add_public(home: &Path, root: &Path, source: &Path) -> std::process::ExitStatus {
+    omni(home)
+        .arg("--root")
+        .arg(root)
+        .arg("add")
+        .arg(source)
+        .output()
+        .unwrap()
+        .status
+}
+
+/// Pointer documents under sources/, or an empty list when that path is not a directory.
+fn pointer_texts(root: &Path) -> Vec<String> {
+    let sources = root.join("sources");
+    if !sources.is_dir() {
+        return Vec::new();
+    }
+    let mut texts = Vec::new();
+    for entry in fs::read_dir(sources).unwrap() {
+        let entry = entry.unwrap();
+        if entry.path().extension().is_some_and(|ext| ext == "md") {
+            texts.push(fs::read_to_string(entry.path()).unwrap());
+        }
+    }
+    texts
+}
+
+/// Stream a SHA-256 without retaining the body.
+fn sha256_file(path: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let mut file = fs::File::open(path).unwrap();
+    let mut hash = Sha256::new();
+    let mut buffer = [0_u8; 65536];
+    loop {
+        let read = std::io::Read::read(&mut file, &mut buffer).unwrap();
+        if read == 0 {
+            break;
+        }
+        hash.update(&buffer[..read]);
+    }
+    hex::encode(hash.finalize())
+}
+
+/// A file just above the old 64 MiB verifier allowance imports and records its digest.
+#[test]
+fn public_add_above_64_mib_writes_one_pointer() {
+    let home = tempfile::tempdir().unwrap();
+    let root = init_public(home.path());
+    let source = home.path().join("large.bin");
+    let length = 65 * 1024 * 1024;
+    OpenOptions::new()
+        .create(true)
+        .write(true)
+        .open(&source)
+        .unwrap()
+        .set_len(length)
+        .unwrap();
+    let digest = sha256_file(&source);
+    let status = add_public(home.path(), &root, &source);
+    assert!(status.success(), "add of a {}-byte original failed", length);
+    assert_eq!(
+        fs::metadata(root.join("raw/large.bin")).unwrap().len(),
+        length
+    );
+    let pointers = pointer_texts(&root);
+    assert_eq!(pointers.len(), 1);
+    assert!(pointers[0].contains("raw/large.bin"));
+    assert!(pointers[0].contains(&digest));
+    assert!(pointers[0].contains(&length.to_string()));
+}
+
+/// A blocked annotation directory refuses before any original is published, and retry completes.
+#[test]
+fn public_add_retries_after_pointer_obstruction() {
+    let home = tempfile::tempdir().unwrap();
+    let root = init_public(home.path());
+    fs::remove_dir_all(root.join("sources")).unwrap();
+    fs::write(root.join("sources"), "obstruction\n").unwrap();
+    let source = home.path().join("note.md");
+    fs::write(&source, "twenty-byte-import!!\n").unwrap();
+    assert!(!add_public(home.path(), &root, &source).success());
+    assert!(
+        !root.join("raw/note.md").exists(),
+        "refusal published the original"
+    );
+    fs::remove_file(root.join("sources")).unwrap();
+    assert!(add_public(home.path(), &root, &source).success());
+    let pointers = pointer_texts(&root);
+    assert_eq!(pointers.len(), 1);
+    assert!(pointers[0].contains("raw/note.md"));
+    let indexed = omni(home.path())
+        .args(["--root"])
+        .arg(&root)
+        .arg("index")
+        .output()
+        .unwrap();
+    assert!(
+        indexed.status.success(),
+        "index: {}",
+        String::from_utf8_lossy(&indexed.stderr)
+    );
+    assert_eq!(pointer_texts(&root).len(), 1);
+}
+
+/// An interrupted import can finish its missing pointer without replacing the raw bytes.
+#[test]
+#[cfg(unix)]
+fn public_add_finishes_a_matching_interrupted_import() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let home = tempfile::tempdir().unwrap();
+    let root = init_public(home.path());
+    fs::set_permissions(root.join("sources"), fs::Permissions::from_mode(0o555)).unwrap();
+    let source = home.path().join("note.md");
+    let body = "interrupted-import-body\n";
+    fs::write(&source, body).unwrap();
+    assert!(!add_public(home.path(), &root, &source).success());
+    let published = root.join("raw/note.md");
+    assert_eq!(fs::read_to_string(&published).unwrap(), body);
+    let inode = fs::metadata(&published).unwrap().ino();
+    fs::set_permissions(root.join("sources"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(add_public(home.path(), &root, &source).success());
+    assert_eq!(fs::metadata(&published).unwrap().ino(), inode);
+    assert_eq!(fs::read_to_string(&published).unwrap(), body);
+    let pointers = pointer_texts(&root);
+    assert_eq!(pointers.len(), 1);
+    assert!(pointers[0].contains("raw/note.md"));
+    assert!(pointers[0].contains(&sha256_file(&published)));
+}
+
+/// An independently authored raw file is not replaced and does not gain a pointer.
+#[test]
+fn public_add_does_not_claim_an_independent_raw_file() {
+    let home = tempfile::tempdir().unwrap();
+    let root = init_public(home.path());
+    fs::write(root.join("raw/note.md"), "authored-locally\n").unwrap();
+    let source = home.path().join("note.md");
+    fs::write(&source, "different-external\n").unwrap();
+    let output = omni(home.path())
+        .arg("--root")
+        .arg(&root)
+        .arg("add")
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("File exists"),
+        "stderr did not report the existing destination"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("raw/note.md")).unwrap(),
+        "authored-locally\n"
+    );
+    assert!(pointer_texts(&root).is_empty());
+}
+
+/// The first file of one add is complete when a later file cannot be published.
+#[test]
+fn public_add_keeps_an_earlier_file_complete() {
+    let home = tempfile::tempdir().unwrap();
+    let root = init_public(home.path());
+    fs::write(root.join("raw/second.md"), "independent-second\n").unwrap();
+    let first = home.path().join("first.md");
+    let second = home.path().join("second.md");
+    fs::write(&first, "first-import-token\n").unwrap();
+    fs::write(&second, "would-replace-second\n").unwrap();
+    let output = omni(home.path())
+        .arg("--root")
+        .arg(&root)
+        .arg("add")
+        .arg(&first)
+        .arg(&second)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert_eq!(
+        fs::read_to_string(root.join("raw/first.md")).unwrap(),
+        "first-import-token\n"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("raw/second.md")).unwrap(),
+        "independent-second\n"
+    );
+    let pointers = pointer_texts(&root);
+    assert_eq!(pointers.len(), 1);
+    assert!(pointers[0].contains("raw/first.md"));
+    assert!(!pointers[0].contains("raw/second.md"));
 }

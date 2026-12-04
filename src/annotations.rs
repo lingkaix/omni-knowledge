@@ -32,7 +32,8 @@ fn holding(memory_bytes: u64, temporary_bytes: u64) -> Result<Holding> {
 }
 
 /// Observe the imported file in the actual M1 journal; path hashes never become source UUIDs.
-fn source(kb: &KnowledgeBase, path: &str) -> Result<NativeSource> {
+fn source(kb: &KnowledgeBase, path: &str, observed_bytes: u64) -> Result<NativeSource> {
+    let allowance = observed_bytes.max(64 * 1024 * 1024);
     let (_, owner) = NativeAuthority::new();
     let (service, selection) = NativeLibraryService::ordinary_local_owned(
         kb.clone(),
@@ -53,7 +54,7 @@ fn source(kb: &KnowledgeBase, path: &str) -> Result<NativeSource> {
         "wire_version":1, "request_id":"import-annotations", "command":{
             "op":"refresh", "library_id":service.library_id(), "mount_ids":[],
             "verification":"full_hash", "embeddings":false, "operation_id":"import-annotations",
-            "budget":{"max_files":1000,"max_bytes":"67108864","max_millis":120000,"max_memory_bytes":"536870912"}
+            "budget":{"max_files":1000,"max_bytes":allowance.to_string(),"max_millis":120000,"max_memory_bytes":"536870912"}
         }
     }))?)?.command;
     let permit = service
@@ -98,12 +99,17 @@ fn source(kb: &KnowledgeBase, path: &str) -> Result<NativeSource> {
             .observations()
             .find(|row| row.observation().stat.path.as_str() == path);
         if let Some(observed) = found {
+            let verify_bytes = observed.observation().stat.size_bytes.max(1);
+            anyhow::ensure!(
+                verify_bytes <= allowance,
+                "native verification byte budget exhausted"
+            );
             let source = service.source_for_observed(
                 &permit,
                 observed,
                 Budget {
                     max_files: 1,
-                    max_bytes: 64 * 1024 * 1024,
+                    max_bytes: verify_bytes,
                     max_millis: 120000,
                     max_memory_bytes: 4 * 1024 * 1024,
                 },
@@ -129,12 +135,16 @@ fn source(kb: &KnowledgeBase, path: &str) -> Result<NativeSource> {
 
 /// Create exactly one visible pointer for a newly copied original.
 /// Existing annotations are collisions, never permission to replace an authored pointer or its body.
-pub(crate) fn imported(kb: &KnowledgeBase, metadata: &AssetMetadata) -> Result<()> {
+pub(crate) fn imported(
+    kb: &KnowledgeBase,
+    metadata: &AssetMetadata,
+    observed_bytes: u64,
+) -> Result<()> {
     anyhow::ensure!(
         kb.config.version == 2,
         "libraries created before 7852835 are pre-release format: re-run init and re-import; use a new empty library; inventory and preview remain available"
     );
-    let source = Arc::new(source(kb, &metadata.path)?);
+    let source = Arc::new(source(kb, &metadata.path, observed_bytes)?);
     uuid::Uuid::parse_str(source.id().as_str())
         .context("M1 source identity must be an actual UUID")?;
     let pointer = format!("sources/{}.md", source.id().as_str());

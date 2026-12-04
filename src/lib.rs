@@ -2227,22 +2227,145 @@ impl KnowledgeBase {
         let relative = format!("raw/{destination_name}");
         self.owned_path(&relative, false)?;
         let _lock = self.writer_lock()?;
-        let mut input = File::open(source)?;
-        let mut output = tempfile::NamedTempFile::new_in(self.root.join("raw"))?;
-        std::io::copy(&mut input, &mut output)?;
-        output.as_file().sync_all()?;
-        output
-            .persist_noclobber(self.root.join(&relative))
-            .map_err(|error| error.error)
-            .context("destination already exists or cannot be created")?;
+        self.prepare_annotation_directory()?;
+        let length = fs::metadata(source)
+            .context("import source must be a regular file")?
+            .len();
+        let destination = self.root.join(&relative);
+        match fs::symlink_metadata(&destination) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let mut output = tempfile::NamedTempFile::new_in(self.root.join("raw"))?;
+                let digest = copy_hashed(source, output.as_file_mut(), length)?;
+                self.record_import_proof(&relative, length, &digest)?;
+                output
+                    .persist_noclobber(&destination)
+                    .map_err(|error| error.error)
+                    .context("destination already exists or cannot be created")?;
+            }
+            Ok(metadata) if metadata.is_file() => {
+                self.finish_interrupted_import(source, &relative, length)?;
+            }
+            Ok(_) => bail!("File exists"),
+            Err(error) => {
+                return Err(error).context("cannot inspect the import destination");
+            }
+        }
         let metadata = AssetMetadata {
             version: 1,
             path: relative.clone(),
             tags: normalized_tags(tags),
             description: String::new(),
         };
-        annotations::imported(self, &metadata)?;
+        annotations::imported(self, &metadata, length)?;
         Ok(relative)
+    }
+
+    /// Refuse a pointer parent that the existing installer cannot create, before any original is published.
+    fn prepare_annotation_directory(&self) -> Result<()> {
+        let sources = self.root.join("sources");
+        match fs::symlink_metadata(&sources) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).context("cannot inspect the annotation directory"),
+            Ok(metadata) if metadata.is_dir() => Ok(()),
+            Ok(_) => bail!(
+                "annotation directory is not a real directory; import refused before publishing the original"
+            ),
+        }
+    }
+
+    /// Complete a missing pointer when this raw file is the matching interrupted import.
+    fn finish_interrupted_import(&self, source: &Path, relative: &str, length: u64) -> Result<()> {
+        let proof = self.read_import_proof(relative).context("File exists")?;
+        let destination = self.root.join(relative);
+        if proof.path != relative || proof.length != length {
+            bail!("File exists");
+        }
+        let published = fs::symlink_metadata(&destination)?;
+        if !published.is_file() || published.len() != length {
+            bail!("File exists");
+        }
+        if hash_bounded(source, length)? != proof.digest
+            || hash_bounded(&destination, length)? != proof.digest
+        {
+            bail!("File exists");
+        }
+        Ok(())
+    }
+
+    /// Record the bytes that this import is about to publish, using the journal area of the writer.
+    fn record_import_proof(&self, relative: &str, length: u64, digest: &str) -> Result<()> {
+        let proof = ImportProof {
+            path: relative.to_owned(),
+            length,
+            digest: digest.to_owned(),
+        };
+        self.prepare_import_journal()?;
+        let path = self.import_proof_file(relative);
+        if let Ok(existing) = File::open(&path) {
+            let current: ImportProof = serde_json::from_reader(existing)?;
+            if current == proof {
+                return Ok(());
+            }
+            if fs::symlink_metadata(self.root.join(relative)).is_ok() {
+                bail!("File exists");
+            }
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut temporary = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+        serde_json::to_writer(&mut temporary, &proof)?;
+        temporary.write_all(b"\n")?;
+        temporary.as_file().sync_all()?;
+        temporary
+            .persist(&path)
+            .context("import proof could not be recorded")?;
+        Ok(())
+    }
+
+    /// Load the proof written before the original was published.
+    fn read_import_proof(&self, relative: &str) -> Result<ImportProof> {
+        let file = File::open(self.import_proof_file(relative))
+            .context("missing interrupted import proof")?;
+        serde_json::from_reader(file).context("interrupted import proof is unreadable")
+    }
+
+    /// Create the proof directory at the mode the existing journal writer accepts.
+    fn prepare_import_journal(&self) -> Result<()> {
+        self.ensure_private_dir(&self.root.join("journal"))?;
+        self.ensure_private_dir(&self.root.join("journal/import-proof"))
+    }
+
+    /// Refuse a journal the writer will reject, and create a missing one at mode 0700.
+    fn ensure_private_dir(&self, path: &Path) -> Result<()> {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        match fs::symlink_metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let mut builder = fs::DirBuilder::new();
+                builder.mode(0o700);
+                builder.create(path)?;
+                Ok(())
+            }
+            Err(error) => Err(error).context("cannot inspect the import journal"),
+            Ok(metadata)
+                if metadata.is_dir()
+                    && !metadata.file_type().is_symlink()
+                    && metadata.uid() == rustix::process::geteuid().as_raw()
+                    && metadata.mode() & 0o7777 == 0o700 =>
+            {
+                Ok(())
+            }
+            Ok(_) => bail!(
+                "import journal is not a private directory; import refused before publishing the original"
+            ),
+        }
+    }
+
+    /// One stable path for the proof of a destination, under the writer journal.
+    fn import_proof_file(&self, relative: &str) -> PathBuf {
+        self.root
+            .join("journal/import-proof")
+            .join(hex::encode(Sha256::digest(relative.as_bytes())))
     }
 
     /// Retained version-1 editor; version 2 refuses before effects instead of creating hidden tags.
@@ -4323,6 +4446,66 @@ pub mod native_service {
             })
         }
     }
+}
+
+/// Bytes published by one interrupted import, bound to one destination.
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+struct ImportProof {
+    path: String,
+    length: u64,
+    digest: String,
+}
+
+/// Copies one regular file while hashing it, and refuses a length that changes during the read.
+fn copy_hashed(source: &Path, output: &mut File, expected: u64) -> Result<String> {
+    let mut input = File::open(source)?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0_u8; 65536];
+    let mut total = 0u64;
+    loop {
+        let read = input.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        total = total
+            .checked_add(read as u64)
+            .context("import length overflow")?;
+        if total > expected {
+            bail!("import source changed during copy");
+        }
+        hash.update(&buffer[..read]);
+        output.write_all(&buffer[..read])?;
+    }
+    if total != expected {
+        bail!("import source changed during copy");
+    }
+    output.sync_all()?;
+    Ok(hex::encode(hash.finalize()))
+}
+
+/// Hashes a file that must still have the length recorded before it was published.
+fn hash_bounded(path: &Path, expected: u64) -> Result<String> {
+    let mut file = File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0_u8; 65536];
+    let mut total = 0u64;
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        total = total
+            .checked_add(read as u64)
+            .context("import length overflow")?;
+        if total > expected {
+            bail!("File exists");
+        }
+        hash.update(&buffer[..read]);
+    }
+    if total != expected {
+        bail!("File exists");
+    }
+    Ok(hex::encode(hash.finalize()))
 }
 
 /// Returns a stable SHA-256 by streaming the source without allocating its entire contents.
