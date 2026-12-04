@@ -347,7 +347,7 @@ fn with_selected(
     Ok((result, permit))
 }
 
-/// Supplies the checked-in Stage 0 KM placeholder as one ordinary Markdown file.
+/// Supplies the bundled KM Skill as one ordinary Markdown file.
 fn km() -> Skill {
     Skill {
         id: "km",

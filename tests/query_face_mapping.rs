@@ -487,6 +487,63 @@ fn canonical_mcp_catalog_selection_and_readonly_are_real() {
         let unavailable = session.canonical(name, json!({}));
         assert_eq!(unavailable["error"]["code"], "unsupported", "{name}");
     }
+    // Independently pinned digests for the reviewed bundled KM Skill (not derived from include_bytes!).
+    const EXPECTED_KM_SKILL_DIGEST: &str =
+        "sha256:7b1d4c2deb4b039436c90087d3b1a19df6091f268701731576f430b8ce629a94";
+    const EXPECTED_KM_SKILL_SHA256: &str =
+        "d9a73846f41d44c07973ad852eae56aa941f5837381d3d389b5757dc04f03f57";
+    let skill_list = session.tool("catalog_skill-list", json!({}));
+    assert_eq!(skill_list["result"]["isError"], false, "{skill_list}");
+    let skills = skill_list["result"]["structuredContent"]["skills"]
+        .as_array()
+        .unwrap();
+    let km = skills
+        .iter()
+        .find(|entry| entry["skillId"] == "km")
+        .unwrap();
+    assert_eq!(km["digestFormat"], "openkit-tree-v1");
+    assert_eq!(km["digest"].as_str().unwrap(), EXPECTED_KM_SKILL_DIGEST);
+    let km_read = session.tool(
+        "catalog_skill-content-read",
+        json!({"skillId": "km", "digest": EXPECTED_KM_SKILL_DIGEST, "path": "SKILL.md"}),
+    );
+    assert_eq!(km_read["result"]["isError"], false, "{km_read}");
+    let km_bytes = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        km_read["result"]["structuredContent"]["contentBase64"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(km_bytes.len() <= 6 * 1024);
+    assert_eq!(
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&km_bytes)),
+        EXPECTED_KM_SKILL_SHA256
+    );
+    let km_text = std::str::from_utf8(&km_bytes).unwrap();
+    for heading in [
+        "## When To Use",
+        "## Read Rules",
+        "## Write Path",
+        "## Capture Of Discussion Records",
+        "## Memory Bridge",
+        "## Maintenance",
+    ] {
+        assert!(km_text.contains(heading), "{heading}");
+    }
+    let wrong_digest = session.tool(
+        "catalog_skill-content-read",
+        json!({
+            "skillId": "km",
+            "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            "path": "SKILL.md"
+        }),
+    );
+    assert_eq!(wrong_digest["result"]["isError"], true);
+    assert_eq!(
+        wrong_digest["result"]["structuredContent"]["result"]["error"]["code"],
+        "not_found"
+    );
     let libraries = session.canonical("library_list", json!({}));
     let selected = libraries["libraries"].as_array().unwrap();
     assert_eq!(selected.len(), 1);
