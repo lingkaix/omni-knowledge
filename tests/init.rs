@@ -228,6 +228,20 @@ fn init_refuses_aliased_internal_cache_before_creation() {
             "os-alias"
         });
         std::os::unix::fs::symlink(&root, &alias).unwrap();
+        // macOS selects ~/Library/Caches and ignores XDG_CACHE_HOME. Point that
+        // directory at the library so the alias is the cache parent on both platforms.
+        #[cfg(target_os = "macos")]
+        {
+            let library = fixture.path().join("Library");
+            fs::create_dir_all(&library).unwrap();
+            let caches = library.join("Caches");
+            if caches.symlink_metadata().is_ok() {
+                fs::remove_file(&caches).unwrap();
+            }
+            if !explicit {
+                std::os::unix::fs::symlink(&root, &caches).unwrap();
+            }
+        }
         let mut command = Command::new(env!("CARGO_BIN_EXE_omni"));
         command
             .arg("init")

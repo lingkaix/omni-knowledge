@@ -559,19 +559,22 @@ fn read_capped(file: &File, limit: u64) -> Result<Vec<u8>> {
 }
 fn latest_complete_checkpoint(journal: &File) -> Result<Option<(String, String)>> {
     use std::io::{BufRead, BufReader};
-    use std::os::unix::io::AsRawFd;
     let mut names = Vec::new();
-    for entry in std::fs::read_dir(format!("/proc/self/fd/{}", journal.as_raw_fd()))? {
-        let name = entry?.file_name();
-        let text = name.to_string_lossy();
+    for entry in rustix::fs::Dir::read_from(journal)? {
+        let entry = entry?;
+        let raw = entry.file_name().to_bytes();
+        if raw == b"." || raw == b".." {
+            continue;
+        }
+        let text = String::from_utf8_lossy(raw);
         if text.ends_with(".jsonl") && !text.contains('/') {
-            names.push(name);
+            names.push(text.into_owned());
         }
     }
     names.sort();
     let mut found = None;
     for name in names {
-        let file = match named(journal, &name.to_string_lossy())? {
+        let file = match named(journal, &name)? {
             Some(file) => file,
             None => continue,
         };
@@ -616,21 +619,17 @@ fn directory_freshness(
     if filter.excludes(name) {
         return Ok(Freshness::Current);
     }
-    use std::os::unix::io::AsRawFd;
-    // Stat the child itself. /proc/self/fd/<root> is only an intermediate link, so
-    // symlink_metadata does not follow `name` and does not stat the fd symlink.
-    let meta =
-        match std::fs::symlink_metadata(format!("/proc/self/fd/{}/{}", root.as_raw_fd(), name)) {
-            Ok(meta) => meta,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Freshness::Missing);
-            }
-            Err(error) => return Err(error.into()),
-        };
-    if newer_than_checkpoint(&meta, observed)? {
+    // statat does not follow a symlink child. /proc/self/fd is Linux-only and made
+    // every macOS corpus look stale, so startup rebuilt a generation the caller had just published.
+    let stat = match rustix::fs::statat(root, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => stat,
+        Err(errno) if errno == rustix::io::Errno::NOENT => return Ok(Freshness::Missing),
+        Err(errno) => return Err(std::io::Error::from(errno).into()),
+    };
+    if newer_than_checkpoint(&stat, observed)? {
         return Ok(Freshness::Newer);
     }
-    if !meta.is_dir() {
+    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::Directory {
         return Ok(Freshness::Current);
     }
     let dir = open_directory(root, name)?;
@@ -641,22 +640,19 @@ fn directory_freshness(
     }
 }
 /// Directory change time also records membership changes after an archive restores mtime.
-fn newer_than_checkpoint(
-    meta: &std::fs::Metadata,
-    observed: std::time::SystemTime,
-) -> Result<bool> {
-    if meta.modified()? > observed {
+fn newer_than_checkpoint(stat: &rustix::fs::Stat, observed: std::time::SystemTime) -> Result<bool> {
+    let observed = observed.duration_since(std::time::UNIX_EPOCH)?;
+    let observed = (
+        i128::from(observed.as_secs()),
+        u64::from(observed.subsec_nanos()),
+    );
+    if (i128::from(stat.st_mtime), stat.st_mtime_nsec) > observed {
         return Ok(true);
     }
-    if !meta.is_dir() {
+    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::Directory {
         return Ok(false);
     }
-    let observed = observed.duration_since(std::time::UNIX_EPOCH)?;
-    Ok((i128::from(meta.ctime()), meta.ctime_nsec())
-        > (
-            i128::from(observed.as_secs()),
-            i64::from(observed.subsec_nanos()),
-        ))
+    Ok((i128::from(stat.st_ctime), stat.st_ctime_nsec) > observed)
 }
 /// Walks only retained corpus paths while checking for changes since the checkpoint.
 fn tree_newer(
@@ -665,27 +661,29 @@ fn tree_newer(
     observed: std::time::SystemTime,
     filter: &knowledge_local::CorpusFilter,
 ) -> Result<bool> {
-    use std::os::unix::io::AsRawFd;
-    for entry in std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))? {
+    for entry in rustix::fs::Dir::read_from(dir)? {
         let entry = entry?;
-        let name = entry.file_name();
-        let relative = prefix.join(&name);
+        let raw = entry.file_name().to_bytes();
+        if raw == b"." || raw == b".." {
+            continue;
+        }
+        let name = String::from_utf8_lossy(raw);
+        let relative = prefix.join(name.as_ref());
+        let stat = rustix::fs::statat(dir, name.as_ref(), rustix::fs::AtFlags::SYMLINK_NOFOLLOW)?;
+        let kind = rustix::fs::FileType::from_raw_mode(stat.st_mode);
         if let Some(path) = relative.to_str()
             && filter.excludes(path)
-            && (!filter.protects_descendants(path) || !entry.file_type()?.is_dir())
+            && (!filter.protects_descendants(path) || kind != rustix::fs::FileType::Directory)
         {
             continue;
         }
-        let mut path = std::path::PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
-        path.push(&name);
-        let meta = std::fs::symlink_metadata(&path)?;
-        if newer_than_checkpoint(&meta, observed)? {
+        if newer_than_checkpoint(&stat, observed)? {
             return Ok(true);
         }
-        if meta.file_type().is_symlink() || !meta.is_dir() {
+        if kind == rustix::fs::FileType::Symlink || kind != rustix::fs::FileType::Directory {
             continue;
         }
-        let child = open_directory(dir, &name.to_string_lossy())?;
+        let child = open_directory(dir, &name)?;
         if tree_newer(&child, &relative, observed, filter)? {
             return Ok(true);
         }

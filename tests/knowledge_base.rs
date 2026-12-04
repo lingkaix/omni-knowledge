@@ -1467,26 +1467,32 @@ fn rev_probe_two_volume_metadata_first_vs_index_first() {
             "mode={mode} exit {}\n{stderr}",
             output.status
         );
-        let xdg_entries = derived_cache_names(&xdg);
+        // Linux uses XDG_CACHE_HOME. macOS uses ~/Library/Caches and never reads XDG_CACHE_HOME.
+        let os_cache = if cfg!(target_os = "macos") {
+            high.path().join("Library/Caches")
+        } else {
+            xdg.clone()
+        };
+        let os_entries = derived_cache_names(&os_cache);
         let tmp_entries = derived_cache_names(&temporary);
         let chosen = if distinct {
             assert!(
-                xdg_entries.is_empty(),
-                "mode={mode} xdg_entries={xdg_entries:?}"
+                os_entries.is_empty(),
+                "mode={mode} os_entries={os_entries:?}"
             );
             assert_eq!(
                 tmp_entries.len(),
                 1,
-                "mode={mode} tmp_entries={tmp_entries:?} xdg_entries={xdg_entries:?}"
+                "mode={mode} tmp_entries={tmp_entries:?} os_entries={os_entries:?}"
             );
             tmp_entries[0].clone()
         } else {
             assert_eq!(
-                xdg_entries.len() + tmp_entries.len(),
+                os_entries.len() + tmp_entries.len(),
                 1,
-                "mode={mode} tmp_entries={tmp_entries:?} xdg_entries={xdg_entries:?}"
+                "mode={mode} tmp_entries={tmp_entries:?} os_entries={os_entries:?}"
             );
-            xdg_entries
+            os_entries
                 .into_iter()
                 .chain(tmp_entries)
                 .next()

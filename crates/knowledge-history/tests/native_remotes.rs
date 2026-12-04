@@ -25,13 +25,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Unchanged work ceilings; pack size, repeated reads and output must fit the original claim.
+/// Pack size, repeated reads and output stay at the original ceilings.
+/// Memory must leave a child RSS remainder above a real git. Sixteen control
+/// buffers plus 1 MiB come out of this budget first; 64 MiB left 55 MiB, and
+/// the macOS git resident set was about 73 MiB, so every native call returned Capacity.
 fn budget() -> Budget {
     Budget {
         max_files: 100,
         max_bytes: 524_288,
         max_millis: 60_000,
-        max_memory_bytes: 64 << 20,
+        max_memory_bytes: 128 << 20,
     }
 }
 /// Start one actual process-wide resource owner; all native work uses this same queue.
@@ -1297,7 +1300,7 @@ fn actual_external_schedule_commits_and_queue_budget_waiting_is_visible() {
         max_records: 4,
         max_descriptor_bytes: 8192,
         per_mount: 2,
-        memory_bytes: 64 << 20,
+        memory_bytes: budget().max_memory_bytes,
         temporary_bytes: 64 << 20,
     })
     .unwrap();
@@ -1326,7 +1329,7 @@ fn actual_external_schedule_commits_and_queue_budget_waiting_is_visible() {
                 ..w.key
             },
         );
-        too_large.reservation.memory_bytes = (64 << 20) + 1;
+        too_large.reservation.memory_bytes = budget().max_memory_bytes + 1;
         assert!(matches!(
             limited.submit(too_large),
             Err(knowledge_core::jobs::JobError::Capacity)

@@ -306,8 +306,10 @@ mod admitted {
     fn prepared_cache(root: Option<&Path>, excluded_home: Option<&Path>) -> Result<PathBuf> {
         let uid = rustix::process::geteuid().as_raw();
         let cache = configured_cache(root, uid)?;
-        reject_cache_inside_library(&cache)?;
+        // An alias of this library is "outside the authored library" even after the
+        // marker exists. The marker walk is the check for a different library.
         cache_outside_home(&cache, excluded_home)?;
+        reject_cache_inside_library(&cache)?;
         if let Some(parent) = cache.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -325,8 +327,8 @@ mod admitted {
             bail!("derived cache is not an owned private native directory");
         }
         let cache = cache.canonicalize()?;
-        reject_cache_inside_library(&cache)?;
         cache_outside_home(&cache, excluded_home)?;
+        reject_cache_inside_library(&cache)?;
         if let Some(root) = root {
             anyhow::ensure!(
                 !cache.starts_with(root.canonicalize()?)
