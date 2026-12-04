@@ -150,6 +150,12 @@ enum Operation {
         /// Case-sensitive grep, filename matching, and exact tag filters.
         #[arg(long)]
         case_sensitive: bool,
+        /// Include readable raw originals and source pointers as ungoverned evidence.
+        #[arg(long)]
+        include_sources: bool,
+        /// Include otherwise readable published pages outside the active lifecycle.
+        #[arg(long)]
+        include_inactive: bool,
         /// Image query for semantic or hybrid retrieval.
         #[arg(long)]
         image: Option<PathBuf>,
@@ -407,6 +413,8 @@ fn run(arguments: &Arguments) -> Result<()> {
             tags,
             limit,
             case_sensitive,
+            include_sources,
+            include_inactive,
             image,
             recursive,
             canonical,
@@ -416,7 +424,7 @@ fn run(arguments: &Arguments) -> Result<()> {
                 libraries.extend(kb.children()?);
             }
             let host = omni_knowledge::mcp_native::NativeQueryHost::open(libraries, true)?;
-            let request = omni_knowledge::mcp_native::legacy_request(
+            let mut request = omni_knowledge::mcp_native::legacy_request(
                 &host,
                 query,
                 mode.name(),
@@ -425,6 +433,10 @@ fn run(arguments: &Arguments) -> Result<()> {
                 *case_sensitive,
                 image.is_some(),
             )?;
+            if let omni_service::Command::Query { query } = &mut request.command {
+                query.include_sources = *include_sources;
+                query.include_inactive = *include_inactive;
+            }
             let mut output = std::io::stdout().lock();
             host.with_query(&request, |reply| {
                 if *canonical && !reply.is_error() {

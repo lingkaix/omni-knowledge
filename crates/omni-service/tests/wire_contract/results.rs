@@ -309,6 +309,7 @@ fn locator_shapes_and_unchecked_base64_are_preserved() {
 #[test]
 fn search_preserves_null_and_finite_scores() {
     let hit = FileHit {
+        governance: None,
         source: source(),
         rank: pos(1),
         score: None,
@@ -380,6 +381,7 @@ fn finite_zero_score_does_not_encode_as_null() {
     };
     evidence.score = Some(crate::support::finite(-1.5));
     let hit = FileHit {
+        governance: None,
         source: source(),
         rank: pos(1),
         score: Some(crate::support::finite(0.0)),
@@ -440,6 +442,7 @@ fn snippet_bound_counts_unicode_scalars() {
                     generation_id: None,
                     partitioning_id: None,
                     files: vec![FileHit {
+                        governance: None,
                         source: source(),
                         rank: pos(1),
                         score: None,
@@ -473,6 +476,7 @@ fn snippet_bound_counts_unicode_scalars() {
                     generation_id: None,
                     partitioning_id: None,
                     files: vec![FileHit {
+                        governance: None,
                         source: source(),
                         rank: pos(1),
                         score: None,

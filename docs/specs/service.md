@@ -114,7 +114,7 @@ type SearchMethod = "bm25" | "literal" | "regex" | "files" | "tags" | "semantic"
 type SearchRequest = {
   library_ids: Id[]; keywords: string[]; methods: SearchMethod[]; required_tags: string[];
   case_sensitive: boolean; limit: number; budget: Budget;
-  image_query: SourceRef | null;
+  image_query: SourceRef | null; include_sources?: boolean; include_inactive?: boolean;
 };
 type Evidence = {
   method: SearchMethod; keyword: string | null; locator: Locator; snippet: string;
@@ -124,7 +124,7 @@ type Evidence = {
 };
 type FileHit = {
   source: Source; rank: number; score: number | null; evidence: Evidence[];
-  retained_evidence_count: U64; useful_location_count: U64;
+  retained_evidence_count: U64; useful_location_count: U64; governance?: "ungoverned_source";
 };
 type SearchResult = {
   applied: SearchRequest; groups: {
@@ -136,6 +136,9 @@ type SearchResult = {
 
 The desktop normalizes ASCII/Chinese comma-separated input into trimmed, nonempty, case-insensitively deduplicated `keywords`.
 Keywords are alternatives through independently selected methods; `required_tags` is instead an all-required pre-limit filter.
+For local governed Query, `include_sources` and `include_inactive` are optional booleans with default false.
+Source opt-in hits carry `governance: "ungoverned_source"`.
+The [retrieval contract](search.md#freshness-eligibility-and-completeness) owns eligibility and current access checks.
 An empty keyword list with no image query means browsing, not a failed search.
 A nonempty query with no methods is `invalid_request`; image queries require semantic capability and admitted source bytes.
 A selected method failure returns `error` with `method`; it does not silently drop the method or return partial success.

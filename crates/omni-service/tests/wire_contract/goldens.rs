@@ -824,6 +824,8 @@ fn image_query_keeps_semantic_source_ref() {
                     keywords: vec![],
                     methods: vec![SearchMethod::Semantic],
                     required_tags: vec![],
+                    include_sources: false,
+                    include_inactive: false,
                     case_sensitive: false,
                     limit: uns(1),
                     budget: budget(),

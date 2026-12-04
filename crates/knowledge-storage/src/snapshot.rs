@@ -2,6 +2,7 @@
 
 use super::*;
 use knowledge_history::Oid;
+use std::collections::BTreeSet;
 
 /// One immutable accepted revision under the current native root and claim.
 /// Keep the claim live through delivery of any returned values.
@@ -119,15 +120,92 @@ impl<P: WritePolicy> AcceptedSnapshot<'_, P> {
 
     /// Read one admitted library-relative Markdown page at the pinned revision.
     pub fn page(&self, path: &str) -> Result<Option<String>, Error> {
+        self.page_bounded(path, u64::MAX)
+    }
+
+    /// Read a published page only when the immutable blob fits the remaining body allowance.
+    pub fn page_bounded(&self, path: &str, max_bytes: u64) -> Result<Option<String>, Error> {
         if !self.is_page(path) {
             return Err(Error::Invalid);
         }
-        self.read(path)
+        self.read(path, max_bytes)
     }
 
     /// Read the U1 scope schema at the same revision, with explicit absence.
     pub fn scope_schema(&self) -> Result<Option<String>, Error> {
-        self.read(okf::SCHEMA_PATH)
+        self.scope_schema_bounded(u64::MAX)
+    }
+
+    /// Read the published scope schema under the remaining body allowance.
+    pub fn scope_schema_bounded(&self, max_bytes: u64) -> Result<Option<String>, Error> {
+        self.read(okf::SCHEMA_PATH, max_bytes)
+    }
+
+    /// Return only admitted subjects held by published directives outside the caller's page view.
+    /// The Storage owner reads policy evidence from the accepted tree, without delivering directive paths or bodies.
+    /// The caller supplies its byte and object allowance. Current child roots remain independent.
+    pub fn hidden_conflict_targets(
+        &self,
+        visible: &BTreeSet<String>,
+        mut remaining: u64,
+        mut charge: impl FnMut(u64, u64) -> Result<(), Error>,
+    ) -> Result<BTreeSet<String>, Error> {
+        self.check()?;
+        let library = uuid::Uuid::parse_str(self.library_id()).map_err(|_| Error::Context)?;
+        let workspace = okf::workspace_id(library);
+        let paths: BTreeSet<_> = self
+            .history
+            .read_page_paths(&self.revision, self.scope.claim)?
+            .into_iter()
+            .filter(|path| self.is_page(path))
+            .collect();
+        let mut holds = BTreeSet::new();
+        if paths.iter().all(|path| visible.contains(path)) {
+            return Ok(holds);
+        }
+        let schema = self.scope_schema_bounded(remaining)?;
+        let schema_bytes = schema.as_ref().map_or(0, |text| text.len() as u64);
+        charge(u64::from(schema.is_some()), schema_bytes)?;
+        remaining -= schema_bytes;
+        for path in paths.iter().filter(|path| !visible.contains(*path)) {
+            self.check()?;
+            match native::parent(&self.store.root, path, false) {
+                Ok(_) | Err(Error::Missing) => {}
+                Err(Error::Context | Error::Unsupported) => continue,
+                Err(error) => return Err(error),
+            }
+            charge(1, 0)?;
+            let Some(body) = self.read_blob(path, remaining)? else {
+                return Err(Error::Recovery);
+            };
+            charge(0, body.len() as u64)?;
+            remaining -= body.len() as u64;
+            let Some(relative) = path.strip_prefix("pages/") else {
+                continue;
+            };
+            if let Some(page) =
+                okf::inspect_published_page(library, relative, &body, schema.as_deref(), |target| {
+                    paths.contains(&format!("pages/{target}"))
+                })
+            {
+                for subject in &page.conflict_subjects {
+                    if let Some(target) = okf::local_page_reference(subject, &workspace)
+                        && visible.contains(&target)
+                        && paths.contains(&target)
+                    {
+                        match self.selected(&target) {
+                            Ok(()) => {
+                                holds.insert(target);
+                            }
+                            Err(Error::Context | Error::Unsupported) => {}
+                            Err(error) => return Err(error),
+                        }
+                    }
+                }
+            }
+        }
+        self.check()?;
+        Ok(holds)
     }
 
     /// Check the canonical path shape relative to the selected authored root.
@@ -144,14 +222,22 @@ impl<P: WritePolicy> AcceptedSnapshot<'_, P> {
     }
 
     /// Fetch an immutable selected body and recheck current policy before delivery.
-    fn read(&self, path: &str) -> Result<Option<String>, Error> {
+    fn read(&self, path: &str, max_bytes: u64) -> Result<Option<String>, Error> {
         self.check()?;
         self.selected(path)?;
-        let text = self
-            .history
-            .read_optional_text(&self.revision, path, self.scope.claim)?;
+        let text = self.read_blob(path, max_bytes)?;
         self.selected(path)?;
         self.check()?;
         Ok(text)
+    }
+
+    /// Read the exact pinned blob under a body-byte ceiling. The caller checks the path authority.
+    fn read_blob(&self, path: &str, max_bytes: u64) -> Result<Option<String>, Error> {
+        self.history
+            .read_optional_text_bounded(&self.revision, path, max_bytes, self.scope.claim)
+            .map_err(|error| match error {
+                knowledge_history::Error::Capacity => Error::Budget,
+                error => Error::History(error),
+            })
     }
 }

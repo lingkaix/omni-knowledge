@@ -742,13 +742,24 @@ fn accepted_snapshot_pins_published_pages_paths_and_scope_schema() {
     .unwrap();
 
     assert_eq!(
-        snapshot.page("pages/a.md").unwrap().as_deref(),
+        snapshot
+            .page_bounded("pages/a.md", APPROVED_PAGE.len() as u64)
+            .unwrap()
+            .as_deref(),
         Some(APPROVED_PAGE)
     );
     assert_eq!(
-        snapshot.scope_schema().unwrap().as_deref(),
+        snapshot.page_bounded("pages/a.md", APPROVED_PAGE.len() as u64 - 1),
+        Err(Error::Budget)
+    );
+    assert_eq!(
+        snapshot
+            .scope_schema_bounded(APPROVED_SCHEMA.len() as u64)
+            .unwrap()
+            .as_deref(),
         Some(APPROVED_SCHEMA)
     );
+    assert_eq!(snapshot.scope_schema_bounded(0), Err(Error::Budget));
     assert_eq!(
         snapshot.page_paths().unwrap(),
         vec!["pages/a.md", "pages/b.md"]

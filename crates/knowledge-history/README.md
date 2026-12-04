@@ -46,6 +46,7 @@ A bounded native namespace-glob union implements the exclusive ASCII cursor with
 `version(&Oid, &Claim) -> Result<CommitInfo, Error>` and `version_text(&Oid, path, &Claim) -> Result<String, Error>` require actual accepted/proposal ancestry; an unrelated branch or orphan hash is not public read authority.
 M1 keeps the older trusted `read_text` method for its unpublished installable candidate.
 Storage uses `read_optional_text` to distinguish selected immutable text from absence and `read_page_paths` to enumerate the authored Markdown in a pinned accepted revision.
+Governed Query uses `read_optional_text_bounded` to check the Git blob length against its remaining body allowance before reading the body.
 `read_candidate(operation_id, path, &Claim)` reads actual retained tree bytes while signing is blocked, without creating an unsigned commit.
 `CommitInfo` preserves actual author, committer, ordered parents, clocks, message, and recorded operation/agent/tool/session/origin facts; imported trailers remain attribution claims, not authentication.
 `SignatureFormat` reports presence only (`Unsigned`, `Ssh`, `Other`); it must not be mapped to a cryptographic valid-known/valid-unknown result.

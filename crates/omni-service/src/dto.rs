@@ -580,6 +580,12 @@ pub struct SearchRequest {
     pub methods: Vec<SearchMethod>,
     /// All-required exact tag values.
     pub required_tags: Vec<String>,
+    /// Include readable raw originals and source pointers in governed retrieval.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_sources: bool,
+    /// Inspect otherwise readable pages outside the active lifecycle in governed retrieval.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_inactive: bool,
     /// Explicit case behavior.
     pub case_sensitive: bool,
     /// Distinct-file limit, 1 through 10,000 at the codec boundary.
@@ -641,6 +647,9 @@ pub struct Evidence {
 pub struct FileHit {
     /// Source observation.
     pub source: Source,
+    /// Classification for an explicitly included source outside the governed notebook.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub governance: Option<HitGovernance>,
     /// One-based file rank.
     pub rank: PositiveInteger,
     /// Finite fused score, if present.
@@ -652,6 +661,14 @@ pub struct FileHit {
     pub retained_evidence_count: U64,
     /// Useful mapped location count.
     pub useful_location_count: U64,
+}
+
+/// Classification of a match included as source evidence outside the governed notebook.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HitGovernance {
+    /// Explicitly included raw original or source pointer.
+    UngovernedSource,
 }
 
 /// One labelled library's search observations.

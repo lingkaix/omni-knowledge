@@ -2945,6 +2945,7 @@ pub mod native_service {
         NativeFrozenReadPlan, NativeSnapshotError, NativeSnapshotPolicy, NativeSnapshotRequest,
         NativeTrustedArchive,
     };
+    pub(crate) mod governed_query;
     mod held;
     #[cfg(test)]
     mod held_tests;
@@ -4270,6 +4271,7 @@ pub mod native_service {
                     file.retained_evidence_count = wire::U64::new(file.evidence.len() as u64);
                 } else {
                     files.push(wire::FileHit {
+                        governance: None,
                         source,
                         rank: wire::PositiveInteger::new(files.len() as u64 + 1)
                             .map_err(|_| wire::ErrorCode::Internal)?,

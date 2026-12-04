@@ -61,6 +61,42 @@ pub struct LocalHistory {
 }
 
 impl LocalHistory {
+    /// Detect a native history selection or an explicit project schema before starting live search.
+    /// The marker is only an opt-in signal. Governed bytes still require accepted History and Storage proof.
+    pub(crate) fn governs(kb: &KnowledgeBase) -> Result<bool> {
+        let library = kb
+            .config
+            .library_id
+            .as_deref()
+            .context("selected library identity")?;
+        if repository(kb, library)?.is_some() {
+            return Ok(true);
+        }
+        for marker in [okf::SCHEMA_PATH, "journal/history.jsonl"] {
+            match kb.root.join(marker).symlink_metadata() {
+                Ok(_) => return Ok(true),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(false)
+    }
+
+    /// Reuse the selected manifest's current exclusions as a restriction on local query access.
+    pub(crate) fn exclusions(kb: &KnowledgeBase) -> Result<Vec<omni_service::RelativePath>> {
+        select_policy(kb)?
+            .context
+            .outside_scope
+            .into_iter()
+            .map(|path| omni_service::RelativePath::new(path).map_err(Into::into))
+            .collect()
+    }
+
+    /// Recheck the native authored namespace without reading mutable page bytes.
+    pub(crate) fn check_published_path(&self, path: &str, scope: &Scope<'_>) -> Result<()> {
+        Ok(self.store.check_path(path, scope)?)
+    }
+
     /// Open the configured local history for a selected version-2 library.
     /// Returns None when there is no configured history for the selected library.
     pub fn open(kb: &KnowledgeBase, claim: &Claim) -> Result<Option<Self>> {

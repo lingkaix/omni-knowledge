@@ -1,6 +1,8 @@
 //! Read-only conformance checks for Omni's OpenKit OKF 0.2 bundle.
 
+mod governed;
 mod references;
+pub use governed::{PublishedPage, inspect_published_page, local_page_reference};
 mod schema;
 mod yaml;
 
@@ -168,17 +170,29 @@ pub fn validate(
     content: &str,
     schema: Option<&str>,
     check: Check,
-    mut target_exists: impl FnMut(&str) -> bool,
+    target_exists: impl FnMut(&str) -> bool,
 ) -> Report {
+    inspect(library_id, path, content, schema, check, target_exists).0
+}
+
+/// Interpret a document once for both authoring reports and the governed read projection.
+fn inspect(
+    library_id: Uuid,
+    path: &str,
+    content: &str,
+    schema: Option<&str>,
+    check: Check,
+    mut target_exists: impl FnMut(&str) -> bool,
+) -> (Report, Option<Mapping>) {
     let mut report = Report::new(library_id);
     if !is_page_path(path) {
         report.error("okf.invalid_path", "path");
-        return report;
+        return (report, None);
     }
     let Ok((frontmatter, body)) = split_document(content).inspect_err(|code| {
         report.error(code, "frontmatter");
     }) else {
-        return report;
+        return (report, None);
     };
     let filename = path.rsplit('/').next().unwrap_or_default();
     if matches!(filename, "index.md" | "log.md") {
@@ -187,16 +201,16 @@ pub fn validate(
         if report.errors.is_empty() {
             report.conformance = Conformance::Reserved;
         }
-        return report;
+        return (report, None);
     }
     let Some(frontmatter) = frontmatter else {
         report.error("okf.missing_frontmatter", "frontmatter");
-        return report;
+        return (report, None);
     };
     let Ok(fields) = yaml::mapping(frontmatter).inspect_err(|code| {
         report.error(code, "frontmatter");
     }) else {
-        return report;
+        return (report, None);
     };
     validate_profile(&fields, &mut report);
     if let Some(schema) = ScopeSchema::load(schema, &mut report) {
@@ -212,7 +226,7 @@ pub fn validate(
     if report.errors.is_empty() {
         report.conformance = Conformance::ScopeSchemaValid;
     }
-    report
+    (report, Some(fields))
 }
 
 /// Check the exact bytes of a proposed scope schema with the same rules used for authored pages.
@@ -405,19 +419,21 @@ fn strings(value: Option<&Value>) -> Option<Vec<&str>> {
 
 /// Checks the supported ISO 8601 syntax and requires an explicit offset.
 fn timestamp(value: &str) -> bool {
+    timestamp_value(value).is_some()
+}
+
+/// Read the validated instant, treating a timestamp without seconds as the start of its minute.
+fn timestamp_value(value: &str) -> Option<time::OffsetDateTime> {
     static ISO: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2})(:[0-9]{2}(?:\.[0-9]+)?)?(Z|[+-][0-9]{2}:[0-9]{2})\z")
             .expect("fixed timestamp pattern")
     });
-    let Some(parts) = ISO.captures(value) else {
-        return false;
-    };
+    let parts = ISO.captures(value)?;
     if parts.get(2).is_some() {
-        time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339).is_ok()
+        time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339).ok()
     } else {
         let expanded = format!("{}:00{}", &parts[1], &parts[3]);
-        time::OffsetDateTime::parse(&expanded, &time::format_description::well_known::Rfc3339)
-            .is_ok()
+        time::OffsetDateTime::parse(&expanded, &time::format_description::well_known::Rfc3339).ok()
     }
 }
 

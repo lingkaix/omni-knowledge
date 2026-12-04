@@ -82,6 +82,16 @@ If a requested location is no longer present, report stale evidence instead of h
 
 ## Freshness, Eligibility, And Completeness
 
+For a governed library, select the accepted History revision proven by Storage before reading candidates.
+Read page bytes and the scope schema from that same revision.
+Apply current access, existing-page conformance, sensitivity, review state, lifecycle, unresolved conflicts, freshness, clock expiry and fired events before statistics or top-k selection.
+An active unresolved Observation holds its referenced subjects even when the directive falls outside the visible page set.
+The owner projects those holds without disclosing hidden paths or text.
+Reserved navigation and history pages are outside governed retrieval.
+Use the existing-page rules when optional authoring fields are absent.
+Explicit inactive inspection keeps current access, sensitivity, review, validation and conflict checks.
+Explicit source inclusion admits readable raw originals and source pointers, labelled `ungoverned_source`.
+
 Every query pins an immutable complete generation tuple and current admitted library/source mappings.
 Process-local caches recheck library ownership, configuration/exposure, selected generation, and manifest identity under a fresh reader lease.
 Idle cached state cannot prevent publication/retirement, and cannot return another library's or an obsolete generation's facts.

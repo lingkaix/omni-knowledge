@@ -1,0 +1,1023 @@
+//! Rank admitted published pages through the native lexical kernel.
+use super::source::refused_error;
+use super::*;
+use crate::publication::LocalHistory;
+use knowledge_core::{
+    admission::Account,
+    backend::{Budget, EntryKind, Enumeration, EnumerationStop, MountBackend},
+    data::{ContentDigest, RelativePath as BackendPath},
+    jobs::{Claim, Key, Outcome, Priority, Reservation, Submission},
+};
+use knowledge_local::{
+    CurrentAdmission, LocalMount, LocalReadPolicy, LocalityPremise, ReadDecision,
+};
+use knowledge_retrieval::{
+    Content, Control, Document, KernelAdapter, Mode, Query, ScopeView, SourceKey, Work,
+};
+use knowledge_storage::{Scope, okf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Read,
+    sync::Arc,
+    time::Instant,
+};
+use uuid::Uuid;
+
+const MIB: u64 = 1024 * 1024;
+const MAX_OBJECTS: u64 = 1000;
+const MAX_INPUT: u64 = 8 * MIB;
+const MAX_FRAME: u64 = 4 * MIB;
+const STORAGE_SCRATCH: u64 = 16 * MIB;
+
+/// Actual current access, results and execution credit held through their last delivery.
+pub(crate) struct PublishedDelivery {
+    pub(crate) result: wire::SearchResult,
+    raw: Vec<NativeSource>,
+    permit: Permit,
+    history: Option<LocalHistory>,
+    job: PublishedJob,
+}
+
+impl PublishedDelivery {
+    /// Recheck delivery authority, claim lifetime and the explicitly included mutable originals.
+    pub(crate) fn checked(&self) -> Result<&wire::SearchResult> {
+        self.job.check()?;
+        self.permit.check().map_err(refused_error)?;
+        for original in &self.raw {
+            original.check()?;
+        }
+        if let Some(history) = &self.history {
+            let scope = self.job.scope();
+            for hit in self.result.groups.iter().flat_map(|group| &group.files) {
+                if hit.governance.is_none() {
+                    history.check_published_path(hit.source.path.as_str(), &scope)?;
+                }
+            }
+        }
+        Ok(&self.result)
+    }
+
+    /// Record complete delivery only after the caller's final output succeeds.
+    pub(crate) fn delivered(&mut self) {
+        self.job.completed = true;
+    }
+}
+
+/// A local query execution charged to the existing account, with its own selected library key.
+struct PublishedJob {
+    library: String,
+    descriptor: ContentDigest,
+    id: String,
+    claim: Arc<Claim>,
+    completed: bool,
+}
+
+impl PublishedJob {
+    /// Submit the bounded published query to the existing process queue.
+    fn start(request: &wire::SearchRequest, library: &wire::Id) -> Result<Self> {
+        KernelAdapter::initialize_runtime()?;
+        let encoded = serde_json::to_vec(request)?;
+        let descriptor = ContentDigest::new(hex::encode(Sha256::digest(&encoded)))?;
+        let id = Uuid::new_v4().to_string();
+        let library = library.as_str().to_owned();
+        let key = Self::job_key(&library, &descriptor, &id);
+        let budget = Budget {
+            max_files: request.budget.max_files.get().min(MAX_OBJECTS),
+            max_bytes: request.budget.max_bytes.get().min(MAX_INPUT),
+            max_millis: request.budget.max_millis.get(),
+            max_memory_bytes: request.budget.max_memory_bytes.get().min(512 * MIB),
+        };
+        let kernel = KernelAdapter::publish_requirement(MAX_FRAME)?;
+        if budget.max_memory_bytes < kernel.memory_bytes + STORAGE_SCRATCH + 16 * MIB {
+            return Err(refused_error(wire::ErrorCode::BudgetExhausted));
+        }
+        let account = Account::current()?;
+        let usage = account.queue().usage()?;
+        if usage.pending != 0 || usage.unsettled != 0 {
+            return Err(refused_error(wire::ErrorCode::Busy));
+        }
+        let proof = knowledge_history::History::required_resources(&budget)?;
+        let submitted = account.submit(Submission {
+            key,
+            operation_id: &id,
+            job_id: &id,
+            budget,
+            reservation: Reservation {
+                memory_bytes: budget.max_memory_bytes,
+                temporary_bytes: proof.temporary_bytes + kernel.temporary_bytes,
+            },
+            priority: Priority::Normal,
+            max_attempts: 1,
+        })?;
+        let Some(claim) = account.queue().claim(Instant::now())? else {
+            account.queue().cancel(submitted.job, key)?;
+            account.queue().retire(submitted.job, key)?;
+            return Err(refused_error(wire::ErrorCode::Busy));
+        };
+        if claim.job() != submitted.job {
+            let retained = crate::mcp_native::retain_unexpected_claim(claim);
+            if let Err(error) = account
+                .queue()
+                .cancel(submitted.job, key)
+                .and_then(|_| account.queue().retire(submitted.job, key))
+            {
+                return Err(retained.context(error));
+            }
+            return Err(retained);
+        }
+        Ok(Self {
+            library,
+            descriptor,
+            id,
+            claim: Arc::new(claim),
+            completed: false,
+        })
+    }
+
+    /// Bind each data examination to this exact submitted job and selected library.
+    fn job_key<'a>(library: &'a str, descriptor: &'a ContentDigest, id: &'a str) -> Key<'a> {
+        Key {
+            context: "published-query",
+            library,
+            mount: None,
+            source: id,
+            version: descriptor,
+            recipe: descriptor,
+            processor: descriptor,
+        }
+    }
+
+    /// Borrow the same live key used for submission.
+    fn key(&self) -> Key<'_> {
+        Self::job_key(&self.library, &self.descriptor, &self.id)
+    }
+
+    /// Borrow a prepaid Storage scratch window without admitting a second job.
+    fn scope(&self) -> Scope<'_> {
+        Scope {
+            claim: &self.claim,
+            key: self.key(),
+            scratch_bytes: STORAGE_SCRATCH,
+        }
+    }
+
+    /// Check the exact deadline and cooperative cancellation before processing or delivery.
+    fn check(&self) -> Result<()> {
+        if Instant::now() >= self.claim.deadline() {
+            return Err(refused_error(wire::ErrorCode::BudgetExhausted));
+        }
+        if let Some(stop) = self.claim.stop_requested(self.key())? {
+            return Err(crate::admitted::Stopped(stop).into());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PublishedJob {
+    /// Settle this synchronous job after its native source and response owners are gone.
+    fn drop(&mut self) {
+        if let Ok(account) = Account::current() {
+            let queue = account.queue();
+            let key = self.key();
+            let outcome = if self.completed {
+                Outcome::Completed
+            } else {
+                Outcome::Partial
+            };
+            if queue.settle(&self.claim, key, outcome).is_ok() {
+                let _ = queue.retire(self.claim.job(), key);
+            }
+        }
+    }
+}
+
+/// One candidate's exact text and public source metadata, after access and eligibility checks.
+struct Candidate {
+    path: wire::RelativePath,
+    title: String,
+    description: String,
+    tags: Vec<String>,
+    body: Option<String>,
+    digest: wire::Digest,
+    size: u64,
+    ungoverned: bool,
+}
+
+impl Candidate {
+    /// Create the kernel input from exact bytes and current admitted metadata.
+    fn document(&self) -> Document {
+        let text = self.body.clone();
+        let content = match text {
+            Some(text) => Content::InlineText { text: Some(text) },
+            None => Content::Unreadable,
+        };
+        Document {
+            key: SourceKey {
+                namespace: "published".into(),
+                id: self.path.as_str().into(),
+            },
+            revision: self.digest.as_str().into(),
+            digest: self.digest.as_str().into(),
+            size: self.size,
+            name: self.path.as_str().into(),
+            title: self.title.clone(),
+            media_type: "text/plain".into(),
+            content,
+            text_ranges: None,
+            language: None,
+            metadata: BTreeMap::new(),
+            locator: Some(self.path.as_str().into()),
+        }
+    }
+
+    /// Project the verified body or metadata under a stable library-relative identity.
+    fn source(&self, library: &wire::Id) -> Result<wire::Source> {
+        let path = self.path.clone();
+        let source_id = wire::Id::new(format!(
+            "source-{:x}",
+            Sha256::digest(path.as_str().as_bytes())
+        ))?;
+        Ok(wire::Source {
+            library_id: library.clone(),
+            source_id,
+            mount_id: None,
+            path: path.clone(),
+            logical_path: path.clone(),
+            title: self.title.clone(),
+            description: self.description.clone(),
+            tags: self.tags.clone(),
+            annotation_path: (!self.ungoverned).then_some(path),
+            digest: Some(self.digest.clone()),
+            digest_state: wire::DigestState::Verified,
+            version: None,
+            size_bytes: Some(wire::U64::new(self.size)),
+            media_type: None,
+            created_at: None,
+            modified_at: None,
+            availability: wire::Availability::Available,
+            residency: wire::Residency::Resident,
+            activity: wire::Activity::Stable,
+            conflict_source_id: None,
+        })
+    }
+}
+
+/// Count examined bodies before retention. Budget failures never fall back to a wider live corpus.
+#[derive(Default)]
+struct InputSpend {
+    objects: u64,
+    bytes: u64,
+}
+
+impl InputSpend {
+    /// Compute the remaining aggregate body and enumeration allowance before an immutable read.
+    fn remaining(&self, job: &PublishedJob) -> u64 {
+        job.claim.budget().max_bytes.saturating_sub(self.bytes)
+    }
+
+    /// Charge an observed upper bound against the selected query's original ceiling.
+    fn add(&mut self, job: &PublishedJob, objects: u64, bytes: u64) -> Result<()> {
+        job.check()?;
+        self.objects = self.objects.saturating_add(objects);
+        self.bytes = self.bytes.saturating_add(bytes);
+        let budget = job.claim.budget();
+        if self.objects > budget.max_files || self.bytes > budget.max_bytes {
+            return Err(refused_error(wire::ErrorCode::BudgetExhausted));
+        }
+        Ok(())
+    }
+}
+
+/// Read the selected revision and rank its admitted projection using the same lexical kernel.
+pub(crate) fn execute(
+    kb: &KnowledgeBase,
+    permit: Permit,
+    request: &wire::SearchRequest,
+    library: &wire::Id,
+) -> Result<PublishedDelivery> {
+    let job = PublishedJob::start(request, library)?;
+    let history = LocalHistory::open(kb, &job.claim)?;
+    let projection = project(kb, &permit, request, library, &job, history.as_ref());
+    let (revision, candidates, raw) = match projection {
+        Ok(value) => value,
+        Err(error) => {
+            if let Some(knowledge_history::Error::Unsettled(child)) = error
+                .downcast_ref::<knowledge_history::Error>()
+                .or_else(|| {
+                    if let Some(knowledge_storage::Error::History(error)) =
+                        error.downcast_ref::<knowledge_storage::Error>()
+                    {
+                        Some(error)
+                    } else {
+                        None
+                    }
+                })
+            {
+                while child.collect().is_err() {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+            }
+            return Err(error);
+        }
+    };
+    let group = rank(kb, &permit, request, library, revision, candidates, &job)?;
+    let result = wire::SearchResult {
+        applied: request.clone(),
+        groups: vec![group],
+    };
+    Ok(PublishedDelivery {
+        result,
+        raw,
+        permit,
+        history,
+        job,
+    })
+}
+
+type Projection = (Option<wire::Id>, Vec<Candidate>, Vec<NativeSource>);
+
+/// Read only admitted snapshot paths. Compute all active conflict edges before selecting candidates.
+fn project(
+    kb: &KnowledgeBase,
+    permit: &Permit,
+    request: &wire::SearchRequest,
+    library: &wire::Id,
+    job: &PublishedJob,
+    history: Option<&LocalHistory>,
+) -> Result<Projection> {
+    let mut spend = InputSpend::default();
+    let mut revision = None;
+    let mut eligible = Vec::new();
+    let scope = job.scope();
+    if let Some(history) = history
+        && let Some(snapshot) = history.accepted_snapshot(&scope)?
+    {
+        permit.check_library(library).map_err(refused_error)?;
+        revision = Some(wire::Id::new(snapshot.revision().as_str())?);
+        permit
+            .check_path(library, &wire::RelativePath::new(okf::SCHEMA_PATH)?)
+            .map_err(refused_error)?;
+        let schema = snapshot.scope_schema_bounded(spend.remaining(job))?;
+        spend.add(
+            job,
+            0,
+            schema.as_ref().map_or(0, |schema| schema.len() as u64),
+        )?;
+        let id = Uuid::parse_str(snapshot.library_id())?;
+        let workspace = okf::workspace_id(id);
+        let mut paths = BTreeSet::new();
+        for path in snapshot.page_paths()? {
+            let path = wire::RelativePath::new(path)?;
+            if readable(permit, library, &path)? {
+                paths.insert(path.as_str().to_owned());
+            }
+        }
+        let mut holds =
+            snapshot.hidden_conflict_targets(&paths, spend.remaining(job), |objects, bytes| {
+                spend
+                    .add(job, objects, bytes)
+                    .map_err(|_| knowledge_storage::Error::Budget)
+            })?;
+        let now = time::OffsetDateTime::now_utc();
+        for path in &paths {
+            spend.add(job, 1, 0)?;
+            if let Some(body) = snapshot.page_bounded(path, spend.remaining(job))? {
+                spend.add(job, 0, body.len() as u64)?;
+                let Some(page) = path.as_str().strip_prefix("pages/").and_then(|relative| {
+                    okf::inspect_published_page(id, relative, &body, schema.as_deref(), |target| {
+                        paths.contains(&format!("pages/{target}"))
+                    })
+                }) else {
+                    continue;
+                };
+                for subject in &page.conflict_subjects {
+                    if let Some(target) = okf::local_page_reference(subject, &workspace) {
+                        holds.insert(target);
+                    }
+                }
+                if page.eligible(now, request.include_inactive)
+                    && references_readable(permit, library, &workspace, &paths, &page.source_refs)?
+                    && tags_match(request, &page.tags)
+                {
+                    let digest = wire::Digest::new(hex::encode(Sha256::digest(body.as_bytes())))?;
+                    eligible.push(Candidate {
+                        path: wire::RelativePath::new(path.clone())?,
+                        title: page.title,
+                        description: page.description,
+                        tags: page.tags,
+                        digest,
+                        size: body.len() as u64,
+                        body: Some(body),
+                        ungoverned: false,
+                    });
+                }
+            }
+        }
+        eligible.retain(|page| !holds.contains(page.path.as_str()));
+        snapshot.check()?;
+    }
+    let mut raw = Vec::new();
+    if request.include_sources {
+        for bucket in ["raw", "sources"] {
+            add_bucket(
+                kb,
+                permit,
+                request,
+                library,
+                job,
+                &mut spend,
+                bucket,
+                &mut eligible,
+                &mut raw,
+            )?;
+        }
+    }
+    eligible.sort_unstable_by(|a, b| a.path.as_str().cmp(b.path.as_str()));
+    Ok((revision, eligible, raw))
+}
+
+/// Apply the owner's native current path admission without exposing denied paths.
+fn readable(permit: &Permit, library: &wire::Id, path: &wire::RelativePath) -> Result<bool> {
+    match permit.check_path(library, path) {
+        Ok(()) => Ok(true),
+        Err(wire::ErrorCode::NotExposed) => Ok(false),
+        Err(error) => Err(refused_error(error)),
+    }
+}
+
+/// Require local page references to resolve in the admitted published scope.
+/// A local source pointer must be currently accessible. External web citations grant no local access.
+fn references_readable(
+    permit: &Permit,
+    library: &wire::Id,
+    workspace: &str,
+    paths: &BTreeSet<String>,
+    references: &[String],
+) -> Result<bool> {
+    for reference in references {
+        if let Some(target) = okf::local_page_reference(reference, workspace) {
+            if !paths.contains(&target) {
+                return Ok(false);
+            }
+        } else if let Some(source) = reference.strip_prefix("source:") {
+            let id = source.split('@').next().unwrap_or_default();
+            let path = wire::RelativePath::new(format!("sources/{id}.md"))?;
+            if !readable(permit, library, &path)?
+                || permit
+                    .with_root(library, |root| LibraryHost::open_root(root, path.as_str()))
+                    .is_err()
+            {
+                return Ok(false);
+            }
+        } else if reference.starts_with("openkit:") {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Retain the exact required tags under the request's case rule.
+fn tags_match(request: &wire::SearchRequest, tags: &[String]) -> bool {
+    request.required_tags.iter().all(|tag| {
+        tags.iter().any(|value| {
+            if request.case_sensitive {
+                value == tag
+            } else {
+                value.to_lowercase() == tag.to_lowercase()
+            }
+        })
+    })
+}
+
+/// Local raw or source-pointer namespace below an already admitted home.
+struct BucketPolicy<'a> {
+    permit: &'a Permit,
+    library: &'a wire::Id,
+    prefix: wire::RelativePath,
+    outside: Vec<BackendPath>,
+}
+impl LocalReadPolicy for BucketPolicy<'_> {
+    /// Derive current bucket read admission from the same native selection.
+    fn decide(&self) -> ReadDecision {
+        if self.permit.check_path(self.library, &self.prefix).is_err() {
+            return ReadDecision::Deny;
+        }
+        ReadDecision::Admit(CurrentAdmission {
+            library_id: self.library.as_str().into(),
+            mount_id: None,
+            revision: 0,
+            locality: LocalityPremise::OrdinaryLocal,
+            outside_scope: self.outside.clone(),
+        })
+    }
+}
+
+/// Add readable requested originals and pointers through the native listing and verified source owners.
+#[allow(clippy::too_many_arguments)]
+fn add_bucket(
+    kb: &KnowledgeBase,
+    permit: &Permit,
+    request: &wire::SearchRequest,
+    library: &wire::Id,
+    job: &PublishedJob,
+    spend: &mut InputSpend,
+    bucket: &str,
+    candidates: &mut Vec<Candidate>,
+    sources: &mut Vec<NativeSource>,
+) -> Result<()> {
+    let prefix = wire::RelativePath::new(bucket)?;
+    if !readable(permit, library, &prefix)? {
+        return Ok(());
+    }
+    let root = match permit.with_root(library, |root| LibraryHost::open_root(root, bucket)) {
+        Ok(root) => root,
+        Err(wire::ErrorCode::NotFound | wire::ErrorCode::NotExposed) => return Ok(()),
+        Err(error) => return Err(refused_error(error)),
+    };
+    if !root.metadata()?.is_dir()
+        || rustix::fs::statat(&root, CONFIG_FILE, rustix::fs::AtFlags::SYMLINK_NOFOLLOW).is_ok()
+    {
+        return Ok(());
+    }
+    let outside = crate::publication::LocalHistory::exclusions(kb)?
+        .iter()
+        .filter_map(|path| {
+            path.as_str()
+                .strip_prefix(bucket)?
+                .strip_prefix('/')
+                .and_then(|relative| BackendPath::new(relative).ok())
+        })
+        .collect();
+    let mount = LocalMount::from_selected_directory(
+        &kb.root.join(bucket),
+        root,
+        library.as_str(),
+        None,
+        BucketPolicy {
+            permit,
+            library,
+            prefix,
+            outside,
+        },
+    )?;
+    let budget = job.claim.budget();
+    let listing = mount.list(
+        None,
+        Budget {
+            max_files: budget.max_files.saturating_sub(spend.objects),
+            max_bytes: budget.max_bytes.saturating_sub(spend.bytes),
+            max_millis: (job
+                .claim
+                .deadline()
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u64)
+                .max(1),
+            max_memory_bytes: 4 * MIB,
+        },
+    )?;
+    let (entries, progress) = match listing {
+        Enumeration::Complete { entries, progress } => (entries, progress),
+        Enumeration::Partial { stopped, .. } => {
+            let code = match stopped {
+                EnumerationStop::BudgetExhausted => wire::ErrorCode::BudgetExhausted,
+                EnumerationStop::Cancelled => wire::ErrorCode::Cancelled,
+                EnumerationStop::Offline => wire::ErrorCode::Offline,
+                EnumerationStop::Denied => wire::ErrorCode::NotExposed,
+                EnumerationStop::Changed => wire::ErrorCode::Changed,
+                EnumerationStop::Unsupported | EnumerationStop::Unknown => {
+                    wire::ErrorCode::Unsupported
+                }
+            };
+            return Err(refused_error(code).context("explicit source listing was incomplete"));
+        }
+    };
+    spend.add(job, progress.examined, progress.bytes_read)?;
+    for entry in entries {
+        if entry.kind != EntryKind::File {
+            continue;
+        }
+        let path = wire::RelativePath::new(format!("{bucket}/{}", entry.path.as_str()))?;
+        if !readable(permit, library, &path)? {
+            continue;
+        }
+        let read_limit = budget.max_bytes.saturating_sub(spend.bytes) / 2;
+        let scope = permit
+            .fork_processing_scope(
+                &job.claim,
+                job.key(),
+                Reservation {
+                    // The permit owns its base scope as well as the source's version witness.
+                    memory_bytes: 512 * 1024 + path.as_str().len() as u64 * 32,
+                    temporary_bytes: 0,
+                },
+            )
+            .map_err(refused_error)
+            .context("explicit source scope")?;
+        let source = NativeSource::open_claim(
+            library,
+            &path,
+            &scope,
+            Budget {
+                max_files: 1,
+                max_bytes: read_limit,
+                max_millis: (job
+                    .claim
+                    .deadline()
+                    .saturating_duration_since(Instant::now())
+                    .as_millis() as u64)
+                    .max(1),
+                max_memory_bytes: 256 * 1024,
+            },
+            &job.claim,
+            job.key(),
+        )
+        .context("explicit source verification")?;
+        drop(scope);
+        let file = source.file()?;
+        let size = file.metadata()?.len();
+        spend.add(job, 0, size.saturating_mul(2))?;
+        let mut bytes = Vec::new();
+        file.take(size + 1).read_to_end(&mut bytes)?;
+        source.check()?;
+        anyhow::ensure!(
+            hex::encode(Sha256::digest(&bytes)) == source.version().as_str(),
+            "source changed during governed query"
+        );
+        let text = String::from_utf8(bytes).ok();
+        let (title, descriptions, tags, _) = text
+            .as_deref()
+            .map(super::inventory::parse_frontmatter_fields)
+            .unwrap_or_default();
+        if !tags_match(request, &tags) {
+            source
+                .into_query_scope()
+                .rejoin_processing_scope(&job.claim, job.key())
+                .map_err(|_| anyhow::anyhow!("raw source loan rejoin"))?;
+            continue;
+        }
+        candidates.push(Candidate {
+            title: title
+                .unwrap_or_else(|| path.as_str().rsplit('/').next().unwrap_or_default().into()),
+            path,
+            description: descriptions.join("\n"),
+            tags,
+            body: text,
+            digest: wire::Digest::new(source.version().as_str())?,
+            size,
+            ungoverned: true,
+        });
+        sources.push(source);
+    }
+    Ok(())
+}
+
+/// Per-path ranking evidence accumulated across requested keyword/method lists.
+#[derive(Default)]
+struct Match {
+    score: Option<f64>,
+    evidence: Vec<wire::Evidence>,
+}
+
+/// Share the native scorer and scanners. The temporary kernel view contains only eligible bodies.
+fn rank(
+    kb: &KnowledgeBase,
+    permit: &Permit,
+    request: &wire::SearchRequest,
+    library: &wire::Id,
+    revision: Option<wire::Id>,
+    candidates: Vec<Candidate>,
+    job: &PublishedJob,
+) -> Result<wire::SearchGroup> {
+    let mut matches = BTreeMap::<String, Match>::new();
+    let mut lists = Vec::new();
+    let mut limited = false;
+    let mut complete = true;
+    let by_path: BTreeMap<_, _> = candidates
+        .iter()
+        .map(|item| (item.path.as_str(), item))
+        .collect();
+    let payload_search = !request.keywords.is_empty()
+        && request.methods.iter().any(|method| {
+            matches!(
+                method,
+                wire::SearchMethod::Bm25 | wire::SearchMethod::Literal | wire::SearchMethod::Regex
+            )
+        })
+        && candidates.iter().any(|item| item.body.is_some());
+    if payload_search {
+        kernel_matches(
+            kb,
+            permit,
+            request,
+            &candidates,
+            &by_path,
+            job,
+            &mut lists,
+            &mut matches,
+            &mut complete,
+            &mut limited,
+        )?;
+    }
+    if request.keywords.is_empty() {
+        lists.push(metadata_matches(
+            &candidates,
+            None,
+            request.case_sensitive,
+            &mut matches,
+        )?);
+    }
+    for method in request
+        .methods
+        .iter()
+        .copied()
+        .filter(|method| matches!(method, wire::SearchMethod::Files | wire::SearchMethod::Tags))
+    {
+        for keyword in &request.keywords {
+            lists.push(metadata_matches(
+                &candidates,
+                Some((method, keyword)),
+                request.case_sensitive,
+                &mut matches,
+            )?);
+        }
+    }
+    let mut order = if lists.len() > 1 {
+        knowledge_search::fuse_ranks(&lists)
+            .into_iter()
+            .map(|(path, score)| {
+                matches.get_mut(&path).expect("ranked path").score = Some(score as f64);
+                (path, score)
+            })
+            .collect::<Vec<_>>()
+    } else {
+        lists
+            .pop()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|path| (path, 0.0))
+            .collect()
+    };
+    if order.iter().any(|(_, score)| *score != 0.0) {
+        order.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    }
+    let limit = request.limit.get() as usize;
+    limited |= order.len() > limit;
+    let mut files = Vec::new();
+    for (index, (path, _)) in order.into_iter().take(limit).enumerate() {
+        let row = by_path[path.as_str()];
+        let found = matches.remove(&path).expect("ranked evidence");
+        let located = found
+            .evidence
+            .iter()
+            .filter(|item| !matches!(item.locator, wire::Locator::Unlocated))
+            .count();
+        files.push(wire::FileHit {
+            source: row.source(library)?,
+            governance: row
+                .ungoverned
+                .then_some(wire::HitGovernance::UngovernedSource),
+            rank: wire::PositiveInteger::new(index as u64 + 1)?,
+            score: found.score.map(wire::FiniteNumber::new).transpose()?,
+            retained_evidence_count: wire::U64::new(found.evidence.len() as u64),
+            useful_location_count: wire::U64::new(located as u64),
+            evidence: found.evidence,
+        });
+    }
+    let zero = wire::U64::new(0);
+    let count = wire::U64::new(candidates.len() as u64);
+    Ok(wire::SearchGroup {
+        library_id: library.clone(),
+        generation_id: revision,
+        partitioning_id: None,
+        returned_files: wire::UnsignedInteger::new(files.len() as u64)?,
+        files,
+        limit_reached: limited,
+        coverage: wire::Coverage {
+            discovered: count,
+            verified: count,
+            pending_hash: zero,
+            pending_extraction: zero,
+            pending_embedding: zero,
+            stale: zero,
+            unavailable: zero,
+            unsupported: wire::U64::new(
+                candidates.iter().filter(|item| item.body.is_none()).count() as u64,
+            ),
+            failed: zero,
+            excluded: zero,
+            enumeration: if complete {
+                wire::Enumeration::Complete
+            } else {
+                wire::Enumeration::Partial
+            },
+            result_extent: wire::ResultExtent::TopK,
+            stopped_reason: (!complete).then_some("bounded_search".into()),
+        },
+    })
+}
+
+/// Execute BM25 or text scanning on a private kernel generation from the admitted inline bytes.
+#[allow(clippy::too_many_arguments)]
+fn kernel_matches(
+    kb: &KnowledgeBase,
+    permit: &Permit,
+    request: &wire::SearchRequest,
+    candidates: &[Candidate],
+    by_path: &BTreeMap<&str, &Candidate>,
+    job: &PublishedJob,
+    lists: &mut Vec<Vec<String>>,
+    matches: &mut BTreeMap<String, Match>,
+    complete: &mut bool,
+    limited: &mut bool,
+) -> Result<()> {
+    let mut work = Work::split_claim(
+        &job.claim,
+        job.key(),
+        KernelAdapter::publish_requirement(MAX_FRAME)?,
+    )
+    .map_err(|_| refused_error(wire::ErrorCode::BudgetExhausted))?;
+    let scratch = tempfile::tempdir_in(crate::admitted::generated_path()?)?;
+    let result = (|| {
+        let kernel = KernelAdapter::open(&kb.root, scratch.path(), "omni-published-query-v1")?;
+        let view = ScopeView {
+            scope: "published".into(),
+            documents: candidates
+                .iter()
+                .filter(|item| item.body.is_some())
+                .map(Candidate::document)
+                .collect(),
+            unavailable_objects: 0,
+        };
+        if serde_json::to_vec(&view)?.len() as u64 > MAX_FRAME {
+            return Err(refused_error(wire::ErrorCode::BudgetExhausted));
+        }
+        let policy = permit.clone();
+        let claim = job.claim.clone();
+        let library = job.library.clone();
+        let descriptor = job.descriptor.clone();
+        let id = job.id.clone();
+        let control = Control::guarded(
+            job.claim.deadline(),
+            Arc::new(move || {
+                policy.check().is_ok()
+                    && claim
+                        .stop_requested(PublishedJob::job_key(&library, &descriptor, &id))
+                        .is_ok_and(|stop| stop.is_none())
+            }),
+        );
+        kernel.publish(view.clone(), None, &mut work, &control)?;
+        for method in request.methods.iter().copied() {
+            for keyword in &request.keywords {
+                job.check()?;
+                let Some((mode, query)) = kernel_query(method, keyword, request.case_sensitive)
+                else {
+                    continue;
+                };
+                let scanned = kernel.search(
+                    Query {
+                        mode,
+                        query,
+                        scopes: vec![view.clone()],
+                        limit: MAX_OBJECTS as usize,
+                    },
+                    &mut work,
+                    &control.clone().body_scans(),
+                )?;
+                *complete &= scanned.coverage.inventory_complete
+                    && scanned.coverage.representations_complete;
+                *limited |= scanned.coverage.omitted_matches != 0;
+                let mut list = Vec::new();
+                let mut seen = BTreeSet::new();
+                for hit in scanned.hits {
+                    let path = hit.key.id;
+                    let row = by_path[path.as_str()];
+                    let entry = matches.entry(path.clone()).or_default();
+                    if seen.insert(path.clone()) {
+                        list.push(path);
+                        entry.score = hit.score.map(f64::from);
+                    }
+                    if entry.evidence.len() < 8 {
+                        let locator = match hit.locator {
+                            knowledge_retrieval::Locator::Text { start, end, .. } => {
+                                lines(row, start, end)?
+                            }
+                            _ => wire::Locator::Unlocated,
+                        };
+                        entry.evidence.push(wire::Evidence {
+                            method,
+                            keyword: Some(keyword.clone()),
+                            locator,
+                            snippet: hit.snippet.chars().take(500).collect(),
+                            kind: wire::EvidenceKind::VerifiedMatch,
+                            source_digest: Some(row.digest.clone()),
+                            representation_digest: Some(row.digest.clone()),
+                            processor_id: None,
+                            model_space: None,
+                            score: hit
+                                .score
+                                .map(|score| wire::FiniteNumber::new(f64::from(score)))
+                                .transpose()?,
+                        });
+                    }
+                }
+                lists.push(list);
+            }
+        }
+        Ok(())
+    })();
+    scratch.close()?;
+    work.rejoin(&job.claim, job.key())?;
+    result
+}
+
+/// Select the native search mode with the same case semantics as the ordinary Query scanner.
+fn kernel_query(
+    method: wire::SearchMethod,
+    keyword: &str,
+    case_sensitive: bool,
+) -> Option<(Mode, String)> {
+    match method {
+        wire::SearchMethod::Bm25 => Some((Mode::Lexical, keyword.into())),
+        wire::SearchMethod::Literal if case_sensitive => Some((Mode::Exact, keyword.into())),
+        wire::SearchMethod::Literal => {
+            Some((Mode::Regex, format!("(?i:{})", regex::escape(keyword))))
+        }
+        wire::SearchMethod::Regex if case_sensitive => Some((Mode::Regex, keyword.into())),
+        wire::SearchMethod::Regex => Some((Mode::Regex, format!("(?i:{keyword})"))),
+        _ => None,
+    }
+}
+
+/// Translate an inline kernel text span to exact original Markdown or UTF-8 source lines.
+fn lines(row: &Candidate, start: u64, end: u64) -> Result<wire::Locator> {
+    let text = row.body.as_deref().unwrap_or_default().as_bytes();
+    if start > end || end > text.len() as u64 {
+        return Ok(wire::Locator::Unlocated);
+    }
+    let line = |at| {
+        1 + text[..at as usize]
+            .iter()
+            .filter(|byte| **byte == b'\n')
+            .count() as u64
+    };
+    Ok(wire::Locator::OriginalLines {
+        start_line: wire::PositiveInteger::new(line(start))?,
+        end_line: wire::PositiveInteger::new(line(end.saturating_sub(1).max(start)))?,
+        start_byte: Some(wire::U64::new(start)),
+        end_byte: Some(wire::U64::new(end)),
+    })
+}
+
+/// Match visible filename/description or exact tags using the request's case semantics.
+fn metadata_matches(
+    candidates: &[Candidate],
+    method: Option<(wire::SearchMethod, &String)>,
+    case_sensitive: bool,
+    matches: &mut BTreeMap<String, Match>,
+) -> Result<Vec<String>> {
+    let mut paths = Vec::new();
+    for row in candidates {
+        let visible = method.is_none_or(|(method, keyword)| {
+            let same = |text: &str| {
+                if case_sensitive {
+                    text == keyword
+                } else {
+                    text.to_lowercase() == keyword.to_lowercase()
+                }
+            };
+            let contains = |text: &str| {
+                if case_sensitive {
+                    text.contains(keyword)
+                } else {
+                    text.to_lowercase().contains(&keyword.to_lowercase())
+                }
+            };
+            if method == wire::SearchMethod::Tags {
+                row.tags.iter().any(|tag| same(tag))
+            } else {
+                contains(row.path.as_str()) || contains(&row.title) || contains(&row.description)
+            }
+        });
+        if !visible {
+            continue;
+        }
+        let path = row.path.as_str().to_owned();
+        let entry = matches.entry(path.clone()).or_default();
+        if entry.evidence.len() < 8 {
+            entry.evidence.push(wire::Evidence {
+                method: method.map_or(wire::SearchMethod::Files, |(method, _)| method),
+                keyword: method.map(|(_, keyword)| keyword.clone()),
+                locator: wire::Locator::Unlocated,
+                snippet: row.description.chars().take(500).collect(),
+                kind: wire::EvidenceKind::MetadataObservation,
+                source_digest: Some(row.digest.clone()),
+                representation_digest: None,
+                processor_id: None,
+                model_space: None,
+                score: None,
+            });
+        }
+        paths.push(path);
+    }
+    Ok(paths)
+}

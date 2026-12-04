@@ -36,7 +36,7 @@ printf '%s\n' '---' 'tags: [research]' '---' '# Hello' 'Hello knowledge library.
 "$OMNI_BIN" --root "$OMNI_LIBRARY" search "document phrase" --mode literal --tag research --canonical --json
 ```
 
-Foreground search refreshes the native corpus from current files.
+Foreground search in an ordinary library refreshes the native corpus from current files.
 Canonical JSON includes library identity, coverage, and source evidence; omit `--canonical` for the retained result-array format.
 Repeated `--tag` filters require every complete tag, ignoring case unless `--case-sensitive` is set.
 Markdown front-matter tags and `add --tag` both reach these filters.
@@ -143,6 +143,16 @@ Pass the response's `base`, `candidate`, and `diff_digest` to `omni --root LIBRA
 The curator confirms the displayed patch in the controlling terminal.
 Keep the same integration ID and exact tuple when retrying a publication.
 The saved result includes the commit ID and whether the current home still matches that publication.
+
+## Search published pages
+
+For a governed library, `omni search` uses the accepted page and scope-schema bytes.
+Live edits become searchable through curator publication.
+Use `--include-inactive` to inspect readable pages outside the active lifecycle.
+Use `--include-sources` to include readable raw originals and source pointers with the `ungoverned_source` label.
+Current access restrictions apply to either option.
+The governed search host selects one published library per request.
+It examines up to 1,000 entries and 8 MiB of input under a 4 MiB lexical projection limit.
 
 ## Known Limits And Open Items
 

@@ -1,6 +1,8 @@
 //! Public conformance checks for the portable OKF profile and local schema.
 
-use knowledge_storage::okf::{Check, Conformance, Diagnostic, Report, validate, workspace_id};
+use knowledge_storage::okf::{
+    Check, Conformance, Diagnostic, Report, inspect_published_page, validate, workspace_id,
+};
 use uuid::Uuid;
 
 const LIBRARY: Uuid = Uuid::from_u128(0x3615329f_98aa_4041_a10f_aa26532ce75d);
@@ -94,6 +96,30 @@ fn authoring_requirements_are_explicit_and_existing_values_remain_unknown() {
     );
     assert_eq!(authoring.conformance, Conformance::ScopeSchemaValid);
     assert_eq!(authoring.fired_event, Some(true));
+}
+
+/// Existing pages remain readable until their clock or published event deadline takes effect.
+#[test]
+fn published_eligibility_uses_the_selected_event_state_and_exact_expiry_boundary() {
+    use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+    let text = page(
+        "Rule",
+        "applies_to: [build]\nstale_after: 2026-12-05T00:00+11:00\nvalid_until_event: 'tag:v0.2.0'\n",
+        "# Rule\n",
+    );
+    let before = OffsetDateTime::parse("2026-12-04T12:59:59Z", &Rfc3339).unwrap();
+    let expiry = OffsetDateTime::parse("2026-12-04T13:00:00Z", &Rfc3339).unwrap();
+    let pending_schema = SCHEMA.replace("['tag:v0.2.0']", "[]");
+    let pending =
+        inspect_published_page(LIBRARY, "rule.md", &text, Some(&pending_schema), |_| false)
+            .unwrap();
+    assert!(pending.eligible(before, false));
+    assert!(!pending.eligible(expiry, false));
+    assert!(pending.eligible(expiry, true));
+    let fired = inspect_published_page(LIBRARY, "rule.md", &text, Some(SCHEMA), |_| false).unwrap();
+    assert!(!fired.eligible(before, false));
+    assert!(fired.eligible(before, true));
 }
 
 /// Profile, domain and schema diagnostics identify the governing field.
