@@ -101,7 +101,7 @@ pub fn serve(default_root: &Path) -> Result<()> {
                 }
                 let host = native.as_ref().expect("actual native query host");
                 let tags = tags(arguments)?;
-                let command = legacy_request(
+                let mut command = legacy_request(
                     host,
                     arguments["query"].as_str().unwrap_or(""),
                     arguments["mode"].as_str().unwrap_or("bm25"),
@@ -110,6 +110,11 @@ pub fn serve(default_root: &Path) -> Result<()> {
                     false,
                     arguments["image"].is_string(),
                 )?;
+                if let omni_service::Command::Query { query } = &mut command.command {
+                    query.include_sources = arguments["include_sources"].as_bool().unwrap_or(false);
+                    query.include_inactive =
+                        arguments["include_inactive"].as_bool().unwrap_or(false);
+                }
                 Ok(command)
             })();
             match attempted {
@@ -242,7 +247,7 @@ fn dispatch(request: &Value, default_root: &Path) -> Result<Value> {
 fn tools() -> Vec<Value> {
     let root = json!({"type":"string","description":"Library path; defaults to process --root"});
     vec![
-        json!({"name":"search","description":"Search indexed evidence by BM25, regex, exact tags, or local multimodal vectors.","inputSchema":{"type":"object","properties":{"root":root,"query":{"type":"string"},"mode":{"type":"string","enum":["bm25","grep","semantic","hybrid","files"]},"tags":{"type":"array","items":{"type":"string"}},"limit":{"type":"integer","minimum":1,"maximum":10000},"image":{"type":"string"}},"required":["query"]}}),
+        json!({"name":"search","description":"Search indexed evidence by BM25, regex, exact tags, or local multimodal vectors.","inputSchema":{"type":"object","properties":{"root":root,"query":{"type":"string"},"mode":{"type":"string","enum":["bm25","grep","semantic","hybrid","files"]},"tags":{"type":"array","items":{"type":"string"}},"limit":{"type":"integer","minimum":1,"maximum":10000},"image":{"type":"string"},"include_sources":{"type":"boolean"},"include_inactive":{"type":"boolean"}},"required":["query"]}}),
         json!({"name":"index","description":"Reconcile owned files; optional embeddings require an already running local provider.","inputSchema":{"type":"object","properties":{"root":root,"embeddings":{"type":"boolean"},"force":{"type":"boolean"}}}}),
         json!({"name":"list","description":"List indexed file metadata, including unsupported binary assets.","inputSchema":{"type":"object","properties":{"root":root}}}),
         json!({"name":"status","description":"Report published index coverage and warnings.","inputSchema":{"type":"object","properties":{"root":root}}}),

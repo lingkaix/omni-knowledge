@@ -24,6 +24,7 @@ use crate::{
     KnowledgeBase, admitted,
     native_service::{
         IncompleteInventory, NativeJobPlan, NativeQueryLibraryInput, NativeTupleRead,
+        governed_query,
     },
 };
 use anyhow::{Context, Result, bail};
@@ -132,6 +133,7 @@ pub struct NativeQueryHost {
     libraries: Vec<KnowledgeBase>,
     owner: Owner,
     session: Session,
+    governed: Vec<bool>,
 }
 impl NativeQueryHost {
     /// Select the actual local homes, activate their native corpus, then install agent policy.
@@ -144,21 +146,28 @@ impl NativeQueryHost {
         let (_, owner) = NativeAuthority::new();
         let mut services = Vec::new();
         let mut selections = Vec::new();
+        let mut governed = Vec::new();
         for library in &libraries {
+            let selected = crate::publication::LocalHistory::governs(library)?;
+            let mut local = policy(selected && read_only);
+            if selected {
+                local.excluded_paths = crate::publication::LocalHistory::exclusions(library)?;
+            }
             let (service, selection) =
-                NativeLibraryService::ordinary_local_owned(library.clone(), policy(false), &owner)?;
-            let session = service
-                .connect_selected(&selection, TransportFacts::OwnerStdio)
-                .map_err(refusal)?;
-            let deadline = refresh_deadline(LEGACY_MAX_MILLIS)?;
-            run_refresh(&service, &owner, &session, deadline, true)?;
+                NativeLibraryService::ordinary_local_owned(library.clone(), local, &owner)?;
+            if !selected {
+                let session = service
+                    .connect_selected(&selection, TransportFacts::OwnerStdio)
+                    .map_err(refusal)?;
+                let deadline = refresh_deadline(LEGACY_MAX_MILLIS)?;
+                run_refresh(&service, &owner, &session, deadline, true)?;
+                owner
+                    .set_policy(&selection, policy(read_only))
+                    .map_err(refusal)?;
+            }
+            governed.push(selected);
             services.push(service);
             selections.push(selection);
-        }
-        for selection in &selections {
-            owner
-                .set_policy(selection, policy(read_only))
-                .map_err(refusal)?;
         }
         let session = owner
             .authority()
@@ -169,6 +178,7 @@ impl NativeQueryHost {
             libraries,
             owner,
             session,
+            governed,
         })
     }
     /// Actual selected library IDs, for request construction and labelled results only.
@@ -333,6 +343,95 @@ impl NativeQueryHost {
             .iter()
             .filter(|s| search.library_ids.contains(s.library_id()))
             .collect();
+        let governed = self
+            .services
+            .iter()
+            .zip(&self.governed)
+            .any(|(service, governed)| {
+                *governed && search.library_ids.contains(service.library_id())
+            });
+        if governed {
+            let result = (|| {
+                if metadata_path.is_some() || selected.len() != 1 || search.library_ids.len() != 1 {
+                    return Err(refusal(wire::ErrorCode::Unsupported));
+                }
+                if search.methods.contains(&wire::SearchMethod::Semantic) {
+                    return Err(FaceRefusal(
+                        wire::ErrorCode::ProviderUnavailable,
+                        Some(wire::SearchMethod::Semantic),
+                    )
+                    .into());
+                }
+                let service = selected[0];
+                let kb = self
+                    .libraries
+                    .iter()
+                    .find(|library| {
+                        library.config.library_id.as_deref() == Some(service.library_id().as_str())
+                    })
+                    .context(FaceRefusal(wire::ErrorCode::NotExposed, None))?;
+                let permit = service
+                    .native_scope(&self.session, &request.command, None)
+                    .map_err(refusal)?;
+                governed_query::execute(kb, permit, search, service.library_id())
+            })();
+            return match result {
+                Ok(mut view) => {
+                    let search = match view.checked() {
+                        Ok(search) => search,
+                        Err(error) => {
+                            return deliver(&mut NativeQueryReply::error(
+                                request.request_id.clone(),
+                                &error,
+                                transport,
+                            ));
+                        }
+                    };
+                    let encoded = match wire::encode_response(&wire::Response {
+                        wire_version: 1,
+                        request_id: request.request_id.clone(),
+                        result: wire::Result::Search {
+                            search: Box::new(search.clone()),
+                        },
+                    }) {
+                        Ok(encoded) => encoded,
+                        Err(error) => {
+                            let code = if error == wire::CodecError::FrameTooLarge {
+                                wire::ErrorCode::BudgetExhausted
+                            } else {
+                                wire::ErrorCode::Internal
+                            };
+                            let error = refusal(code).context(error);
+                            return deliver(&mut NativeQueryReply::error(
+                                request.request_id.clone(),
+                                &error,
+                                transport,
+                            ));
+                        }
+                    };
+                    let result = deliver(&mut NativeQueryReply {
+                        request_id: request.request_id.clone(),
+                        content: ReplyContent::Search {
+                            controller: &view,
+                            encoded: &encoded,
+                        },
+                        libraries: &self.libraries,
+                        read_context: None,
+                        _transport: transport,
+                    });
+                    if result.is_ok() {
+                        view.delivered();
+                    }
+                    result
+                }
+                Err(error) if error.is::<OwnedClaim>() => Err(error),
+                Err(error) => deliver(&mut NativeQueryReply::error(
+                    request.request_id.clone(),
+                    &error,
+                    transport,
+                )),
+            };
+        }
         let setup = (|| {
             anyhow::ensure!(
                 selected.len() == search.library_ids.len(),
@@ -460,7 +559,7 @@ impl NativeQueryHost {
         if claim.job() != submitted.job {
             account.queue().cancel(submitted.job, query.key())?;
             account.queue().retire(submitted.job, query.key())?;
-            return Err(OwnedClaim(Some(Arc::new(claim))).into());
+            return Err(retain_unexpected_claim(claim));
         }
         let claim = Arc::new(claim);
         let started = if let Some(path) = metadata_path {
@@ -496,8 +595,8 @@ impl NativeQueryHost {
                 Ok(encoded) => deliver(&mut NativeQueryReply {
                     request_id: request.request_id.clone(),
                     content: ReplyContent::Search {
-                        controller: &mut controller,
-                        encoded,
+                        controller: &controller,
+                        encoded: &encoded,
                     },
                     libraries: &self.libraries,
                     read_context: Some((self, &request.command)),
@@ -554,6 +653,11 @@ impl Drop for OwnedController {
     }
 }
 struct OwnedClaim(Option<Arc<Claim>>);
+
+/// Keep an unexpected native queue claim attached to the owning terminal error.
+pub(crate) fn retain_unexpected_claim(claim: Claim) -> anyhow::Error {
+    OwnedClaim(Some(Arc::new(claim))).into()
+}
 impl std::fmt::Debug for OwnedClaim {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("OwnedClaim")
@@ -732,10 +836,26 @@ fn run_refresh(
     failure.map_or(Ok(()), Err)
 }
 
+/// A borrowed search result whose actual input owners recheck delivery.
+trait SearchDelivery {
+    /// Return the response only while its live scope and retained evidence remain current.
+    fn search_result(&self) -> Result<&wire::SearchResult>;
+}
+impl SearchDelivery for NativeQueryController {
+    fn search_result(&self) -> Result<&wire::SearchResult> {
+        NativeQueryController::search_result(self)
+    }
+}
+impl SearchDelivery for governed_query::PublishedDelivery {
+    fn search_result(&self) -> Result<&wire::SearchResult> {
+        self.checked()
+    }
+}
+
 enum ReplyContent<'a> {
     Search {
-        controller: &'a mut NativeQueryController,
-        encoded: EncodedResponse,
+        controller: &'a dyn SearchDelivery,
+        encoded: &'a [u8],
     },
     Error {
         cause: &'a anyhow::Error,
@@ -847,7 +967,10 @@ impl<'a> NativeQueryReply<'a> {
                 if error.is::<crate::admitted::UnsettledProcessing>() {
                     return Err(error);
                 }
-                let mut checked = Checked { output, controller };
+                let mut checked = Checked {
+                    output,
+                    controller: *controller,
+                };
                 serde_json::to_writer(
                     &mut checked,
                     &serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":format!("{error:#}")}],"isError":true}}),
@@ -870,7 +993,10 @@ impl<'a> NativeQueryReply<'a> {
         }
         let delivered: Result<()> = (|| {
             native.check().context("preview source after extraction")?;
-            let mut checked = Checked { output, controller };
+            let mut checked = Checked {
+                output,
+                controller: *controller,
+            };
             checked.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":")?;
             serde_json::to_writer(&mut checked, id)?;
             checked.write_all(b",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"")?;
@@ -911,7 +1037,10 @@ impl<'a> NativeQueryReply<'a> {
                 controller,
                 encoded,
             } => {
-                let mut checked = Checked { output, controller };
+                let mut checked = Checked {
+                    output,
+                    controller: *controller,
+                };
                 checked.write_all(encoded)?;
                 checked.flush()?;
             }
@@ -940,7 +1069,7 @@ impl<'a> NativeQueryReply<'a> {
                 controller,
                 encoded,
             } => {
-                write_checked(output, controller, |checked| {
+                write_checked(output, *controller, |checked| {
                     checked.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":")?;
                     serde_json::to_writer(&mut *checked, id)?;
                     checked.write_all(b",\"result\":{\"content\":[{\"type\":\"text\",\"text\":")?;
@@ -990,7 +1119,7 @@ impl<'a> NativeQueryReply<'a> {
             return self.write_wire(output);
         };
         let result = controller.search_result()?;
-        write_checked(output, controller, |checked| {
+        write_checked(output, *controller, |checked| {
             serde_json::to_writer(checked, result)?;
             Ok(())
         })
@@ -1001,7 +1130,7 @@ impl<'a> NativeQueryReply<'a> {
             return self.write_wire(output);
         };
         let result = controller.search_result()?;
-        write_checked(output, controller, |checked| {
+        write_checked(output, *controller, |checked| {
             for group in &result.groups {
                 for hit in &group.files {
                     writeln!(
@@ -1011,6 +1140,9 @@ impl<'a> NativeQueryReply<'a> {
                         hit.source.path.as_str(),
                         hit.score.map_or(0.0, |score| score.get())
                     )?;
+                    if hit.governance == Some(wire::HitGovernance::UngovernedSource) {
+                        writeln!(checked, "  ungoverned_source")?;
+                    }
                     if let Some(evidence) = hit.evidence.first() {
                         writeln!(checked, "  {}", evidence.snippet)?;
                     }
@@ -1025,7 +1157,7 @@ impl<'a> NativeQueryReply<'a> {
             return self.write_wire(output);
         };
         let result = controller.search_result()?;
-        write_checked(output, controller, |checked| {
+        write_checked(output, *controller, |checked| {
             serde_json::to_writer(
                 checked,
                 &LegacyHits {
@@ -1101,7 +1233,7 @@ pub fn error_response(
 /// Buffers serializer fragments above the live delivery checks within the prepaid transport window.
 fn write_checked<W: Write>(
     output: &mut W,
-    controller: &NativeQueryController,
+    controller: &dyn SearchDelivery,
     encode: impl FnOnce(&mut io::BufWriter<Checked<'_, W>>) -> Result<()>,
 ) -> Result<()> {
     let mut staged = io::BufWriter::with_capacity(16 * 1024, Checked { output, controller });
@@ -1114,7 +1246,7 @@ fn write_checked<W: Write>(
 /// Checks current source ownership and versions before each output chunk.
 struct Checked<'a, W> {
     output: &'a mut W,
-    controller: &'a NativeQueryController,
+    controller: &'a dyn SearchDelivery,
 }
 impl<W: Write> Write for Checked<'_, W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -1217,6 +1349,7 @@ impl Serialize for LegacyHits<'_> {
                 seq.serialize_element(&LegacyHit {
                     root: root.map(|root| root.as_path()),
                     path: hit.source.path.as_str(),
+                    governance: hit.governance,
                     title: &hit.source.title,
                     tags: &hit.source.tags,
                     score: hit.score.map_or(0.0, |score| score.get()),
@@ -1236,6 +1369,8 @@ impl Serialize for LegacyHits<'_> {
 struct LegacyHit<'a> {
     root: Option<&'a std::path::Path>,
     path: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    governance: Option<wire::HitGovernance>,
     title: &'a str,
     tags: &'a [String],
     score: f64,

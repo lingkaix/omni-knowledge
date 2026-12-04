@@ -83,6 +83,8 @@ pub fn search_request() -> SearchRequest {
             omni_service::SearchMethod::Literal,
         ],
         required_tags: vec!["syn-tag".to_owned()],
+        include_sources: false,
+        include_inactive: false,
         case_sensitive: false,
         limit: uns(10),
         budget: budget(),

@@ -1,6 +1,8 @@
 //! Public conformance checks for the portable OKF profile and local schema.
 
-use knowledge_storage::okf::{Check, Conformance, Diagnostic, Report, validate, workspace_id};
+use knowledge_storage::okf::{
+    Check, Conformance, Diagnostic, Report, inspect_published_page, validate, workspace_id,
+};
 use uuid::Uuid;
 
 const LIBRARY: Uuid = Uuid::from_u128(0x3615329f_98aa_4041_a10f_aa26532ce75d);
@@ -94,6 +96,30 @@ fn authoring_requirements_are_explicit_and_existing_values_remain_unknown() {
     );
     assert_eq!(authoring.conformance, Conformance::ScopeSchemaValid);
     assert_eq!(authoring.fired_event, Some(true));
+}
+
+/// Existing pages remain readable until their clock or published event deadline takes effect.
+#[test]
+fn published_eligibility_uses_the_selected_event_state_and_exact_expiry_boundary() {
+    use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+    let text = page(
+        "Rule",
+        "applies_to: [build]\nstale_after: 2026-12-05T00:00+11:00\nvalid_until_event: 'tag:v0.2.0'\n",
+        "# Rule\n",
+    );
+    let before = OffsetDateTime::parse("2026-12-04T12:59:59Z", &Rfc3339).unwrap();
+    let expiry = OffsetDateTime::parse("2026-12-04T13:00:00Z", &Rfc3339).unwrap();
+    let pending_schema = SCHEMA.replace("['tag:v0.2.0']", "[]");
+    let pending =
+        inspect_published_page(LIBRARY, "rule.md", &text, Some(&pending_schema), |_| false)
+            .unwrap();
+    assert!(pending.eligible(before, false));
+    assert!(!pending.eligible(expiry, false));
+    assert!(pending.eligible(expiry, true));
+    let fired = inspect_published_page(LIBRARY, "rule.md", &text, Some(SCHEMA), |_| false).unwrap();
+    assert!(!fired.eligible(before, false));
+    assert!(fired.eligible(before, true));
 }
 
 /// Profile, domain and schema diagnostics identify the governing field.
@@ -465,4 +491,130 @@ fn yaml_checks_reject_duplicate_keys_and_bound_alias_expansion() {
         |_| false,
     );
     error(&report, "okf.frontmatter_not_mapping", "scope_schema");
+}
+
+/// Lifecycle inspection retains the sensitivity, review and conflict gates and shares freshness policy.
+#[test]
+fn published_page_governance_predicates_are_independent() {
+    let base = page("Rule", "applies_to: [build]\n", "# Governed\n");
+    let restricted_schema = SCHEMA.replace(
+        "allowed_sensitivities: [normal]",
+        "allowed_sensitivities: [restricted]",
+    );
+    let now = time::OffsetDateTime::UNIX_EPOCH;
+    for (field, old, value, default, inactive) in [
+        ("sensitivity", "normal", "public", true, true),
+        ("sensitivity", "normal", "internal", true, true),
+        ("sensitivity", "normal", "restricted", false, false),
+        ("sensitivity", "normal", "confidential", false, false),
+        ("review_state", "user-authored", "accepted", true, true),
+        (
+            "review_state",
+            "user-authored",
+            "needs-review",
+            false,
+            false,
+        ),
+        ("review_state", "user-authored", "unreviewed", false, false),
+        ("review_state", "user-authored", "delegated", false, false),
+        ("review_state", "user-authored", "rejected", false, false),
+        ("review_state", "user-authored", "deferred", false, false),
+        ("freshness", "current", "stale", false, true),
+        ("freshness", "current", "expired", false, true),
+        ("openkit_status", "active", "draft", false, true),
+        ("openkit_status", "active", "archived", false, true),
+        ("openkit_status", "active", "superseded", false, true),
+        ("openkit_status", "active", "invalid", false, true),
+        ("openkit_status", "active", "deleted", false, true),
+    ] {
+        let new_state = if field == "openkit_status" {
+            let status = if value == "draft" {
+                "draft"
+            } else {
+                "deprecated"
+            };
+            format!("{field}: {value}\nstatus: {status}\n")
+        } else {
+            format!("{field}: {value}\n")
+        };
+        let input = base.replace(&format!("{field}: {old}\n"), &new_state);
+        let schema = (value == "restricted").then_some(restricted_schema.as_str());
+        let published = inspect_published_page(LIBRARY, "rule.md", &input, schema, |_| false)
+            .unwrap_or_else(|| panic!("{field} {value} did not conform"));
+        assert_eq!(published.eligible(now, false), default, "{field} {value}");
+        assert_eq!(published.eligible(now, true), inactive, "{field} {value}");
+    }
+    let reference = format!(
+        "openkit:page/workspace/{}/kb_018fd2fb-90e5-7000-8000-000000000001/target",
+        workspace_id(LIBRARY)
+    );
+    let observation = page(
+        "Observation",
+        &format!("conflict_status: unresolved\nsubject_refs: ['{reference}']\n"),
+        "# Conflict\n",
+    );
+    let no_conflict = observation.replace("unresolved", "resolved");
+    let resolved =
+        inspect_published_page(LIBRARY, "observation.md", &no_conflict, None, |_| false).unwrap();
+    assert!(resolved.eligible(now, false));
+    assert!(resolved.conflict_subjects.is_empty());
+    for status in ["active", "draft", "archived"] {
+        let standard = match status {
+            "active" => "stable",
+            "draft" => "draft",
+            _ => "deprecated",
+        };
+        let input = observation.replace(
+            "openkit_status: active",
+            &format!("openkit_status: {status}\nstatus: {standard}"),
+        );
+        let published =
+            inspect_published_page(LIBRARY, "observation.md", &input, None, |_| false).unwrap();
+        assert!(!published.eligible(now, false));
+        assert!(!published.eligible(now, true));
+        if status == "archived" {
+            assert!(published.conflict_subjects.is_empty());
+        } else {
+            assert_eq!(published.conflict_subjects, [reference.as_str()]);
+        }
+    }
+    let claim = page(
+        "Claim",
+        "confidence: 0.5\nconflict_status: unresolved\n",
+        "# Claim\n",
+    );
+    let claim = inspect_published_page(LIBRARY, "claim.md", &claim, None, |_| false).unwrap();
+    assert!(!claim.eligible(now, true));
+    assert!(claim.conflict_subjects.is_empty());
+}
+
+/// The governed resolver keeps canonical identity and the optional digest as separate facts.
+#[test]
+fn published_reference_resolution_retains_canonical_pins() {
+    use knowledge_storage::okf::{page_reference, registered_source_reference};
+    let workspace = workspace_id(LIBRARY);
+    let link = format!(
+        "openkit:page/workspace/{workspace}/kb_018fd2fb-90e5-7000-8000-000000000001/nested/a%20page"
+    );
+    let pin = "a".repeat(64);
+    let authored = format!("{link}@sha256:{pin}");
+    let reference = page_reference(&authored, &workspace).unwrap();
+    assert_eq!(reference.path, "pages/nested/a page.md");
+    assert_eq!(reference.pin, Some(pin.as_str()));
+    assert!(reference.matches_digest(&pin));
+    assert!(!reference.matches_digest(&"b".repeat(64)));
+    assert!(page_reference(&link, &workspace).unwrap().pin.is_none());
+    assert!(page_reference(&authored, &workspace_id(Uuid::nil())).is_none());
+    assert!(page_reference(&format!("{link}@sha256:bad"), &workspace).is_none());
+
+    let source = "ks_018fd2fb-90e5-7000-8000-000000000001";
+    assert_eq!(
+        registered_source_reference(&format!("source:{source}")),
+        Some((source, None))
+    );
+    assert_eq!(
+        registered_source_reference(&format!("source:{source}@sha256:{pin}")),
+        Some((source, Some(pin.as_str())))
+    );
+    assert!(registered_source_reference(&format!("source:{source}@sha256:bad")).is_none());
 }

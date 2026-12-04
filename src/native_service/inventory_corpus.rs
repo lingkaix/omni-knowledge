@@ -1461,7 +1461,7 @@ fn push_distinct(values: &mut Vec<String>, value: &str) {
         values.push(value.to_owned());
     }
 }
-pub(super) fn parse_frontmatter_fields(
+pub(in crate::native_service) fn parse_frontmatter_fields(
     text: &str,
 ) -> (Option<String>, Vec<String>, Vec<String>, bool) {
     let (fm, _) = crate::extract::markdown_frontmatter(text);

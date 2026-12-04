@@ -3,6 +3,7 @@
 mod corpus;
 use super::*;
 use crate::native_service::source::{refused_error, selected_context};
+pub(in crate::native_service) use corpus::parse_frontmatter_fields;
 pub use corpus::{
     EncodedResponse, NativeBm25Run, NativeCorpusCoverage, NativeCorpusDraft, NativeCorpusError,
     NativeCorpusProgress, NativeCorpusRetirement, NativeMetadataRun, NativePartitionResult,

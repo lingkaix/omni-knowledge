@@ -6,7 +6,6 @@ mod job;
 mod tests;
 use super::source::refused_error;
 use super::*;
-pub(super) use job::RefreshCause;
 pub use job::{
     EncodedResponse, NativeBm25Run, NativeCorpusCoverage, NativeCorpusDraft, NativeCorpusError,
     NativeCorpusProgress, NativeCorpusRetirement, NativeMetadataRun, NativePartitionResult,
@@ -17,6 +16,7 @@ pub use job::{
     NativeRefreshJob, NativeRefreshScopeError, NativeScanOccurrence, NativeScanRun,
     NativeSemanticRun, NativeTupleQuery, NativeTupleRead, NativeWholeSemanticRun,
 };
+pub(super) use job::{RefreshCause, parse_frontmatter_fields};
 use knowledge_core::{
     admission::Holding,
     backend::{Availability, Budget},

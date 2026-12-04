@@ -58,6 +58,8 @@ Use disposable roots, fake secret markers, dynamic ports, deterministic inputs, 
 
 ## Choose A Proof Boundary
 
+Keep repeatable Omni acceptance checks in committed test targets.
+
 | Boundary | What it proves | Omni application |
 | --- | --- | --- |
 | Static and repository | Formatting, lint, structure, links, and contract consistency. | Cargo formatting and lint; documentation checks. |

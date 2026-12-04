@@ -197,3 +197,11 @@ An expired preselection draft keeps the previous selector and retains its native
 If the selector is already durable, an expiry in old-generation retirement preserves the completed refresh.
 Foreground refresh claims only its own fresh job and collects its draft before settling and retiring the job and its receipts for every outcome.
 These ports do not assert automatic CLI/MCP routing, installed artifact acceptance, external host publication or native macOS execution.
+
+
+## Governed read dependencies
+
+`governed_query` requires an accepted Storage snapshot before ranking.
+It resolves page evidence against admitted, conforming bytes from that revision.
+Registered Source evidence uses the current local pointer digest and the native permit for the raw original.
+The permit retains the source descriptors through delivery.

@@ -28,12 +28,12 @@ static SERIAL: Mutex<()> = Mutex::new(());
 static CACHE: OnceLock<tempfile::TempDir> = OnceLock::new();
 /// Fresh current native fixture owner; no manifest/wire data is interpreted as permission.
 #[derive(Clone)]
-struct Policy(Arc<AtomicU64>);
+struct Policy(Arc<AtomicU64>, String);
 impl WritePolicy for Policy {
     /// Return the explicitly admitted fixture root context with a live revision.
     fn current(&self) -> Result<WriteContext, Error> {
         Ok(WriteContext {
-            library_id: "lib".into(),
+            library_id: self.1.clone(),
             revision: self.0.load(Ordering::Acquire),
             text_root: "pages".into(),
             writable: true,
@@ -115,6 +115,10 @@ struct Fixture {
 impl Fixture {
     /// Bind actual disposable files, reserve before hashing and claim through the one process account.
     fn new() -> Self {
+        Self::with_library_id("lib")
+    }
+    /// Provide the UUID-backed library identity required by the published OKF profile.
+    fn with_library_id(library_id: &str) -> Self {
         let serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         let cache = CACHE.get_or_init(|| {
             let t = tempfile::tempdir().unwrap();
@@ -144,6 +148,15 @@ impl Fixture {
             .unwrap();
         fs::create_dir(parent.path().join("home")).unwrap();
         fs::write(parent.path().join("home/omni-knowledge.json"),b"{\"version\":2,\"library_id\":\"lib\",\"name\":\"fixture\",\"text_root\":\"pages\",\"mounts\":[],\"convention_version\":\"0.2\",\"exposure\":{\"mode\":\"off\",\"sensitive\":false,\"excluded_paths\":[],\"transports\":[]}}").unwrap();
+        if library_id != "lib" {
+            let marker = parent.path().join("home/omni-knowledge.json");
+            let original = fs::read_to_string(&marker).unwrap();
+            fs::write(
+                marker,
+                original.replace("\"lib\"", &format!("\"{library_id}\"")),
+            )
+            .unwrap();
+        }
         let mut pre = match account
             .reserve(
                 Reservation {
@@ -169,7 +182,7 @@ impl Fixture {
         let context = parent.path().to_str().unwrap();
         let key = Key {
             context,
-            library: "lib",
+            library: library_id,
             mount: None,
             source: "omni-knowledge.json",
             version: &version,
@@ -207,14 +220,14 @@ impl Fixture {
             recipe,
             account,
             claim,
-            policy: Policy(Arc::new(AtomicU64::new(0))),
+            policy: Policy(Arc::new(AtomicU64::new(0)), library_id.into()),
         }
     }
     /// Borrow exact existing key facts without a new digest/permission constructor.
     fn key(&self) -> Key<'_> {
         Key {
             context: self.parent.path().to_str().unwrap(),
-            library: "lib",
+            library: &self.policy.1,
             mount: None,
             source: "omni-knowledge.json",
             version: &self.version,
@@ -236,7 +249,13 @@ impl Fixture {
     }
     /// Open the real selected store without any fake filesystem implementation.
     fn store(&self) -> Store<Policy> {
-        Store::open(&self.home(), "lib", "writer-a", self.policy.clone()).unwrap()
+        Store::open(
+            &self.home(),
+            &self.policy.1,
+            "writer-a",
+            self.policy.clone(),
+        )
+        .unwrap()
     }
     /// Create a real external bare repository under explicit unsigned fixture context.
     fn history(&self) -> History {
@@ -1198,13 +1217,24 @@ fn accepted_snapshot_pins_published_pages_paths_and_scope_schema() {
     .unwrap();
 
     assert_eq!(
-        snapshot.page("pages/a.md").unwrap().as_deref(),
+        snapshot
+            .page_bounded("pages/a.md", APPROVED_PAGE.len() as u64)
+            .unwrap()
+            .as_deref(),
         Some(APPROVED_PAGE)
     );
     assert_eq!(
-        snapshot.scope_schema().unwrap().as_deref(),
+        snapshot.page_bounded("pages/a.md", APPROVED_PAGE.len() as u64 - 1),
+        Err(Error::Budget)
+    );
+    assert_eq!(
+        snapshot
+            .scope_schema_bounded(APPROVED_SCHEMA.len() as u64)
+            .unwrap()
+            .as_deref(),
         Some(APPROVED_SCHEMA)
     );
+    assert_eq!(snapshot.scope_schema_bounded(0), Err(Error::Budget));
     assert_eq!(
         snapshot.page_paths().unwrap(),
         vec!["pages/a.md", "pages/b.md"]
@@ -1215,6 +1245,97 @@ fn accepted_snapshot_pins_published_pages_paths_and_scope_schema() {
         Some("base a\n")
     );
     assert_eq!(before.scope_schema().unwrap(), None);
+}
+
+/// Hidden conflict directives expose only admitted targets whose accepted bytes match the pin.
+#[test]
+fn hidden_conflicts_match_the_pinned_target_and_obey_current_child_boundaries() {
+    const ID: &str = "3615329f-98aa-4041-a10f-aa26532ce75d";
+    let f = Fixture::with_library_id(ID);
+    let history = f.history();
+    let target = "# Accepted target\n";
+    let pin = format!("{:x}", Sha256::digest(target.as_bytes()));
+    let workspace = okf::workspace_id(uuid::Uuid::parse_str(ID).unwrap());
+    let reference = |object| {
+        format!(
+            "openkit:page/workspace/{workspace}/kb_018fd2fb-90e5-7000-8000-000000000001/{object}"
+        )
+    };
+    let directive = format!(
+        "---\ntype: Observation\ntitle: Hidden\nschema_version: openkit-scope-knowledge-schema-v1\nopenkit_status: draft\nstatus: draft\n\
+         scope: {{kind: workspace, workspaceId: {workspace}}}\nrequired_features: [openkit.knowledge-owner-scope.v1, openkit.knowledge-git-notebook.v1]\n\
+         source_refs: []\nreview_state: user-authored\nsensitivity: normal\nfreshness: current\n\
+         created_at: 2000-01-01T00:00:00Z\nupdated_at: 2000-01-01T00:00:00Z\nconflict_status: unresolved\n\
+         subject_refs: ['{}@sha256:{pin}', '{}']\n---\n# Hidden directive\n",
+        reference("target"),
+        reference("private"),
+    );
+    let publish = |operation, base, changes: &[(&str, Option<&str>)]| {
+        let store = f.store();
+        let scope = f.scope();
+        let expected: Vec<_> = changes
+            .iter()
+            .map(|(path, _)| Expected {
+                path: (*path).into(),
+                version: store.observe(path, &scope).unwrap(),
+            })
+            .collect();
+        let saved = store
+            .apply(
+                &history,
+                &request(operation, base, changes),
+                &expected,
+                &scope,
+            )
+            .unwrap();
+        assert_eq!(saved.phase, Phase::SavedLocal);
+        saved.prepared.unwrap().candidate.unwrap()
+    };
+    let base = publish(
+        "hidden-base",
+        None,
+        &[
+            ("pages/target.md", Some(target)),
+            ("pages/private.md", Some("# Hidden target\n")),
+            ("pages/directives/hidden.md", Some(&directive)),
+        ],
+    );
+    let mut context = f.policy.current().unwrap();
+    context.outside_scope = vec![
+        "pages/directives/hidden.md".into(),
+        "pages/private.md".into(),
+    ];
+    let reader = Store::open(
+        &f.home(),
+        ID,
+        "reader",
+        MutablePolicy(Arc::new(Mutex::new(context))),
+    )
+    .unwrap();
+    let scope = f.scope();
+    let visible = std::collections::BTreeSet::from(["pages/target.md".into()]);
+    let check = |expected| {
+        let snapshot = reader.accepted_snapshot(&history, &scope).unwrap().unwrap();
+        assert_eq!(
+            snapshot
+                .hidden_conflict_targets(&visible, 8 * M, |_, _| Ok(()))
+                .unwrap(),
+            expected
+        );
+    };
+    check(visible.clone());
+    fs::write(f.home().join("pages/target.md"), "# Unpublished move\n").unwrap();
+    check(visible.clone());
+    let child = f.home().join("pages/directives/omni-knowledge.json");
+    fs::write(&child, "{}").unwrap();
+    check(Default::default());
+    fs::remove_file(child).unwrap();
+    publish(
+        "hidden-next",
+        Some(base),
+        &[("pages/target.md", Some("# New accepted bytes\n"))],
+    );
+    check(Default::default());
 }
 
 /// Actual preparation/install/publication/reopen proves bytes AND Git AND the visible saved record.

@@ -398,6 +398,18 @@ fn query_shape_preserves_keyword_bytes() {
     );
 }
 
+/// Explicit governed-query opt-ins survive wire decoding and encoding.
+#[test]
+fn governed_query_opt_ins_round_trip() {
+    let bytes = format!(
+        r#"{{"wire_version":1,"request_id":"syn-query","command":{{"op":"query","query":{{"library_ids":["syn-library"],"keywords":[" alpha ","alpha","alpha"],"methods":["bm25","literal"],"required_tags":["syn-tag"],"case_sensitive":false,"limit":10,"budget":{BUDGET},"image_query":null,"include_sources":true,"include_inactive":true}}}}}}"#
+    );
+    let mut query = search_request();
+    query.include_sources = true;
+    query.include_inactive = true;
+    golden(&bytes, request("syn-query", Command::Query { query }));
+}
+
 #[test]
 fn job_status_shape() {
     golden(
@@ -824,6 +836,8 @@ fn image_query_keeps_semantic_source_ref() {
                     keywords: vec![],
                     methods: vec![SearchMethod::Semantic],
                     required_tags: vec![],
+                    include_sources: false,
+                    include_inactive: false,
                     case_sensitive: false,
                     limit: uns(1),
                     budget: budget(),

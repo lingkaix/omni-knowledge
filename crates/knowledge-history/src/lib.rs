@@ -1073,6 +1073,18 @@ impl History {
         path: &str,
         claim: &Claim,
     ) -> Result<Option<String>, Error> {
+        self.read_optional_text_bounded(commit, path, u64::MAX, claim)
+    }
+
+    /// Refuse a selected immutable blob before reading its body if it exceeds the caller's remaining bytes.
+    /// Absence is distinct from a malformed or over-budget Git object.
+    pub fn read_optional_text_bounded(
+        &self,
+        commit: &Oid,
+        path: &str,
+        max_bytes: u64,
+        claim: &Claim,
+    ) -> Result<Option<String>, Error> {
         self.validate_path(path)?;
         let call = Call::new(claim)?;
         self.validate()?;
@@ -1084,6 +1096,18 @@ impl History {
             return Ok(None);
         }
         let spec = format!("{}:{path}", commit.as_str());
+        if max_bytes != u64::MAX {
+            let output = self.git(&["cat-file", "-s", &spec], b"", scratch.path(), None, &call)?;
+            let size = std::str::from_utf8(&output)
+                .map_err(|_| Error::Recovery)?
+                .strip_suffix('\n')
+                .ok_or(Error::Recovery)?
+                .parse::<u64>()
+                .map_err(|_| Error::Recovery)?;
+            if size > max_bytes || size > call.limit as u64 {
+                return Err(Error::Capacity);
+            }
+        }
         let bytes = self.git(
             &["cat-file", "blob", &spec],
             b"",
@@ -1091,7 +1115,7 @@ impl History {
             None,
             &call,
         )?;
-        if bytes.contains(&0) {
+        if bytes.len() as u64 > max_bytes || bytes.contains(&0) {
             return Err(Error::Invalid);
         }
         String::from_utf8(bytes)
