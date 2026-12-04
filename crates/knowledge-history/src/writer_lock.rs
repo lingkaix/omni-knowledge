@@ -1,9 +1,9 @@
-//! An exclusive flock is owned by the acquiring process, not every fork-inherited descriptor.
+//! Cooperative repository locks are owned by the acquiring process.
 
 use fs2::FileExt;
 use std::fs::File;
 
-/// Actual writer file description; an unknown native worker may explicitly retain it instead of dropping it.
+/// Actual lock file description; an unknown native worker may retain it instead of dropping it.
 pub(crate) struct OwnedWriterLock {
     /// The original acquiring process alone may explicitly unlock the shared open-file description.
     owner_pid: u32,
@@ -11,7 +11,7 @@ pub(crate) struct OwnedWriterLock {
     file: Option<File>,
 }
 impl OwnedWriterLock {
-    /// Wrap only an already successfully acquired exclusive lock.
+    /// Wrap an already acquired native lock.
     pub(crate) fn new(file: File) -> Self {
         Self {
             owner_pid: std::process::id(),

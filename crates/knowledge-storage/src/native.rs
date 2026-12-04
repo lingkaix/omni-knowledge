@@ -189,6 +189,19 @@ pub(crate) fn create_checked(
     f.sync_all().map_err(|_| Error::Io)?;
     parent.sync_all().map_err(|_| Error::Io)
 }
+/// Publish a complete evidence file without replacing its name.
+/// If execution stops before the rename, retain the private uncommitted attempt for inspection.
+pub(crate) fn create_atomic_checked(
+    parent: &File,
+    name: &str,
+    bytes: &[u8],
+    check: impl Fn() -> Result<(), Error>,
+) -> Result<(), Error> {
+    let attempt = format!(".{name}-{}", uuid::Uuid::new_v4());
+    create_checked(parent, &attempt, bytes, &check)?;
+    check()?;
+    displace(parent, &attempt, parent, name)
+}
 /// Create a no-clobber private regular file; never truncate an existing name.
 pub(crate) fn create_file(parent: &File, name: &str) -> Result<File, Error> {
     openat(
@@ -418,14 +431,18 @@ pub(crate) fn version_checked(
     if stamp(&before) != stamp(&after) || bytes != before.len() {
         return Err(Error::Conflict);
     }
-    Ok(Version {
-        device: before.dev(),
-        inode: before.ino(),
-        length: bytes,
-        modified: (before.mtime(), before.mtime_nsec()),
-        changed: (before.ctime(), before.ctime_nsec()),
-        digest: format!("{:x}", h.finalize()),
-    })
+    Ok(version_stamp(&before, format!("{:x}", h.finalize())))
+}
+/// Bind a digest already verified on the held inode to its complete native version.
+fn version_stamp(metadata: &std::fs::Metadata, digest: String) -> Version {
+    Version {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+        length: metadata.len(),
+        modified: (metadata.mtime(), metadata.mtime_nsec()),
+        changed: (metadata.ctime(), metadata.ctime_nsec()),
+        digest,
+    }
 }
 /// Compare complete stat identities without treating modification time as content or move identity.
 fn stamp(m: &std::fs::Metadata) -> (u64, u64, u64, i64, i64, i64, i64) {
@@ -474,19 +491,17 @@ pub(crate) fn displace(
     parent.sync_all().map_err(|_| Error::Indeterminate)?;
     recovery.sync_all().map_err(|_| Error::Indeterminate)
 }
-/// Copy only this operation's candidate to an independent inode, then install without replacement.
+/// Copy only this operation's candidate to an independent, synchronized inode in recovery.
 /// The caller pre-admits both copies and the bounded buffer; failed copies stay visible for recovery.
-/// Immutable new-N evidence is never linked to editable home bytes.
-/// Expected describes the already verified stage; native drift or digest mismatch returns Recovery before publication.
-pub(crate) fn install_evidence(
+/// Return the copy's native version only after checking the complete source and captured digest.
+pub(crate) fn copy_evidence(
     stage: &File,
     name: &str,
-    parent: &File,
-    target: &str,
+    copy_name: &str,
     expected: &Version,
     max: u64,
     check: impl Fn() -> Result<(), Error>,
-) -> Result<(), Error> {
+) -> Result<Version, Error> {
     check()?;
     let mut source = regular(stage, name)?.ok_or(Error::Recovery)?;
     let before = source.metadata().map_err(|_| Error::Io)?;
@@ -506,8 +521,7 @@ pub(crate) fn install_evidence(
     if before.len().checked_mul(2).is_none_or(|n| n > max) {
         return Err(Error::Budget);
     }
-    let copy_name = format!("copy-{name}");
-    let mut copy = create_file(stage, &copy_name)?;
+    let mut copy = create_file(stage, copy_name)?;
     let mut remaining = before.len();
     let mut digest = Sha256::new();
     let mut buffer = [0u8; 8192];
@@ -533,12 +547,14 @@ pub(crate) fn install_evidence(
     }
     copy.sync_all().map_err(|_| Error::Io)?;
     stage.sync_all().map_err(|_| Error::Io)?;
-    drop(copy);
     check()?;
-    displace(stage, &copy_name, parent, target)
+    Ok(version_stamp(
+        &copy.metadata().map_err(|_| Error::Io)?,
+        expected.digest.clone(),
+    ))
 }
 /// Install a staged inode atomically without replacing any competing destination.
-/// Bootstrap payloads have no historical text-save receipt; text operations use install_evidence.
+/// Bootstrap payloads have no historical text-save receipt; text writes use an independent copy.
 pub(crate) fn install(stage: &File, name: &str, parent: &File, target: &str) -> Result<(), Error> {
     rustix::fs::linkat(stage, name, parent, target, AtFlags::empty()).map_err(|e| {
         if e == rustix::io::Errno::EXIST {

@@ -263,12 +263,16 @@ Do not blindly replay uncertain writes or create duplicate commits.
 For confirmed proposals, derive the file delta from the immutable Git trees of the approved base and candidate.
 Require the selected home bytes to match the approved base before capturing native file witnesses.
 Install that delta and verify the final journal record against the same History integration and operation ID.
-The same approval tuple can finish an unstarted or fully installed operation when the durable facts prove its state.
+Under the same approval and operation ID, retry installation while Git still proves the exact preparation and every selected file is unstarted, displaced by that operation, or installed by that operation.
+Verify the complete set before resuming any file effect.
+Bind each independent install copy to a durable native version before its no-replace move so equal bytes on another inode cannot prove installation.
+Retain incomplete copy attempts and refuse contradictory evidence.
 
 An accepted read snapshot binds the selected library, the immutable accepted revision and its verified Storage publication record.
 Read the page list, page bytes and scope schema from that revision under the current native selection.
 Unpublished home edits do not change those bytes.
 A Git-only baseline or ref update supplies no published snapshot.
+Cooperating readers share the Storage and History proof locks while they verify a snapshot.
 
 Confirmed macOS Trash is not permanent deletion.
 It rejects manifests, internal state, symlinks, and child-owned sources, preserves annotations, and reports pending reconciliation.

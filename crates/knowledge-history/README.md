@@ -28,6 +28,7 @@ Its durable intent retains the confirmed proposal ref and exact commit; an unpub
 Publication verifies the proposal expectation inside the same native transaction as accepted-head and operation-ref CAS, not only in a preceding read.
 A completed operation remains idempotent after the proposal advances; a legacy unpublished integration without a retained proposal expectation fails closed.
 Use `inspect_confirmation` to verify an existing operation and exact approval tuple during Storage recovery without preparing another intent.
+Both inspection methods share the repository lock with other inspectors and exclude cooperating writers during proof collection.
 `Confirmation { proposal_id, base: Oid, candidate: Oid, diff_digest: String }` is supplied only after the service's real human-confirmation check; this Rust seam is trusted in-process, not a wire grant.
 
 `Oid` is validated lowercase SHA-1 (`Oid::parse`, `Oid::as_str`); IDs and paths are validated before effects.

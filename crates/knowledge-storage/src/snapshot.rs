@@ -31,7 +31,7 @@ impl<P: WritePolicy> Store<P> {
         let Some(operation) = commit.attribution.operation_id else {
             return Ok(None);
         };
-        let lane = self.existing_lane()?;
+        let lane = self.lock_existing_lane(FileExt::try_lock_shared)?;
         let dir = native::directory(&lane.recovery, &hash(operation.as_bytes()))?;
         let intent: Intent = work.control(&dir, "intent.json")?;
         self.intent(&intent, &operation)?;

@@ -58,6 +58,8 @@ impl WritePolicy for LocalHistoryPolicy {
 pub struct LocalHistory {
     history: History,
     store: Store<LocalHistoryPolicy>,
+    /// Exact text root from the manifest bound to both owners at open.
+    text_root: String,
 }
 
 impl LocalHistory {
@@ -91,12 +93,16 @@ impl LocalHistory {
         if !repo.join("omni-state/binding.json").try_exists()? {
             bail!("local History repository is not bound; run omni history-bind");
         }
-        let history =
-            History::open_configured(repo, &kb.root, &policy.context.text_root, agent, claim)?;
+        let text_root = policy.context.text_root.clone();
+        let history = History::open_configured(repo, &kb.root, &text_root, agent, claim)?;
         let root = policy.root.try_clone()?;
         let library = policy.context.library_id.clone();
         let store = Store::from_selected_directory(&kb.root, root, &library, "history", policy)?;
-        Ok(Self { history, store })
+        Ok(Self {
+            history,
+            store,
+            text_root,
+        })
     }
 
     /// Draft a single text replacement over the exact current accepted base.
@@ -154,7 +160,8 @@ impl LocalHistory {
             okf::validate_scope_schema(library, text)
         } else {
             let page = path
-                .strip_prefix("pages/")
+                .strip_prefix(self.text_root.as_str())
+                .and_then(|path| path.strip_prefix('/'))
                 .filter(|path| okf::is_page_path(path))
                 .context("proposal path must name an OKF page or scope schema")?;
             let schema = self
@@ -170,7 +177,7 @@ impl LocalHistory {
                 schema.as_deref(),
                 okf::Check::Authoring,
                 |target| {
-                    let target = format!("pages/{target}");
+                    let target = format!("{}/{target}", self.text_root);
                     self.store.check_path(&target, scope).is_ok()
                         && (target == path
                             || self

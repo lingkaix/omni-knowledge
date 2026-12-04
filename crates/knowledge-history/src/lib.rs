@@ -879,7 +879,7 @@ impl History {
         validate_id(&confirmation.proposal_id)?;
         self.check_confirmation_context()?;
         let call = Call::new(claim)?;
-        let _lock = self.lock(&call)?;
+        let _lock = self.lock_with(&call, FileExt::try_lock_shared)?;
         let fingerprint = confirmation_fingerprint(operation_id, confirmation)?;
         self.existing(operation_id, &fingerprint)?
             .map(|intent| self.inspect_intent(&intent, &call))
@@ -1026,7 +1026,7 @@ impl History {
     pub fn inspect(&self, operation_id: &str, claim: &Claim) -> Result<State, Error> {
         validate_id(operation_id)?;
         let call = Call::new(claim)?;
-        let _lock = self.lock(&call)?;
+        let _lock = self.lock_with(&call, FileExt::try_lock_shared)?;
         self.inspect_intent(&self.read_intent(operation_id)?, &call)
     }
 
@@ -1172,8 +1172,17 @@ impl History {
         Ok(())
     }
 
-    /// Take only the owned cooperative lock; native Git CAS still handles outside ref writers.
+    /// Exclude cooperating readers and writers during mutation.
     fn lock(&self, call: &Call) -> Result<WriterLock, Error> {
+        self.lock_with(call, FileExt::try_lock_exclusive)
+    }
+
+    /// Retain the cooperative lock through a native call; outside ref writers still require CAS.
+    fn lock_with(
+        &self,
+        call: &Call,
+        take_lock: fn(&File) -> std::io::Result<()>,
+    ) -> Result<WriterLock, Error> {
         self.validate()?;
         let path = self.repo.join("omni-state/writer.lock");
         if fs::symlink_metadata(&path).is_ok_and(|m| !m.is_file() || m.file_type().is_symlink()) {
@@ -1185,7 +1194,7 @@ impl History {
             .read(true)
             .write(true)
             .open(path)?;
-        FileExt::try_lock_exclusive(&file).map_err(|e| {
+        take_lock(&file).map_err(|e| {
             if e.kind() == std::io::ErrorKind::WouldBlock {
                 Error::Busy
             } else {

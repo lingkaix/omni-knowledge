@@ -138,10 +138,13 @@ This local setup selects unsigned History explicitly and returns the accepted ba
 
 Keep the proposed bytes in a separate local file.
 Run `omni --root LIBRARY propose PROPOSAL pages/PAGE.md --operation-id DRAFT --base BASE --file CANDIDATE`.
+Use `wiki/PAGE.md` when the library manifest selects `text_root: "wiki"`.
 Use `omni --root LIBRARY proposals` to list proposals and `omni --root LIBRARY proposal-diff PROPOSAL` to inspect the full patch.
 Pass the response's `base`, `candidate`, and `diff_digest` to `omni --root LIBRARY publish PROPOSAL --operation-id INTEGRATION --base BASE --candidate CANDIDATE_COMMIT --diff-digest DIGEST`.
 The curator confirms the displayed patch in the controlling terminal.
 Keep the same integration ID and exact tuple when retrying a publication.
+The curator can retry an interrupted install when Storage can prove every file state from the retained operation evidence.
+If pre-install staging returns `Recovery` before any file displacement, use a new integration ID with the same still-current proposal tuple.
 The saved result includes the commit ID and whether the current home still matches that publication.
 
 ## Known Limits And Open Items
