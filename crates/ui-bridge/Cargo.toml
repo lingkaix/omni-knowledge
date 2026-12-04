@@ -3,9 +3,17 @@ name = "ui-bridge"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "Scoped read adapter for the Omni shell."
+description = "Scoped read and native curator save adapter for the Omni shell."
 license = "Apache-2.0"
 
 [dependencies]
 omni-knowledge = { path = "../.." }
 serde_json = "1"
+
+[dev-dependencies]
+hex = "0.4"
+knowledge-core = { path = "../knowledge-core" }
+knowledge-history = { path = "../knowledge-history" }
+knowledge-storage = { path = "../knowledge-storage" }
+sha2 = "0.10"
+tempfile = "3"

@@ -1,10 +1,14 @@
-//! Scoped reads for one selected library.
+//! Scoped reads and exact native-approved notebook saves for one selected library.
 //!
 //! [`governed_body`] is where U2 eligibility and the U3 revision-bound read plug in.
-//! It does not open the home file, and this crate never labels a body published.
+//! The reader still withholds governed bodies while the native save port is tested independently.
+
+mod publish;
+pub use publish::bind_curator;
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 
 /// Largest browse page. Native browse uses the same ceiling.
 pub const BROWSE_LIMIT_MAX: u32 = 1_000;
@@ -15,6 +19,7 @@ pub const READ_LIMIT_MAX: u64 = 524_288;
 #[derive(Debug)]
 pub struct Library {
     root: PathBuf,
+    approval: Mutex<Option<omni_knowledge::publication::CuratorSave>>,
     /// `pages` or `wiki`.
     pub text_root: String,
 }
@@ -58,11 +63,15 @@ pub struct Body {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
     UnsupportedCursor,
-    BudgetExhausted { limit: u32 },
+    BudgetExhausted {
+        limit: u32,
+    },
     NotLanded,
     NotAPage,
     Invalid,
     NotFound,
+    /// Fixed refusal from the native notebook writer.
+    Publish(omni_knowledge::publication::CuratorSaveError),
 }
 
 /// Open the selected library and read its declared text root.
@@ -79,6 +88,7 @@ pub fn open(root: &Path) -> Result<Library, Error> {
     }
     Ok(Library {
         root,
+        approval: Mutex::new(None),
         text_root: text_root.to_owned(),
     })
 }
@@ -157,9 +167,16 @@ pub fn read(library: &Library, path: &str, offset: u64, length: u64) -> Result<B
 
 /// Answer one page message. `None` leaves the shell's other replies alone.
 pub fn answer(library: &Library, message: &str) -> Option<String> {
+    if message.len() > publish::MAX_MESSAGE_BYTES {
+        return Some(error_json(
+            &Error::Publish(omni_knowledge::publication::CuratorSaveError::BudgetExhausted),
+            "",
+        ));
+    }
     let value: serde_json::Value = serde_json::from_str(message).ok()?;
     let op = value.get("op").and_then(|item| item.as_str())?;
     match op {
+        "saveText" => Some(publish::save(library, &value)),
         "read" => {
             let path = value
                 .get("path")
@@ -249,12 +266,13 @@ fn error_json(error: &Error, path: &str) -> String {
         Error::NotFound => {
             serde_json::json!({"op":"error","code":"not_found","path":path}).to_string()
         }
+        Error::Publish(error) => serde_json::json!({"op":"error","code":error.code()}).to_string(),
     }
 }
 
 fn classify(text_root: &str, path: &str) -> NodeKind {
     let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
-    if parts.iter().any(|part| *part == "sources") {
+    if parts.first() == Some(&"sources") {
         return NodeKind::Pointer;
     }
     if let Some(name) = parts.last()

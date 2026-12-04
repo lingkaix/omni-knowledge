@@ -1,5 +1,8 @@
 //! Local owner selection for proposal commands and revision-bound readers.
 
+mod curator;
+pub use curator::{CuratorSave, CuratorSaveError, CuratorSaveOutcome};
+
 use crate::{KnowledgeBase, admitted};
 use anyhow::{Context, Result, bail, ensure};
 use knowledge_core::{
