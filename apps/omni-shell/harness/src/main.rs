@@ -1099,7 +1099,48 @@ fn lf_view(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-/// Publish the all-CRLF page and the mixed page, append `!`, and require the original bytes plus that character.
+struct EndingCase {
+    path: &'static str,
+    original: String,
+    expected: String,
+    marker: &'static str,
+    op: &'static str,
+    label: &'static str,
+}
+
+fn require_shape(label: &str, bytes: &str, len: usize, crlfs: usize) {
+    let found = crlf_count(bytes.as_bytes());
+    if bytes.len() != len || found != crlfs {
+        eprintln!(
+            "{label} shape drifted: {} bytes and {found} CRLFs",
+            bytes.len()
+        );
+        std::process::exit(1);
+    }
+}
+
+fn edited_view(op: &str, view: &str) -> String {
+    match op {
+        "bang" => format!("{view}!"),
+        "third" => format!("{view}\nthird line"),
+        "drop" => view.strip_suffix('\n').expect("final break").to_string(),
+        "repeat" => view.replacen("repeat\n", "", 1),
+        other => panic!("unknown ending op {other}"),
+    }
+}
+
+fn ending_command(op: &str) -> serde_json::Value {
+    let area = "textarea[aria-label=\"Page body\"]";
+    match op {
+        "bang" => serde_json::json!({"append": {"selector": area, "text": "!"}}),
+        "third" => serde_json::json!({"append": {"selector": area, "text": "\nthird line"}}),
+        "drop" => serde_json::json!({"backspace": true}),
+        "repeat" => serde_json::json!({"deleteText": "repeat\n"}),
+        other => panic!("unknown ending op {other}"),
+    }
+}
+
+/// Publish the line-ending pages and require each saved byte string.
 fn show_line_endings() {
     let work = env::temp_dir().join(format!("omni-shell-endings-{}", std::process::id()));
     let _ = fs::remove_dir_all(&work);
@@ -1128,6 +1169,22 @@ fn show_line_endings() {
         );
         std::process::exit(1);
     }
+    let unterminated = mixed
+        .strip_suffix("\r\n")
+        .expect("mixed ends with a CRLF")
+        .to_string();
+    let extended = format!("{unterminated}\r\nthird line");
+    let section = mixed.rfind("# Section\r\n").expect("section");
+    let header = &mixed[..section];
+    let repeat = format!("{header}# Section\r\nrepeat\nrepeat\r\nthird line\r\n");
+    let repeat_kept = format!("{header}# Section\r\nrepeat\r\nthird line\r\n");
+    let crlf_saved = format!("{crlf}!");
+    let mixed_saved = format!("{mixed}!");
+    require_shape("crlf saved", &crlf_saved, 476, 17);
+    require_shape("mixed saved", &mixed_saved, 461, 2);
+    require_shape("extended", &extended, 470, 2);
+    require_shape("trimmed", &unterminated, 458, 1);
+    require_shape("repeat kept", &repeat_kept, 467, 3);
     let index = "---\nokf_version: \"0.2\"\n---\n# Fixture navigation\n";
     let log = "# Fixture update log\n";
     let account = edit_account();
@@ -1141,6 +1198,9 @@ fn show_line_endings() {
         &[
             ("pages/crlf.md", crlf.as_str()),
             ("pages/mixed.md", mixed.as_str()),
+            ("pages/extend.md", unterminated.as_str()),
+            ("pages/trim.md", mixed.as_str()),
+            ("pages/repeat.md", repeat.as_str()),
             ("pages/index.md", index),
             ("pages/log.md", log),
         ],
@@ -1163,15 +1223,49 @@ fn show_line_endings() {
         winner: crlf.clone(),
     };
     let mut library = ui_bridge::open(&world.home).expect("open");
-    let pages = [
-        ("pages/crlf.md", crlf, "chromium harness kept every CRLF"),
-        (
-            "pages/mixed.md",
-            mixed,
-            "chromium harness kept the body CRLFs",
-        ),
+    let cases = [
+        EndingCase {
+            path: "pages/crlf.md",
+            original: crlf,
+            expected: crlf_saved,
+            marker: "second line",
+            op: "bang",
+            label: "chromium harness kept every CRLF",
+        },
+        EndingCase {
+            path: "pages/mixed.md",
+            original: mixed.clone(),
+            expected: mixed_saved,
+            marker: "second line",
+            op: "bang",
+            label: "chromium harness kept the body CRLFs",
+        },
+        EndingCase {
+            path: "pages/extend.md",
+            original: unterminated.clone(),
+            expected: extended,
+            marker: "second line",
+            op: "third",
+            label: "chromium harness kept the inserted break",
+        },
+        EndingCase {
+            path: "pages/trim.md",
+            original: mixed,
+            expected: unterminated,
+            marker: "second line",
+            op: "drop",
+            label: "chromium harness dropped the final break",
+        },
+        EndingCase {
+            path: "pages/repeat.md",
+            original: repeat,
+            expected: repeat_kept,
+            marker: "repeat",
+            op: "repeat",
+            label: "chromium harness kept the surviving CRLF",
+        },
     ];
-    prove_line_endings(&work, &world, account, &mut library, &pages);
+    prove_line_endings(&work, &world, account, &mut library, &cases);
     println!("chromium harness kept the original line endings");
     let _ = fs::remove_dir_all(&work);
 }
@@ -1181,7 +1275,7 @@ fn prove_line_endings(
     world: &EditWorld,
     account: &knowledge_core::admission::Account,
     library: &mut ui_bridge::Library,
-    pages: &[(&str, String, &str)],
+    cases: &[EndingCase],
 ) {
     let page = omni_shell_page::document();
     let stub = "<head><script>window.__posts=[];window.nsh={postMessage:function(data){window.__posts.push(String(data));}};</script>";
@@ -1243,7 +1337,7 @@ fn prove_line_endings(
     let mut page_ok = true;
     let mut save_seen = false;
     loop {
-        if deadline.elapsed() > Duration::from_secs(90) {
+        if deadline.elapsed() > Duration::from_secs(180) {
             let _ = browser.kill();
             eprintln!("line-ending harness timed out on page {page_index} phase {phase}");
             std::process::exit(1);
@@ -1259,15 +1353,14 @@ fn prove_line_endings(
                 snap = read_snap(&mut lines);
             }
         }
-        if page_index >= pages.len() {
+        if page_index >= cases.len() {
             break;
         }
-        let (path, original, label) = &pages[page_index];
-        let view = lf_view(original);
-        let typed = format!("{view}!");
-        let mut expected = original.as_bytes().to_vec();
-        expected.push(b'!');
-        let saved_path = world.home.join(path);
+        let case = &cases[page_index];
+        let view = lf_view(&case.original);
+        let typed = edited_view(case.op, &view);
+        let expected = case.expected.as_bytes();
+        let saved_path = world.home.join(case.path);
         let command_phase = matches!(phase, 0 | 2 | 4 | 6 | 8);
         let advance = match phase {
             0 => {
@@ -1279,14 +1372,14 @@ fn prove_line_endings(
                 .expect("viewport");
                 true
             }
-            1 => snap.shown.reader.contains(path),
+            1 => snap.shown.reader.contains(case.path),
             2 => {
-                writeln!(input, "{}", serde_json::json!({"click": path})).expect("click");
+                writeln!(input, "{}", serde_json::json!({"click": case.path})).expect("click");
                 true
             }
             3 => {
                 snap.shown.reader.contains("Edit")
-                    && snap.shown.reader.contains("second line")
+                    && snap.shown.reader.contains(case.marker)
                     && snap.shown.reader.contains("x-kept: yes")
             }
             4 => {
@@ -1295,12 +1388,7 @@ fn prove_line_endings(
             }
             5 => snap.draft == view,
             6 => {
-                writeln!(
-                    input,
-                    "{}",
-                    serde_json::json!({"append": {"selector": "textarea[aria-label=\"Page body\"]", "text": "!"}})
-                )
-                .expect("append");
+                writeln!(input, "{}", ending_command(case.op)).expect("edit");
                 true
             }
             7 => snap.draft == typed,
@@ -1314,11 +1402,12 @@ fn prove_line_endings(
                     true
                 } else if save_seen {
                     eprintln!(
-                        "{path} save changed the delimiters: got {} bytes and {} CRLFs, expected {} bytes and {} CRLFs",
+                        "{} save changed the delimiters: got {} bytes and {} CRLFs, expected {} bytes and {} CRLFs",
+                        case.path,
                         bytes.len(),
                         crlf_count(&bytes),
                         expected.len(),
-                        crlf_count(&expected)
+                        crlf_count(expected)
                     );
                     page_ok = false;
                     true
@@ -1332,7 +1421,7 @@ fn prove_line_endings(
             phase += 1;
             if phase > 9 {
                 if page_ok {
-                    println!("{label}");
+                    println!("{}", case.label);
                 } else {
                     failed = true;
                     page_ok = true;
