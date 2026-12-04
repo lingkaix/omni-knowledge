@@ -208,21 +208,29 @@ jobs:
         with:
           name: omni-ui-shell-linux-x86_64-${{ github.sha }}
           path: dist
-      - name: Install the WebKit runtime, Xvfb, and Chromium
+      - name: Install the WebKit runtime and Xvfb
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y \
             xvfb libwebkitgtk-6.0-4 libgtk-4-1 ca-certificates file
-          if ! sudo apt-get install --no-install-recommends -y chromium; then
-            sudo apt-get install --no-install-recommends -y chromium-browser
-          fi
       - name: Chromium harness
         shell: bash
         run: |
           set -euo pipefail
           unset CARGO_TARGET_DIR
+          # The harness polls DevToolsActivePort in the host temp profile it created.
+          # Ubuntu's chromium apt package is the snap, whose private /tmp hides that file.
+          # The runner already has Google Chrome; do not install the snap.
+          if command -v google-chrome >/dev/null; then
+            export CHROMIUM=google-chrome
+          elif command -v google-chrome-stable >/dev/null; then
+            export CHROMIUM=google-chrome-stable
+          else
+            echo "preinstalled Google Chrome was not found" >&2
+            exit 1
+          fi
           rust=$(python3 -c 'import re; print(re.search(r"^rust = \"([^\"]+)\"", open("mise.toml").read(), re.M)[1])')
           rustup toolchain install "$rust" --profile minimal
           rustup override set "$rust"
