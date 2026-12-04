@@ -50,6 +50,39 @@ const DOCUMENT: &str = "<!DOCTYPE html>\n\
 <p id=\"omni-shell-ready\">Omni Knowledge</p>\n\
 <div id=\"knowledge-ui\"></div>\n\
 <link rel=\"stylesheet\" href=\"reader.css\">\n\
+<script>\n\
+window.__pending = {};\n\
+window.__formSeq = 0;\n\
+window.omniAwait = function (id, done) { window.__pending[id] = done; };\n\
+window.addEventListener('message', function (event) {\n\
+  if (typeof event.data !== 'string') return;\n\
+  var value = null;\n\
+  try { value = JSON.parse(event.data); } catch (error) { value = null; }\n\
+  if (value && typeof value.id === 'string' && window.__pending[value.id]) {\n\
+    var done = window.__pending[value.id];\n\
+    delete window.__pending[value.id];\n\
+    done(event.data);\n\
+    return;\n\
+  }\n\
+  if (value && value.id === window.__formId && event.data.indexOf('\"op\":\"filter\"') >= 0) {\n\
+    var hits = document.getElementById('omni-hits');\n\
+    if (hits) hits.textContent = event.data;\n\
+    return;\n\
+  }\n\
+  if (!value || !value.id) {\n\
+    if (event.data.indexOf('ungoverned_source') >= 0) {\n\
+      var node = document.getElementById('omni-shell-ready');\n\
+      if (node) node.textContent = event.data;\n\
+      if (window.nsh) window.nsh.postMessage(JSON.stringify({op:'seen', text: event.data}));\n\
+      return;\n\
+    }\n\
+    if (event.data.indexOf('\"op\":\"refresh\"') >= 0) {\n\
+      var status = document.getElementById('omni-refresh-status');\n\
+      if (status) status.textContent = event.data;\n\
+    }\n\
+  }\n\
+});\n\
+</script>\n\
 <script src=\"reader.js\"></script>\n\
 <form id=\"omni-filters\">\n\
 <label>Grep <input id=\"omni-grep\" name=\"grep\"></label>\n\
@@ -60,23 +93,6 @@ const DOCUMENT: &str = "<!DOCTYPE html>\n\
 <p><button id=\"omni-refresh\" type=\"button\">Refresh</button> <span id=\"omni-refresh-status\"></span></p>\n\
 <!--lifecycle-->\n\
 <script>\n\
-window.addEventListener('message', function (event) {\n\
-  if (typeof event.data !== 'string') return;\n\
-  if (event.data.indexOf('ungoverned_source') >= 0) {\n\
-    var node = document.getElementById('omni-shell-ready');\n\
-    if (node) node.textContent = event.data;\n\
-    if (window.nsh) window.nsh.postMessage(JSON.stringify({op:'seen', text: event.data}));\n\
-    return;\n\
-  }\n\
-  if (event.data.indexOf('\"op\":\"refresh\"') >= 0) {\n\
-    var status = document.getElementById('omni-refresh-status');\n\
-    if (status) status.textContent = event.data;\n\
-    return;\n\
-  }\n\
-  if (event.data.indexOf('\"op\":\"filter\"') < 0) return;\n\
-  var hits = document.getElementById('omni-hits');\n\
-  if (hits) hits.textContent = event.data;\n\
-});\n\
 var refresh = document.getElementById('omni-refresh');\n\
 if (refresh) refresh.addEventListener('click', function () {\n\
   if (window.nsh) window.nsh.postMessage(JSON.stringify({op:'refresh'}));\n\
@@ -93,7 +109,8 @@ if (form) form.addEventListener('submit', function (event) {\n\
       if (text) list.push(text);\n\
     });\n\
   }\n\
-  if (window.nsh) window.nsh.postMessage(JSON.stringify({op:'filter', grep: grep ? grep.value : '', tags: list}));\n\
+  window.__formId = 'f' + (++window.__formSeq);\n\
+  if (window.nsh) window.nsh.postMessage(JSON.stringify({op:'filter', id: window.__formId, grep: grep ? grep.value : '', tags: list}));\n\
 });\n\
 if (window.nsh) window.nsh.postMessage(JSON.stringify({op:'read', path:'raw/hello.md'}));\n\
 </script>\n\
@@ -126,6 +143,9 @@ mod tests {
         assert!(html.contains("reader.js"));
         assert!(html.contains("127eff70e5a3c937c77fc5034098febe3491ec48"));
         assert!(html.contains("op:'filter'"));
+        assert!(html.contains("omniAwait"));
+        assert!(html.contains("__formId"));
+        assert_eq!(html.matches("addEventListener('message'").count(), 1);
         assert!(!html.contains("embedding"));
         assert!(!html.contains("omni-lifecycle"));
         assert!(!html.contains("openkit_status"));
