@@ -107,14 +107,22 @@ pub fn browse(
     if limit == 0 || limit > BROWSE_LIMIT_MAX {
         return Err(Error::Invalid);
     }
-    let start = relative(path)?;
-    let mut found = Vec::new();
-    walk(library, &start, &mut found, limit)?;
-    found.sort_by(|left, right| left.path.cmp(&right.path));
-    if found.len() > limit as usize {
-        return Err(Error::BudgetExhausted { limit });
-    }
-    Ok(found)
+    let _ = relative(path)?;
+    let found =
+        omni_knowledge::native_service::scoped_read::browse(root(library), path, None, limit)
+            .map_err(|error| native_error(error, limit))?;
+    Ok(found
+        .into_iter()
+        .map(|entry| Node {
+            kind: if entry.directory {
+                NodeKind::Directory
+            } else {
+                classify(&library.text_root, &entry.path)
+            },
+            path: entry.path,
+            limit,
+        })
+        .collect())
 }
 
 /// Read one raw original or ungoverned text file. Governed and reserved paths stop at [`governed_body`].
@@ -129,29 +137,18 @@ pub fn read(library: &Library, path: &str, offset: u64, length: u64) -> Result<B
         NodeKind::Pointer => Err(Error::NotAPage),
         NodeKind::Directory => Err(Error::Invalid),
         NodeKind::Original | NodeKind::Ungoverned => {
-            let full = library.root.join(&relative_path);
-            let meta = fs::symlink_metadata(&full).map_err(|_| Error::NotFound)?;
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                return Err(Error::Invalid);
-            }
-            let bytes = fs::read(&full).map_err(|_| Error::NotFound)?;
-            let start = usize::try_from(offset).map_err(|_| Error::Invalid)?;
-            if start > bytes.len() {
-                return Err(Error::Invalid);
-            }
-            let end = start.saturating_add(usize::try_from(length).map_err(|_| Error::Invalid)?);
-            let truncated = end < bytes.len();
-            let slice = if truncated {
-                &bytes[start..end]
-            } else {
-                &bytes[start..]
-            };
-            let text = String::from_utf8_lossy(slice).into_owned();
+            let range = omni_knowledge::native_service::scoped_read::read_range(
+                root(library),
+                relative_path.to_str().ok_or(Error::Invalid)?,
+                offset,
+                length,
+            )
+            .map_err(|error| native_error(error, 0))?;
             Ok(Body {
                 path: path.to_owned(),
                 label: "ungoverned_source",
-                text,
-                truncated,
+                text: String::from_utf8_lossy(&range.bytes).into_owned(),
+                truncated: range.truncated,
                 limit: length,
             })
         }
@@ -293,66 +290,17 @@ fn relative(path: &str) -> Result<PathBuf, Error> {
     Ok(parsed.to_path_buf())
 }
 
-fn walk(library: &Library, start: &Path, found: &mut Vec<Node>, limit: u32) -> Result<(), Error> {
-    let directory = library.root.join(start);
-    let meta = fs::symlink_metadata(&directory).map_err(|_| Error::NotFound)?;
-    if meta.file_type().is_symlink() {
-        return Err(Error::Invalid);
-    }
-    if meta.file_type().is_file() {
-        let path = start.to_string_lossy().replace('\\', "/");
-        push_file(library, &path, found, limit)?;
-        return Ok(());
-    }
-    if !meta.is_dir() {
-        return Err(Error::Invalid);
-    }
-    let entries = fs::read_dir(&directory).map_err(|_| Error::NotFound)?;
-    for entry in entries {
-        let entry = entry.map_err(|_| Error::NotFound)?;
-        let name = entry.file_name();
-        let name = name.to_str().ok_or(Error::Invalid)?;
-        if matches!(name, "." | ".." | ".omni" | ".git" | "omni-knowledge.json") {
-            continue;
+fn native_error(error: omni_knowledge::native_service::scoped_read::Error, limit: u32) -> Error {
+    match error {
+        omni_knowledge::native_service::scoped_read::Error::UnsupportedCursor => {
+            Error::UnsupportedCursor
         }
-        let child = start.join(name);
-        let file_type = entry.file_type().map_err(|_| Error::NotFound)?;
-        if file_type.is_symlink() {
-            continue;
+        omni_knowledge::native_service::scoped_read::Error::BudgetExhausted => {
+            Error::BudgetExhausted { limit }
         }
-        let path = child.to_string_lossy().replace('\\', "/");
-        if file_type.is_dir() {
-            found.push(Node {
-                path,
-                kind: NodeKind::Directory,
-                limit,
-            });
-            if found.len() > limit as usize {
-                return Err(Error::BudgetExhausted { limit });
-            }
-            walk(library, &child, found, limit)?;
-        } else if file_type.is_file() {
-            push_file(library, &path, found, limit)?;
-        }
+        omni_knowledge::native_service::scoped_read::Error::NotFound => Error::NotFound,
+        omni_knowledge::native_service::scoped_read::Error::Invalid => Error::Invalid,
     }
-    Ok(())
-}
-
-fn push_file(
-    library: &Library,
-    path: &str,
-    found: &mut Vec<Node>,
-    limit: u32,
-) -> Result<(), Error> {
-    found.push(Node {
-        path: path.to_owned(),
-        kind: classify(&library.text_root, path),
-        limit,
-    });
-    if found.len() > limit as usize {
-        return Err(Error::BudgetExhausted { limit });
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -362,14 +310,7 @@ mod tests {
     #[test]
     fn raw_original_is_readable_and_home_bytes_are_not() {
         let dir = tempfile_dir();
-        std::fs::create_dir_all(dir.join("raw")).unwrap();
-        std::fs::create_dir_all(dir.join("pages")).unwrap();
-        std::fs::create_dir_all(dir.join("sources")).unwrap();
-        std::fs::write(
-            dir.join("omni-knowledge.json"),
-            r#"{"name":"Bridge","text_root":"pages"}"#,
-        )
-        .unwrap();
+        omni_knowledge::KnowledgeBase::init(&dir, "Bridge").unwrap();
         std::fs::write(dir.join("raw/hello.md"), "bridge raw hello\n").unwrap();
         std::fs::write(dir.join("pages/home.md"), "GOVERNED-BODY-B\n").unwrap();
         #[cfg(unix)]
@@ -383,6 +324,9 @@ mod tests {
         }
         std::fs::write(dir.join("sources/ks_1.md"), "pointer body\n").unwrap();
         std::fs::write(dir.join("loose.md"), "loose ungoverned\n").unwrap();
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+        std::fs::write(dir.join("nested/omni-knowledge.json"), "{}\n").unwrap();
+        std::fs::write(dir.join("nested/secret.md"), "NESTED-SECRET\n").unwrap();
 
         let library = open(&dir).unwrap();
         assert_eq!(library.text_root, "pages");
@@ -417,6 +361,14 @@ mod tests {
             browse(&library, "", None, 1),
             Err(Error::BudgetExhausted { limit: 1 })
         ));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let home = dir.join("pages/home.md");
+            let mut open_mode = std::fs::metadata(&home).unwrap().permissions();
+            open_mode.set_mode(0o644);
+            std::fs::set_permissions(&home, open_mode).unwrap();
+        }
         let listed = browse(&library, "", None, 50).unwrap();
         assert!(
             listed
@@ -435,6 +387,15 @@ mod tests {
         );
         assert_eq!(listed[0].limit, 50);
         assert_eq!(governed_body("pages/home.md"), Err(Error::NotLanded));
+        assert!(
+            listed.iter().all(|node| !node.path.contains("nested/")),
+            "native browse omits a nested library: {listed:?}"
+        );
+        let nested = read(&library, "nested/secret.md", 0, 64);
+        assert!(
+            !matches!(nested, Ok(ref body) if body.text.contains("NESTED-SECRET")),
+            "a nested library file is not a raw read: {nested:?}"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

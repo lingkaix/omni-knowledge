@@ -5409,7 +5409,6 @@ dependencies = [
  "tantivy",
  "tempfile",
  "time",
- "ui-bridge",
  "url",
  "uuid",
  "walkdir",
@@ -8696,6 +8695,7 @@ dependencies = [
 name = "ui-bridge"
 version = "0.1.0"
 dependencies = [
+ "omni-knowledge",
  "serde_json",
 ]
 

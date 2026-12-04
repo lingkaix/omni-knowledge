@@ -38,7 +38,6 @@ knowledge-history = { path = "crates/knowledge-history" }
 knowledge-package = { path = "crates/knowledge-package" }
 knowledge-retrieval = { path = "crates/knowledge-retrieval" }
 omni-service = { path = "crates/omni-service" }
-ui-bridge = { path = "crates/ui-bridge" }
 rustix = { version = "1", features = ["process", "fs", "pipe"] }
 knowledge-processing = { path = "crates/knowledge-processing" }
 knowledge-search = { path = "crates/knowledge-search" }
