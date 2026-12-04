@@ -6,6 +6,7 @@
 
 use nsh_core::element::desktop::window as app_window;
 use nsh_core::prelude::*;
+use nsh_core::web_resource::{WebResource, WebResourceRequest};
 
 /// Components packaged with the shell.
 #[native_module("omni-shell/native")]
@@ -16,13 +17,15 @@ fn native(registry: &mut Registry) {
 /// The desktop root. It declares one window, which is what NSH 0.8 shows.
 #[component]
 pub fn Shell() -> impl IntoElement {
-    app_window().id("main").content(|| window_content())
+    app_window().id("main").content(window_content)
 }
 
+/// Mount the reader and route messages between the page and the selected library.
 fn window_content() -> impl IntoElement {
     let web = element_ref();
     view().flex_1().child(
-        web_view_html(omni_shell_page::document(), Some(&reader_base()))
+        web_view_html(omni_shell_page::bundled_document(), None)
+            .url_scheme(omni_shell_page::READER_SCHEME, serve_reader_asset)
             .element_ref(&web)
             .flex_1()
             .on_message(move |data: &str| {
@@ -48,18 +51,27 @@ fn window_content() -> impl IntoElement {
     )
 }
 
-fn reader_base() -> String {
-    let dir = std::env::temp_dir().join("omni-shell-reader");
-    let _ = std::fs::create_dir_all(&dir);
-    let _ = std::fs::write(
-        dir.join("reader.js"),
-        include_str!("../../reader/dist/reader.js"),
-    );
-    let _ = std::fs::write(
-        dir.join("reader.css"),
-        include_str!("../../reader/dist/reader.css"),
-    );
-    format!("file://{}/", dir.display())
+/// Respond to GET requests for the two compiled reader assets using their exact bytes.
+fn serve_reader_asset(request: WebResourceRequest) {
+    if request.method() != "GET" {
+        request.fail();
+        return;
+    }
+    let (mime, bytes): (&str, &[u8]) = match request
+        .url()
+        .strip_prefix(omni_shell_page::READER_ASSET_BASE)
+    {
+        Some("reader.js") => (
+            "text/javascript",
+            include_bytes!("../../reader/dist/reader.js"),
+        ),
+        Some("reader.css") => ("text/css", include_bytes!("../../reader/dist/reader.css")),
+        _ => {
+            request.fail();
+            return;
+        }
+    };
+    request.respond(WebResource::new(mime, bytes));
 }
 
 fn settings_reply(data: &str) -> Option<String> {
@@ -97,10 +109,10 @@ pub fn library_root_from(
 ) -> Option<std::path::PathBuf> {
     let mut rest = args.iter().skip(1);
     while let Some(arg) = rest.next() {
-        if let Some(path) = arg.strip_prefix("--root=") {
-            if !path.is_empty() {
-                return Some(std::path::PathBuf::from(path));
-            }
+        if let Some(path) = arg.strip_prefix("--root=")
+            && !path.is_empty()
+        {
+            return Some(std::path::PathBuf::from(path));
         }
         if arg == "--root" {
             return rest.next().map(std::path::PathBuf::from);
@@ -111,7 +123,32 @@ pub fn library_root_from(
 
 #[cfg(test)]
 mod tests {
-    use super::library_root_from;
+    use super::{WebResourceRequest, library_root_from, serve_reader_asset};
+
+    /// The NSH handler returns exact build assets with their media types and refuses other requests.
+    #[test]
+    fn reader_scheme_serves_only_the_bundled_assets() {
+        let request = |method, url| {
+            let (reply, received) = std::sync::mpsc::channel();
+            let (request, _cancel) = WebResourceRequest::new(url, method, move |resource| {
+                reply.send(resource).unwrap();
+            });
+            serve_reader_asset(request);
+            received.try_recv().expect("synchronous scheme response")
+        };
+        let script = request("GET", "omni-reader://bundle/reader.js").unwrap();
+        assert_eq!(&*script.mime_type, "text/javascript");
+        assert_eq!(
+            &*script.bytes,
+            include_bytes!("../../reader/dist/reader.js")
+        );
+        let css = request("GET", "omni-reader://bundle/reader.css").unwrap();
+        assert_eq!(&*css.mime_type, "text/css");
+        assert_eq!(&*css.bytes, include_bytes!("../../reader/dist/reader.css"));
+        assert!(request("GET", "omni-reader://bundle/editor.js").is_none());
+        assert!(request("GET", "omni-reader://other/reader.js").is_none());
+        assert!(request("POST", "omni-reader://bundle/reader.js").is_none());
+    }
 
     #[test]
     fn launch_line_reads_the_named_fixture_not_the_environment() {

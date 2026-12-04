@@ -1,6 +1,8 @@
 # Omni shell
 
 The `shell/` crate runs the NSH 0.8.1 reader window for Omni Knowledge and sends its messages through the selected-library bridge.
+The shell loads an inline HTML document and serves the compiled reader JavaScript and CSS through NSH's WebView URL-scheme handler on Linux and macOS.
+The handler reads the exact bundle bytes embedded in the binary and can serve only those two assets.
 
 `nsh package` in `shell/` builds the Linux directory and `.tar.gz`, and the macOS `.app`. The workflow `.github/workflows/omni-ui-shell.yml` wraps the `.app` in an unsigned ad-hoc disk image and does not launch the Mac app. Linux linking needs WebKitGTK 6.0.
 
