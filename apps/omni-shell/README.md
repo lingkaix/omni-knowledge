@@ -1,6 +1,6 @@
 # Omni shell
 
-NSH 0.8.1 window for Omni Knowledge. The crate is `shell/`. It shows one window and a placeholder page. It does not browse, edit, import, or publish.
+The `shell/` crate runs the NSH 0.8.1 reader window for Omni Knowledge and sends its messages through the selected-library bridge.
 
 `nsh package` in `shell/` builds the Linux directory and `.tar.gz`, and the macOS `.app`. The workflow `.github/workflows/omni-ui-shell.yml` wraps the `.app` in an unsigned ad-hoc disk image and does not launch the Mac app. Linux linking needs WebKitGTK 6.0.
 
@@ -11,3 +11,10 @@ The download directory contains both archives, `LICENSE`, `NOTICES.txt`, `LAUNCH
 Grep and tag intersection call native search for this library. A hit is a native grep file that has every requested tag. The reply reports the native limit and coverage. The reader does not scan bodies or parse tags. The lifecycle field filter stays off the page until the query projection exists, and only then does it call the query owner.
 
 Refresh calls the native refresh owner for this library. Embeddings stay off. The reader does not build an index. A refresh that hits the native wall-time budget is incomplete, and search keeps serving the previous generation.
+
+The editor's native Save action can bind an exact `saveText` message with `ui_bridge::bind_curator` on the selected bridge library.
+Send the approved message to `ui_bridge::answer` with `library_id`, the logical `page_id` from the published read, `expected_version` set to the accepted OID, and `body` set to the full authored Markdown.
+The writer preserves the exact front matter and applies changed bytes through the confirmed History and Storage integration.
+The reply reports the accepted `version`, its `content_digest` and whether it `changed`.
+A stale save returns `kind: "version-conflict"`, `currentVersion` and the unchanged draft.
+The reader build keeps Edit hidden. A WebView message cannot issue native approval.

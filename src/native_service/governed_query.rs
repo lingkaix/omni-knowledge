@@ -203,14 +203,19 @@ impl PublishedJob {
 
     /// Check the exact deadline and cooperative cancellation before processing or delivery.
     fn check(&self) -> Result<()> {
-        if Instant::now() >= self.claim.deadline() {
-            return Err(refused_error(wire::ErrorCode::BudgetExhausted));
-        }
-        if let Some(stop) = self.claim.stop_requested(self.key())? {
-            return Err(crate::admitted::Stopped(stop).into());
-        }
-        Ok(())
+        check_claim(&self.claim, self.key())
     }
+}
+
+/// Use the caller's exact claim for the shared published projection.
+fn check_claim(claim: &Claim, key: Key<'_>) -> Result<()> {
+    if Instant::now() >= claim.deadline() {
+        return Err(refused_error(wire::ErrorCode::BudgetExhausted));
+    }
+    if let Some(stop) = claim.stop_requested(key)? {
+        return Err(crate::admitted::Stopped(stop).into());
+    }
+    Ok(())
 }
 
 impl Drop for PublishedJob {
@@ -320,16 +325,16 @@ struct InputSpend {
 
 impl InputSpend {
     /// Compute the remaining aggregate body and enumeration allowance before an immutable read.
-    fn remaining(&self, job: &PublishedJob) -> u64 {
-        job.claim.budget().max_bytes.saturating_sub(self.bytes)
+    fn remaining(&self, scope: &Scope<'_>) -> u64 {
+        scope.claim.budget().max_bytes.saturating_sub(self.bytes)
     }
 
     /// Charge an observed upper bound against the selected query's original ceiling.
-    fn add(&mut self, job: &PublishedJob, objects: u64, bytes: u64) -> Result<()> {
-        job.check()?;
+    fn add(&mut self, scope: &Scope<'_>, objects: u64, bytes: u64) -> Result<()> {
+        check_claim(scope.claim, scope.key)?;
         self.objects = self.objects.saturating_add(objects);
         self.bytes = self.bytes.saturating_add(bytes);
-        let budget = job.claim.budget();
+        let budget = scope.claim.budget();
         if self.objects > budget.max_files || self.bytes > budget.max_bytes {
             return Err(refused_error(wire::ErrorCode::BudgetExhausted));
         }
@@ -415,7 +420,7 @@ fn project(
             &snapshot,
             permit,
             library,
-            job,
+            &scope,
             &mut spend,
             PageRules {
                 include_inactive: request.include_inactive,
@@ -469,7 +474,7 @@ fn project_pages(
     snapshot: &AcceptedSnapshot<'_, crate::publication::LocalHistoryPolicy>,
     permit: &Permit,
     library: &wire::Id,
-    job: &PublishedJob,
+    scope: &Scope<'_>,
     spend: &mut InputSpend,
     rules: PageRules<'_>,
 ) -> Result<PageProjection> {
@@ -477,9 +482,9 @@ fn project_pages(
     permit
         .check_path(library, &wire::RelativePath::new(okf::SCHEMA_PATH)?)
         .map_err(refused_error)?;
-    let schema = snapshot.scope_schema_bounded(spend.remaining(job))?;
+    let schema = snapshot.scope_schema_bounded(spend.remaining(scope))?;
     spend.add(
-        job,
+        scope,
         0,
         schema.as_ref().map_or(0, |schema| schema.len() as u64),
     )?;
@@ -494,20 +499,20 @@ fn project_pages(
         }
     }
     let mut holds =
-        snapshot.hidden_conflict_targets(&paths, spend.remaining(job), |objects, bytes| {
+        snapshot.hidden_conflict_targets(&paths, spend.remaining(scope), |objects, bytes| {
             spend
-                .add(job, objects, bytes)
+                .add(scope, objects, bytes)
                 .map_err(|_| knowledge_storage::Error::Budget)
         })?;
     let now = time::OffsetDateTime::now_utc();
     let mut visible_refs = BTreeSet::new();
     let mut projected = Vec::new();
     for path in &paths {
-        spend.add(job, 1, 0)?;
-        let Some(body) = snapshot.page_bounded(path, spend.remaining(job))? else {
+        spend.add(scope, 1, 0)?;
+        let Some(body) = snapshot.page_bounded(path, spend.remaining(scope))? else {
             continue;
         };
-        spend.add(job, 0, body.len() as u64)?;
+        spend.add(scope, 0, body.len() as u64)?;
         let Some(relative) = path.strip_prefix("pages/") else {
             continue;
         };
@@ -596,6 +601,30 @@ fn project_pages(
     })
 }
 
+/// Return the accepted body of an existing editable page using the shared current eligibility gate.
+pub(crate) fn editable_body(
+    snapshot: &AcceptedSnapshot<'_, crate::publication::LocalHistoryPolicy>,
+    permit: &Permit,
+    library: &wire::Id,
+    scope: &Scope<'_>,
+    path: &wire::RelativePath,
+) -> Result<Option<String>> {
+    let mut spend = InputSpend::default();
+    let view = project_pages(
+        snapshot,
+        permit,
+        library,
+        scope,
+        &mut spend,
+        PageRules::default(),
+    )?;
+    Ok(view
+        .pages
+        .into_iter()
+        .find(|page| &page.path == path)
+        .and_then(|page| page.body))
+}
+
 /// Convert a canonical file in the notebook bundle to its logical page ID.
 fn page_id(path: &str) -> Result<wire::RelativePath> {
     let id = path
@@ -666,7 +695,7 @@ pub(crate) fn write_notebook(
             &current,
             permit,
             library,
-            &job,
+            &scope,
             &mut spend,
             PageRules::default(),
         )?;
@@ -692,7 +721,7 @@ pub(crate) fn write_notebook(
                         &pinned,
                         permit,
                         library,
-                        &job,
+                        &scope,
                         &mut spend,
                         PageRules {
                             include_inactive: false,
@@ -1029,7 +1058,7 @@ fn add_bucket(
             return Err(refused_error(code).context("explicit source listing was incomplete"));
         }
     };
-    spend.add(job, progress.examined, progress.bytes_read)?;
+    spend.add(&job.scope(), progress.examined, progress.bytes_read)?;
     for entry in entries {
         if entry.kind != EntryKind::File {
             continue;
@@ -1073,7 +1102,7 @@ fn add_bucket(
         drop(scope);
         let file = source.file()?;
         let size = file.metadata()?.len();
-        spend.add(job, 0, size.saturating_mul(2))?;
+        spend.add(&job.scope(), 0, size.saturating_mul(2))?;
         let mut bytes = Vec::new();
         file.take(size + 1).read_to_end(&mut bytes)?;
         source.check()?;

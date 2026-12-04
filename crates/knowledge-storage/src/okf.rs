@@ -255,6 +255,14 @@ pub fn is_page_path(path: &str) -> bool {
             .all(|part| !matches!(part, "" | "." | ".." | ".git" | ".omni"))
 }
 
+/// Return the exact authored header of an OKF page, including its delimiters and line endings.
+/// Missing or malformed front matter supplies no header.
+pub fn authored_header(text: &str) -> Option<&str> {
+    let (frontmatter, body) = split_document(text).ok()?;
+    frontmatter?;
+    text.get(..text.len() - body.len())
+}
+
 /// Returns borrowed frontmatter and body without rewriting delimiters, comments, or values.
 fn split_document(text: &str) -> Result<(Option<&str>, &str), &'static str> {
     let Some(rest) = text

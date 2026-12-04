@@ -35,6 +35,9 @@ The governed Query host ranks a private lexical view of the admitted published r
 It checks current path access through delivery and labels explicitly included local source evidence.
 Native notebook listing and pinned reads use the same accepted-page projection before search ranking.
 An earlier read also checks the current eligible page and its references before writing exact bytes from the requested publication.
+The shell's native save binds one exact payload to its selected directory and marker, including the library, logical page ID and accepted base.
+The save reuses the current notebook projection, observes the complete live page through Storage, and requires the original front matter in the draft.
+The CLI and shell both use Storage's confirmed integration to install changed bytes and advance the accepted ref.
 
 Build `parser-worker` from `knowledge-processing` before running opaque extraction. Installed binaries require that real helper beside the executable; tests with a private target set `KNOWLEDGE_PROCESSING_PARSER_WORKER` to its exact built path. Run the headless suites with `--test-threads=1`: otherwise unrelated opaque-fixture tests can legitimately compete for M3's full-available-memory child promise and return typed waiting-memory. Dedicated concurrency tests still run their real concurrent work. Preserve those contention receipts, do not treat them as successful jobs.
 

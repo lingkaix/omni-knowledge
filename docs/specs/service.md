@@ -438,6 +438,11 @@ The listing labels every result with its selected `library_id` and `notebook_rev
 The read emits exact Markdown, or a JSON object containing `library_id`, `page_id`, `notebook_revision`, `content_digest` and `content`.
 Notebook CLI refusals emit a typed `code` with a nonzero exit.
 
+The local shell issues one trusted native approval for an exact `saveText` payload before passing it to the bridge.
+The payload binds the selected library, logical page ID, accepted base revision and the full draft with its existing authored header.
+The saved result carries the accepted revision, the complete content digest and whether the save made an integration.
+A stale accepted base gives a typed conflict with the verified current revision and the original draft.
+
 `omni serve --stdio` directly serves MCP; `omni mcp --stdio` proxies the daemon for multiple clients.
 MCP uses JSON-RPC lifecycle and `tools/list`/`tools/call`; tool names equal permitted `Command.op` values and arguments are the command fields excluding `op`.
 Tool results carry the `Response` as structured content and equivalent JSON text, with `isError` true only for `result.type: "error"`.

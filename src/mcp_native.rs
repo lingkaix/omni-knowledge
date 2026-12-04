@@ -132,6 +132,16 @@ impl NativeQueryHost {
         json: bool,
         output: &mut impl Write,
     ) -> Result<()> {
+        Self::with_notebook_scope(kb, |kb, permit, library| {
+            governed_query::write_notebook(kb, permit, library, command, json, output)
+        })
+    }
+
+    /// Hold the selected notebook's native read permit throughout a foreground operation.
+    pub(crate) fn with_notebook_scope<T>(
+        kb: KnowledgeBase,
+        run: impl FnOnce(&KnowledgeBase, &wire::authority::Permit, &wire::Id) -> Result<T>,
+    ) -> Result<T> {
         if !crate::publication::LocalHistory::governs(&kb)? {
             return Err(refusal(wire::ErrorCode::NotFound));
         }
@@ -151,7 +161,7 @@ impl NativeQueryHost {
         let permit = service
             .native_scope(&host.session, &browse, None)
             .map_err(refusal)?;
-        governed_query::write_notebook(&host.libraries[0], &permit, library, command, json, output)
+        run(&host.libraries[0], &permit, library)
     }
 
     /// Select the actual local homes, activate their native corpus, then install agent policy.
