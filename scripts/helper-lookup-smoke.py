@@ -110,13 +110,18 @@ def build_harness(work: Path, name: str, source: Path, crates: list[str]) -> Pat
     """Compile one public-API harness outside the workspace, offline, at two jobs."""
     project = work / name
     write_project(project, name, source, crates)
+    # A fresh lock refuses the yanked pin already recorded in the workspace lock.
+    # Copy that lock and let metadata add only this harness, keeping those pins.
+    shutil.copy2(REPO / "Cargo.lock", project / "Cargo.lock")
     env = os.environ.copy()
     env["CARGO_NET_OFFLINE"] = "true"
     env["CARGO_BUILD_JOBS"] = "2"
     target_dir = env.get("CARGO_TARGET_DIR") or str(REPO / "target")
     subprocess.run(
-        ["cargo", "generate-lockfile", "--manifest-path", str(project / "Cargo.toml"), "--offline"],
+        ["cargo", "metadata", "--offline", "--format-version", "1",
+         "--manifest-path", str(project / "Cargo.toml")],
         check=True, cwd=project, env=env, timeout=180,
+        stdout=subprocess.DEVNULL,
     )
     subprocess.run(
         ["cargo", "build", "--manifest-path", str(project / "Cargo.toml"), "--offline", "--locked",
