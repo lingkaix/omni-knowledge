@@ -47,7 +47,7 @@ pub enum ManifestState {
 }
 
 /// Exactly one authored text tree; selecting it does not create or rename directories.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TextRoot {
     /// New-library authored tree.

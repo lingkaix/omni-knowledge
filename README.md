@@ -48,7 +48,7 @@ Do not remove the parser for normal use.
 ## Exclude Library Paths From Search
 
 Set `"index_exclude": ["logs", "tools", "wiki/**/*.json"]` in the library's `omni-knowledge.json`.
-Omni keeps the original files and prunes the matched files or directories before indexing.
+Omni keeps the originals and prunes matched files from indexing. In the declared text root it still walks matching directories for Markdown pages.
 Run `omni --root LIBRARY --json index` to rebuild and see the `excluded` count.
 See the [corpus exclusion rules](docs/specs/storage.md#library-corpus-exclusions) for the pattern syntax and counting rules.
 

@@ -816,9 +816,11 @@ fn walk<P: LocalReadPolicy>(
                         progress(examined, bytes_read, started),
                     ));
                 };
-                if outside(path.as_str(), &admission.outside)
-                    || mount.corpus_excludes(path.as_str())
-                {
+                if outside(path.as_str(), &admission.outside) {
+                    continue;
+                }
+                let excluded = mount.corpus_excludes(path.as_str());
+                if excluded && !mount.corpus.protects_descendants(path.as_str()) {
                     continue;
                 }
                 let observed = {
@@ -830,6 +832,9 @@ fn walk<P: LocalReadPolicy>(
                         }
                     }
                 };
+                if excluded && observed.kind != native::NodeKind::Directory {
+                    continue;
+                }
                 if observed.kind == native::NodeKind::Unsupported {
                     return Ok(partial(
                         entries,

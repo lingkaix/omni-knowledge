@@ -44,6 +44,13 @@ impl Fixture {
         command
     }
 
+    /// Starts the actual compatibility index for this fixture.
+    fn index_command(&self) -> Command {
+        let mut command = self.command();
+        command.arg("--root").arg(&self.root).arg("index");
+        command
+    }
+
     /// Executes one CLI call and decodes its successful structured output.
     fn run(&self, command: &mut Command) -> Value {
         let output = command.output().unwrap();
@@ -96,6 +103,80 @@ impl Fixture {
 /// Converts expected paths to a set without depending on lexical rank.
 fn paths(values: &[&str]) -> BTreeSet<String> {
     values.iter().map(|path| (*path).to_owned()).collect()
+}
+
+/// Checks that a real command refuses the authored rule and identifies it in the diagnostic.
+fn assert_rule_refusal(command: &mut Command, rule: &str) {
+    let output = command.output().unwrap();
+    assert!(
+        !output.status.success(),
+        "{command:?} accepted the protected index_exclude rule {rule:?}: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let diagnostic: Value = serde_json::from_slice(&output.stderr).unwrap();
+    let message = diagnostic["error"].as_str().unwrap();
+    assert!(
+        message.contains("index_exclude") && message.contains(rule),
+        "refusal does not identify index_exclude and its rule: {message}"
+    );
+}
+
+/// Refusal leaves both existing query hits and the compatibility selector recoverable.
+#[test]
+fn excluding_declared_pages_refuses_without_replacing_the_generation() {
+    let fixture = Fixture::new();
+    fixture.write(ALLOWED, TOKEN);
+    fixture.run(&mut fixture.index_command());
+    let pointer = fixture.root.join(".omni/current.json");
+    let old_pointer = fs::read(&pointer).unwrap();
+    let before = fixture.search("grep");
+    assert_eq!(before.1, paths(&[ALLOWED]));
+    let marker = fixture.root.join(CONFIG_FILE);
+    let original = fs::read(&marker).unwrap();
+
+    fixture.set_rules(&["pages"]);
+    assert_rule_refusal(&mut fixture.index_command(), "pages");
+    assert_eq!(fs::read(&pointer).unwrap(), old_pointer);
+    assert_rule_refusal(
+        fixture.command().arg("--root").arg(&fixture.root).args([
+            "search",
+            TOKEN,
+            "--mode",
+            "grep",
+            "--canonical",
+        ]),
+        "pages",
+    );
+
+    fs::write(&marker, original).unwrap();
+    assert_eq!(fixture.search("grep"), before);
+    assert_eq!(fs::read(&pointer).unwrap(), old_pointer);
+}
+
+/// A dump glob leaves Markdown traversable even inside an active wiki's matching directory.
+#[test]
+fn wiki_dump_glob_preserves_markdown_below_a_matching_directory() {
+    let fixture = Fixture::new();
+    let marker = fixture.root.join(CONFIG_FILE);
+    let mut config: Value = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+    config["text_root"] = json!("wiki");
+    config["index_exclude"] = json!(["wiki/**/*.json"]);
+    fs::write(&marker, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+
+    let note = "wiki/archive.json/keep.md";
+    let dump = "wiki/archive.json/ignored.json";
+    let dump_contents = json!({"content": TOKEN}).to_string();
+    fixture.write(note, TOKEN);
+    fixture.write(dump, &dump_contents);
+    let index = fixture.run(&mut fixture.index_command());
+    assert_eq!(index[0]["report"]["excluded"].as_u64(), Some(1));
+    let (_, hits) = fixture.search("grep");
+    assert_eq!(hits, paths(&[note]));
+    assert_eq!(fs::read_to_string(fixture.root.join(note)).unwrap(), TOKEN);
+    assert_eq!(
+        fs::read_to_string(fixture.root.join(dump)).unwrap(),
+        dump_contents
+    );
 }
 
 /// Rules prune excluded paths before reconciliation and evict warm hits without changing originals.

@@ -472,12 +472,12 @@ mod admitted {
     /// Admit resident snapshot input and the working copy before running a compatibility build.
     pub(super) fn memory_funded<T>(
         kb: &KnowledgeBase,
-        patterns: Option<&[String]>,
+        config: Option<&Config>,
         funding: &mut Funding<'_>,
         body: impl FnOnce(&mut Funding<'_>, &knowledge_local::CorpusFilter) -> Result<T>,
     ) -> Result<T> {
-        let build = patterns.is_some();
-        let filter_memory = if patterns.is_some_and(|patterns| !patterns.is_empty()) {
+        let build = config.is_some();
+        let filter_memory = if config.is_some_and(|config| !config.index_exclude.is_empty()) {
             knowledge_local::CorpusFilter::MEMORY_BYTES
         } else {
             0
@@ -498,7 +498,10 @@ mod admitted {
             )?),
             copy_remaining: std::sync::Mutex::new(0),
         };
-        let filter = knowledge_local::CorpusFilter::compile(patterns.unwrap_or_default())?;
+        let filter = config
+            .map(Config::corpus_filter)
+            .transpose()?
+            .unwrap_or_default();
         let mut copies = 0u64;
         let mut bytes = 0_u64;
         if let Ok(file) = File::open(kb.root.join(".omni/current.json")) {
@@ -1801,6 +1804,9 @@ pub struct Config {
     pub version: u32,
     /// Display name for this library.
     pub name: String,
+    /// Manifest-declared authored text directory, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_root: Option<knowledge_core::manifest::TextRoot>,
     /// Optional library-relative globs pruned before indexing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub index_exclude: Vec<String>,
@@ -1816,6 +1822,30 @@ pub struct Config {
     /// Local Whisper model path; never downloaded implicitly.
     #[serde(default)]
     pub whisper_model: Option<PathBuf>,
+}
+
+impl Config {
+    /// Selects the declared authored text root or the retained layout for legacy manifests.
+    fn corpus_text_root(&self) -> knowledge_core::manifest::TextRoot {
+        self.text_root
+            .unwrap_or(knowledge_core::manifest::TextRoot::Wiki)
+    }
+
+    /// Compiles the sole corpus matcher for this manifest and its declared text root.
+    fn corpus_filter(
+        &self,
+    ) -> Result<knowledge_local::CorpusFilter, knowledge_local::CorpusFilterError> {
+        knowledge_local::CorpusFilter::compile(&self.index_exclude, self.corpus_text_root())
+    }
+}
+
+/// Identifies bookkeeping entries skipped by both the compatibility index and its status walk.
+fn internal_index_entry(root: &Path, entry: &walkdir::DirEntry) -> bool {
+    matches!(entry.file_name().to_str(), Some(".omni" | ".git"))
+        || matches!(
+            entry.path().strip_prefix(root).ok().and_then(Path::to_str),
+            Some(CONFIG_FILE | ".DS_Store" | "journal")
+        )
 }
 
 /// Editable metadata for one root-relative file; retained independently of indexes.
@@ -2123,6 +2153,7 @@ impl KnowledgeBase {
         let config = Config {
             version: 2,
             name: name.to_owned(),
+            text_root: Some(knowledge_core::manifest::TextRoot::Pages),
             index_exclude: Vec::new(),
             library_id: Some(uuid::Uuid::new_v4().to_string()),
             embedding: None,
@@ -2150,7 +2181,7 @@ impl KnowledgeBase {
                 "version": 2,
                 "name": config.name,
                 "library_id": config.library_id,
-                "text_root": "pages",
+                "text_root": config.text_root,
                 "mounts": [],
                 "exposure": {"mode":"off", "sensitive":false, "excluded_paths":[], "transports":[]},
                 "convention_version": "0.2"
@@ -2306,7 +2337,8 @@ impl KnowledgeBase {
         let config = storage::read_config(&self.root)?;
         admitted::memory_funded(
             self,
-            Some(&config.index_exclude),
+            // Use one current manifest for the memory quote and the actual index walk.
+            Some(&config),
             funding,
             |funding, filter| {
                 let _lock = self.writer_lock()?;
@@ -2719,10 +2751,7 @@ impl KnowledgeBase {
         while let Some(entry) = walker.next() {
             let entry = entry?;
             let directory = entry.file_type().is_dir();
-            if matches!(entry.file_name().to_str(), Some(".omni" | ".git"))
-                || entry.path() == self.root.join(CONFIG_FILE)
-                || entry.path() == self.root.join(".DS_Store")
-            {
+            if internal_index_entry(&self.root, &entry) {
                 if directory {
                     walker.skip_current_dir();
                 }
@@ -2736,7 +2765,7 @@ impl KnowledgeBase {
                 .strip_prefix(&self.root)?
                 .to_str()
                 .context("source path is not UTF-8")?;
-            if filter.excludes(relative) {
+            if filter.excludes(relative) && (!directory || !filter.protects_descendants(relative)) {
                 excluded += 1;
                 if directory {
                     walker.skip_current_dir();
@@ -2757,7 +2786,7 @@ impl KnowledgeBase {
     /// Collects the current source enumeration for the native parity fixture.
     #[cfg(test)]
     fn source_paths(&self) -> Result<Vec<String>> {
-        let filter = knowledge_local::CorpusFilter::compile(&self.config.index_exclude)?;
+        let filter = self.config.corpus_filter()?;
         let mut result = Vec::new();
         self.visit_index_paths(&filter, |_, relative| {
             result.push(relative.to_owned());
@@ -3092,7 +3121,7 @@ pub mod native_service {
     fn selected_index_filter(
         root: &File,
         marker: &[u8; 32],
-        stored_id: Option<&str>,
+        config: &Config,
     ) -> Result<(knowledge_local::CorpusFilter, Option<Work>)> {
         let holding = match Work::reserve(
             Reservation {
@@ -3109,6 +3138,8 @@ pub mod native_service {
             #[serde(default)]
             library_id: Option<String>,
             #[serde(default)]
+            text_root: Option<knowledge_core::manifest::TextRoot>,
+            #[serde(default)]
             index_exclude: Vec<String>,
         }
         let mut bytes = Vec::new();
@@ -3123,10 +3154,13 @@ pub mod native_service {
         );
         let settings: Settings = serde_json::from_slice(&bytes)?;
         anyhow::ensure!(
-            settings.library_id.as_deref() == stored_id,
+            settings.library_id == config.library_id && settings.text_root == config.text_root,
             "selected library identity changed",
         );
-        let filter = knowledge_local::CorpusFilter::compile(&settings.index_exclude)?;
+        let filter = knowledge_local::CorpusFilter::compile(
+            &settings.index_exclude,
+            config.corpus_text_root(),
+        )?;
         drop((settings, bytes));
         let credit = filter.fingerprint().is_some().then_some(holding);
         Ok((filter, credit))
@@ -3187,7 +3221,7 @@ pub mod native_service {
             let marker = current_marker(&selected_root)
                 .map_err(|_| anyhow::anyhow!("native marker unavailable"))?;
             let (corpus_filter, index_credit) =
-                selected_index_filter(&selected_root, &marker, kb.config.library_id.as_deref())?;
+                selected_index_filter(&selected_root, &marker, &current.config)?;
             let selection = owner
                 .select_current(
                     library.clone(),

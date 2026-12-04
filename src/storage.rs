@@ -616,7 +616,10 @@ fn json_control_memory(control_extent: u64) -> Result<u64> {
 
 /// Compares a committed legacy snapshot to the current manifest's corpus selection.
 fn check_index_filter(config: &Config, snapshot: &Snapshot) -> Result<()> {
-    let fingerprint = knowledge_local::CorpusFilter::fingerprint_for(&config.index_exclude);
+    let fingerprint = knowledge_local::CorpusFilter::fingerprint_for(
+        &config.index_exclude,
+        config.corpus_text_root(),
+    );
     anyhow::ensure!(
         fingerprint == snapshot.index_filter,
         "library index exclusions changed; rebuild this library's index",

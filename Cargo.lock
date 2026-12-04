@@ -4167,6 +4167,7 @@ dependencies = [
  "knowledge-processing",
  "libc",
  "regex",
+ "regex-automata",
  "rustix 1.1.5",
  "sha2 0.10.9",
 ]

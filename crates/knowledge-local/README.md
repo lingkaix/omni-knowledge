@@ -30,7 +30,8 @@ A path equal to an outside scope, or a descendant of one, is refused before look
 A prefix that does not end on a path boundary is not an exclusion (`hidden` does not exclude `hidden-file`).
 
 The native consumer can bind the [library corpus filter](../../docs/specs/storage.md#library-corpus-exclusions) to its inventory view.
-`visit_corpus` counts matching entry roots and prunes each one before lookup, traversal, or byte verification.
+The compiler refuses globs that overlap reserved paths and matches protected pages against the manifest's text root.
+`visit_corpus` counts matching entries it prunes before body verification. It descends through matching directories inside the text root.
 The filter contributes to the corpus scan identity. It conveys no read authority.
 
 ## Operations

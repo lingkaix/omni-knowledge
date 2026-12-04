@@ -142,7 +142,8 @@ impl<P: LocalReadPolicy> LocalMount<P> {
                     if outside(path.as_str(), &a.outside) {
                         continue;
                     }
-                    if self.corpus_excludes(path.as_str()) {
+                    let matches_rule = self.corpus_excludes(path.as_str());
+                    if matches_rule && !self.corpus.protects_descendants(path.as_str()) {
                         *excluded += 1;
                         continue;
                     }
@@ -150,6 +151,10 @@ impl<P: LocalReadPolicy> LocalMount<P> {
                         Ok(o) => o,
                         Err(e) => return stop_or_err(vec![], examined, bytes_read, started, e),
                     };
+                    if matches_rule && observed.kind != native::NodeKind::Directory {
+                        *excluded += 1;
+                        continue;
+                    }
                     let kind = match observed.kind {
                         native::NodeKind::File => EntryKind::File,
                         native::NodeKind::Directory => EntryKind::Directory,

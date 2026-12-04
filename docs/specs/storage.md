@@ -53,7 +53,8 @@ The array contains positive, library-relative glob patterns.
 Use slash-separated names without a leading or trailing slash.
 `*` and `?` match within a path component. `**` can span directories.
 Each pattern is rooted at the selected library, and matching is case-sensitive.
-A matched directory prunes the entire subtree before any of its contents are walked, verified, or indexed.
+A matched directory outside the declared text root prunes its entire subtree before walking its contents.
+Inside the declared text root, the walker still descends through matching directories to find authored pages. Matching files remain excluded.
 For example, `["logs", "tools", "wiki/**/*.json"]` keeps those entries out of the corpus.
 The files remain in their authored locations and can stay tracked by Git.
 
@@ -61,8 +62,11 @@ An omitted or empty array uses the default corpus.
 The setting permits up to 64 patterns of at most 256 UTF-8 bytes each.
 Negation, bracket classes, braces, and backslash escapes are unsupported.
 Invalid rules refuse corpus construction.
+Any glob that can match a reserved path refuses corpus construction and identifies the authored rule.
+Reserved paths include `omni-knowledge.json`, `.omni`, `.git`, `journal` and its descendants, `sources` and its descendants, `schema/scope-schema.yaml` and its parent, the manifest text root, and its Markdown pages at every depth.
+The protected Markdown pages include `index.md` and `log.md` in the declared root.
 This setting determines corpus membership. Direct file operations still follow the existing exposure and ownership policy.
-Changing the rules gives the corpus a new identity.
+Changing the rules or the text root of a filtered corpus gives it a new identity.
 Foreground native search refreshes that corpus before retrieval.
 The compatibility index needs an explicit `omni index` after the setting changes.
 The local index report counts pruned entry roots in `excluded`. Each pruned directory counts once.

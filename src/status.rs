@@ -845,7 +845,7 @@ fn compare_sources(
     let _corpus_charge = (!kb.config.index_exclude.is_empty())
         .then(|| reserve_status_metadata(knowledge_local::CorpusFilter::MEMORY_BYTES))
         .transpose()?;
-    let filter = knowledge_local::CorpusFilter::compile(&kb.config.index_exclude)?;
+    let filter = kb.config.corpus_filter()?;
     let indexed: BTreeMap<_, _> = summary
         .records
         .iter()
@@ -863,29 +863,24 @@ fn compare_sources(
             "source scan budget exceeded; use a manual index refresh for complete reconciliation"
         );
         let entry = entry?;
+        let directory = entry.file_type().is_dir();
         if entry.depth() > 0
-            && entry
-                .path()
-                .strip_prefix(&kb.root)?
-                .to_str()
-                .is_some_and(|path| filter.excludes(path))
+            && (crate::internal_index_entry(&kb.root, &entry)
+                || entry
+                    .path()
+                    .strip_prefix(&kb.root)?
+                    .to_str()
+                    .is_some_and(|path| {
+                        filter.excludes(path) && (!directory || !filter.protects_descendants(path))
+                    }))
         {
-            if entry.file_type().is_dir() {
+            if directory {
                 walker.skip_current_dir();
             }
             continue;
         }
-        if entry.depth() > 0
-            && entry.file_type().is_dir()
-            && (matches!(entry.file_name().to_str(), Some(".omni" | ".git"))
-                || storage::has_marker(entry.path())?)
-        {
+        if entry.depth() > 0 && directory && storage::has_marker(entry.path())? {
             walker.skip_current_dir();
-            continue;
-        }
-        if entry.file_type().is_file()
-            && matches!(entry.file_name().to_str(), Some(".git" | ".omni"))
-        {
             continue;
         }
         if !entry.file_type().is_file() {
@@ -896,9 +891,6 @@ fn compare_sources(
             .strip_prefix(&kb.root)?
             .to_str()
             .context("Source path is not UTF-8")?;
-        if relative == CONFIG_FILE || relative == ".DS_Store" {
-            continue;
-        }
         let metadata = entry.metadata()?;
         if let Some(record) = remaining.remove(relative) {
             if metadata.len() != record.size || modified_ms(&metadata)? != record.modified {

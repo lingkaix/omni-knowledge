@@ -670,7 +670,10 @@ fn tree_newer(
         let entry = entry?;
         let name = entry.file_name();
         let relative = prefix.join(&name);
-        if relative.to_str().is_some_and(|path| filter.excludes(path)) {
+        if let Some(path) = relative.to_str()
+            && filter.excludes(path)
+            && (!filter.protects_descendants(path) || !entry.file_type()?.is_dir())
+        {
             continue;
         }
         let mut path = std::path::PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
