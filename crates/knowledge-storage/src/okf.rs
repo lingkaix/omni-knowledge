@@ -4,7 +4,8 @@ mod governed;
 mod references;
 pub use governed::{
     LocalSourcePointer, PageReference, PublishedPage, inspect_published_page, local_page_reference,
-    local_source_pointer, observation_conflict_subjects, page_reference,
+    local_page_reference_in_root, local_source_pointer, observation_conflict_subjects,
+    page_id_path, page_reference, page_reference_in_root,
 };
 pub use references::registered_source_reference;
 mod schema;
@@ -12,7 +13,7 @@ mod yaml;
 
 use serde::Serialize;
 use serde_yaml::{Mapping, Value};
-use std::sync::LazyLock;
+use std::{collections::BTreeSet, sync::LazyLock};
 use uuid::Uuid;
 
 use self::schema::ScopeSchema;
@@ -187,16 +188,16 @@ fn inspect(
     schema: Option<&str>,
     check: Check,
     mut target_exists: impl FnMut(&str) -> bool,
-) -> (Report, Option<Mapping>) {
+) -> (Report, Option<Mapping>, BTreeSet<String>) {
     let mut report = Report::new(library_id);
     if !is_page_path(path) {
         report.error("okf.invalid_path", "path");
-        return (report, None);
+        return (report, None, BTreeSet::new());
     }
     let Ok((frontmatter, body)) = split_document(content).inspect_err(|code| {
         report.error(code, "frontmatter");
     }) else {
-        return (report, None);
+        return (report, None, BTreeSet::new());
     };
     let filename = path.rsplit('/').next().unwrap_or_default();
     let Ok(fields) = frontmatter
@@ -204,25 +205,25 @@ fn inspect(
         .transpose()
         .inspect_err(|code| report.error(code, "frontmatter"))
     else {
-        return (report, None);
+        return (report, None, BTreeSet::new());
     };
     if matches!(filename, "index.md" | "log.md") {
         validate_reserved(path, filename, fields.as_ref(), body, &mut report);
-        references::links(path, body, None, &mut target_exists, &mut report);
+        let links = references::links(path, body, None, &mut target_exists, &mut report);
         if report.errors.is_empty() {
             report.conformance = Conformance::Reserved;
         }
-        return (report, None);
+        return (report, None, links);
     }
     let Some(fields) = fields else {
         report.error("okf.missing_frontmatter", "frontmatter");
-        return (report, None);
+        return (report, None, BTreeSet::new());
     };
     validate_profile(&fields, &mut report);
     if let Some(schema) = ScopeSchema::load(schema, &mut report) {
         schema.validate(&fields, check, &mut report);
     }
-    references::links(
+    let links = references::links(
         path,
         body,
         fields.get("sources"),
@@ -232,7 +233,7 @@ fn inspect(
     if report.errors.is_empty() {
         report.conformance = Conformance::ScopeSchemaValid;
     }
-    (report, Some(fields))
+    (report, Some(fields), links)
 }
 
 /// Check the exact bytes of a proposed scope schema with the same rules used for authored pages.

@@ -42,6 +42,8 @@ Errors never reflect submitted strings or Git stderr.
 The existing M1 prepare/install/publish signatures remain unchanged.
 `proposals(after: Option<&str>, limit: usize, &Claim) -> Result<ProposalPage, Error>` enumerates only the qualified direct app-proposal namespace, with bounded actual Git output and an exclusive continuation ID.
 A bounded native namespace-glob union implements the exclusive ASCII cursor without all-ref output, a local branch index or a dependency on newer Git's `--start-after` flag.
+`pending_proposals` pages the same namespace and filters out candidates already reachable from the confirmed current accepted revision.
+Its caller applies current access to the affected paths before counting or delivering a proposal.
 `proposal_diff(proposal_id, &Claim) -> Result<ProposalDiff, Error>` returns the actual proposal, current expected accepted base, complete patch/digest/affected paths, and refuses observed tuple drift.
 `commits(start: Option<&Oid>, limit, &Claim) -> Result<CommitPage, Error>` pages actual accepted first-parent history and requalifies a supplied continuation against accepted ancestry.
 `version(&Oid, &Claim) -> Result<CommitInfo, Error>` and `version_text(&Oid, path, &Claim) -> Result<String, Error>` require actual accepted/proposal ancestry; an unrelated branch or orphan hash is not public read authority.

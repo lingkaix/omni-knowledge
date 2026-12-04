@@ -16,6 +16,18 @@ pub struct PublishedPage {
     pub source_refs: Vec<String>,
     /// Targets of a draft or active unresolved Observation, used before ranking any pages.
     pub conflict_subjects: Vec<String>,
+    /// Whether the validated type is Rule.
+    pub is_rule: bool,
+    /// Authored task subject identifiers.
+    pub applies_to: Vec<String>,
+    /// Authored predecessor page IDs.
+    pub supersedes: Vec<String>,
+    /// Bundle-relative Markdown page links normalized by the OKF validator.
+    pub local_links: BTreeSet<String>,
+    /// True when the author explicitly records the absence of an enforcing check.
+    pub unbacked: bool,
+    /// Optional review due date, which does not affect eligibility.
+    pub review_by: Option<OffsetDateTime>,
     visible_sensitivity: bool,
     reviewed: bool,
     conflict: bool,
@@ -34,9 +46,18 @@ impl PublishedPage {
     /// Evaluate governed visibility at one query instant, with an optional lifecycle inspection.
     /// Scope access, required reference access and holds from other pages are checked separately.
     pub fn eligible(&self, now: OffsetDateTime, include_inactive: bool) -> bool {
+        !self.conflict && self.within_lifecycle(now, include_inactive)
+    }
+
+    /// Report an unresolved conflict that otherwise passes current active lifecycle checks.
+    pub fn unresolved_conflict(&self, now: OffsetDateTime) -> bool {
+        self.conflict && self.within_lifecycle(now, false)
+    }
+
+    /// Check lifecycle and disclosure restrictions independent of a page's own conflict status.
+    fn within_lifecycle(&self, now: OffsetDateTime, include_inactive: bool) -> bool {
         self.visible_sensitivity
             && self.reviewed
-            && !self.conflict
             && (include_inactive
                 || (self.active
                     && !self.stale
@@ -54,7 +75,7 @@ pub fn inspect_published_page(
     schema: Option<&str>,
     target_exists: impl FnMut(&str) -> bool,
 ) -> Option<PublishedPage> {
-    let (report, fields) = inspect(
+    let (report, fields, mut local_links) = inspect(
         library_id,
         path,
         content,
@@ -77,12 +98,19 @@ pub fn inspect_published_page(
     let active = get("openkit_status") == Some("active");
     let conflict = get("conflict_status") == Some("unresolved")
         && matches!(get("type"), Some("Claim" | "Observation"));
+    local_links.retain(|target| target.ends_with(".md"));
     Some(PublishedPage {
         title: get("title")?.to_owned(),
         description: get("description").unwrap_or_default().to_owned(),
         tags: list("tags"),
         source_refs: list("source_refs"),
         conflict_subjects: unresolved_subjects(&fields),
+        is_rule: get("type") == Some("Rule"),
+        applies_to: list("applies_to"),
+        supersedes: list("supersedes"),
+        local_links,
+        unbacked: strings(fields.get("enforced_by")).is_some_and(|values| values == ["none"]),
+        review_by: get("review_by").and_then(timestamp_value),
         visible_sensitivity: matches!(get("sensitivity"), Some("public" | "normal" | "internal")),
         reviewed: matches!(get("review_state"), Some("accepted" | "user-authored")),
         conflict,
@@ -91,6 +119,11 @@ pub fn inspect_published_page(
         stale_after: get("stale_after").and_then(timestamp_value),
         fired: report.fired_event == Some(true),
     })
+}
+
+/// Map a validated OKF page ID to its Markdown path under the manifest's text root.
+pub fn page_id_path(text_root: &str, id: &str) -> String {
+    format!("{text_root}/{id}.md")
 }
 
 /// Read unresolved Observation targets from a well-formed concept, including draft directives.
@@ -141,6 +174,15 @@ impl PageReference<'_> {
 /// Parse a canonical same-Workspace page reference and retain its optional exact-byte pin.
 /// The portable Workspace ID identifies the selected local notebook in standalone Omni.
 pub fn page_reference<'a>(reference: &'a str, workspace: &str) -> Option<PageReference<'a>> {
+    page_reference_in_root(reference, workspace, "pages")
+}
+
+/// Resolve a same-Workspace page reference and its pin under the selected manifest text root.
+pub fn page_reference_in_root<'a>(
+    reference: &'a str,
+    workspace: &str,
+    text_root: &str,
+) -> Option<PageReference<'a>> {
     if !references::openkit_reference(reference, true) {
         return None;
     }
@@ -153,7 +195,7 @@ pub fn page_reference<'a>(reference: &'a str, workspace: &str) -> Option<PageRef
     let (_, path) = path.split_once('/')?;
     let decoded = percent_decode_str(path).decode_utf8().ok()?;
     Some(PageReference {
-        path: format!("pages/{decoded}.md"),
+        path: page_id_path(text_root, &decoded),
         pin,
     })
 }
@@ -162,6 +204,16 @@ pub fn page_reference<'a>(reference: &'a str, workspace: &str) -> Option<PageRef
 /// Callers resolving the reference's evidence must instead retain the pin through `page_reference`.
 pub fn local_page_reference(reference: &str, workspace: &str) -> Option<String> {
     page_reference(reference, workspace).map(|target| target.path)
+}
+
+/// Project a valid same-Workspace page reference under the selected manifest text root.
+/// Callers resolving evidence must retain the pin through `page_reference_in_root`.
+pub fn local_page_reference_in_root(
+    reference: &str,
+    workspace: &str,
+    text_root: &str,
+) -> Option<String> {
+    page_reference_in_root(reference, workspace, text_root).map(|target| target.path)
 }
 
 /// Local registration facts read from a visible Source pointer.

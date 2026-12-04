@@ -128,6 +128,28 @@ A multi-TB mount never implies all clips are embedded or a 200 ms whole-corpus e
 Service results cap distinct files at 10,000 and snippets at 500 Unicode characters; larger corpora use pagination/selection or truthful top-k coverage.
 The old result-record bound must not be confused with a complete corpus count or a maximum inventory size.
 
+## Governed Rule Push and Health
+
+`omni rules --applies-to SUBJECT... --budget-bytes 4096 --json` assembles whole active, eligible Rule pages from one accepted publication.
+Subject identifiers match exactly.
+Multiple subjects form a union, and each Rule appears once in canonical page-ID order.
+Each rule contains its library-relative `id` and the exact published UTF-8 page in `content`.
+The compact JSON `rules` array, including delimiters, spends the byte budget.
+An empty array is always permitted because it carries no Rule.
+The report envelope and omitted IDs do not spend the rule budget.
+If the next whole entry would exceed the budget, the command returns the fitting prefix with `complete: false` and reports every remaining matching ID in `omitted_rule_ids`.
+Brief assembly requires a successful command and `complete: true`.
+A missing accepted publication or a corpus read failure returns an error.
+
+`omni health --json` reports counts from the same published corpus and current access.
+`unbacked_active_rules` counts eligible Rules that explicitly declare `enforced_by: [none]`.
+`overdue_reviews` counts eligible pages at or past their `review_by` timestamp.
+`pending_proposals` counts readable proposal candidates outside accepted ancestry, and `max_pending_proposal_age_seconds` gives the oldest Git committer age or null when no candidate is visible.
+`unresolved_conflicts` counts readable conflict records that otherwise pass the active lifecycle checks.
+`broken_links` counts distinct eligible source-page and missing local page-target pairs, including missing supersession targets.
+Excluded targets do not contribute to the count.
+The governed corpus refresh derives subject, reverse supersession, and links from published bytes each time, including when running `omni index`.
+
 ## Disk-Backed Vectors And Generations
 
 `VectorStore` exposes immutable-generation build, open, query, pin, and retire operations.

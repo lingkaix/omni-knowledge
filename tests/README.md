@@ -14,6 +14,7 @@ Tests exercise public library behavior and the real CLI/protocol boundary.
 The interactive test uses Python 3's standard-library PTY support to supply a real controlling terminal on Unix.
 - `governed_query.rs` publishes disposable notebooks through native History and Storage, then checks accepted-snapshot retrieval, disclosure, pinned evidence, conflict holds, and typed failures through the CLI and canonical stdio.
   Set `OMNI_GOVERNED_QUERY_TEST_BIN` at compile time only when qualifying an explicit baseline binary.
+- `python3 -B tests/product_acceptance/governed_rules.py /absolute/path/to/omni` exercises rule push, health, and index rebuild against a real disposable publication on Linux with Git and util-linux `script`.
 - [`product_boundaries/`](product_boundaries/README.md) retains the committed independent B1/B2 process/allocation fixture, including its unchanged limits and current B2 failure.
 - `runtime.rs` exercises discovery and installer outcomes with isolated executables; it does not install Homebrew packages.
 - `status.rs` covers folder classification, bounded freshness checks, derived-state faults, and local service identity without sending source contents.

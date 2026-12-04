@@ -205,3 +205,13 @@ These ports do not assert automatic CLI/MCP routing, installed artifact acceptan
 It resolves page evidence against admitted, conforming bytes from that revision.
 Registered Source evidence uses the current local pointer digest and the native permit for the raw original.
 The permit retains the source descriptors through delivery.
+
+## Governed corpus refresh
+
+`governed_query::refresh_pages` reads the accepted snapshot under native Query authority and applies the published-page gate before building the subject, reverse supersession, and link indexes.
+Search, explicit index refresh, rule push, and health share this refresh path.
+The indexes live only with the admitted request and can be rebuilt from the accepted History bytes.
+Page citations, Markdown link targets, and supersession targets use library-relative Markdown paths under the manifest text root.
+
+`governed_rules.rs` assembles whole rules, measures the compact JSON rule array, and reports every omitted page ID.
+It also combines corpus counters with the History owner's bounded enumeration of pending proposals.

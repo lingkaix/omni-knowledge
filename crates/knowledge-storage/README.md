@@ -6,6 +6,7 @@ On retry, it checks the full affected set against the retained Git preparation a
 The snapshot pins its page and scope schema reads under the selected native scope and claim.
 The snapshot exposes bounded body reads and projects hidden unresolved Observation holds only onto admitted targets.
 A subject pin uses the exact accepted target bytes, even if the live page has changed.
+It supplies the selected manifest text root for resolving page IDs and link targets.
 
 This crate owns home bytes, visible writer observations and inspectable same-filesystem recovery under the [storage owner](../../docs/specs/storage.md).
 It consumes the existing process admission account and [local Git seam](../knowledge-history/README.md); it is neither authority nor another annotation/Git/resource engine.
@@ -47,6 +48,9 @@ A competing destination is never overwritten, and no automatic rollback can over
 An interrupted/conflicting operation retains original, competing and candidate versions with typed recovery facts.
 Inspect observes facts without replay; resume/install/publish are explicit operations under fresh current admission.
 The mechanism does not promise atomic multi-file/filesystem/Git publication or immutable behavior against a malicious same-UID directory mover.
+
+Published OKF inspection returns validated subject and supersession fields, normalized Markdown page links, and optional enforcement and review facts for the native corpus projection.
+Current access and cross-page conflict holds remain with the selected read owner.
 
 ## Current Native Owner And Costs
 
