@@ -193,6 +193,13 @@ impl ScopeSchema {
         (error_count == report.errors.len()).then_some(result)
     }
 
+    /// Checks that all three BWM domain types are permitted by the parsed schema.
+    pub(super) fn allows_bwm(&self) -> bool {
+        ["Claim", "Effect", "Objective"]
+            .iter()
+            .all(|kind| self.allowed["type"].contains(*kind))
+    }
+
     /// Applies domain checks, scope narrowing, and any explicitly enabled authoring rules.
     pub(super) fn validate(&self, fields: &Mapping, check: Check, report: &mut Report) {
         let kind = string(fields.get("type"));

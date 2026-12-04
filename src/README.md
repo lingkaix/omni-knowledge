@@ -7,6 +7,8 @@ The library provides knowledge-base lifecycle and shared search for the CLI and 
 `okf.rs` binds the read-only `validate` command to selected library files and the [storage validator](../crates/knowledge-storage/README.md).
 Extraction, EPUB packaging, embedding requests, and media segmentation each have a separate module.
 `mcp.rs` routes version-2 legacy MCP reads through `mcp_native.rs` and the same native Query annotation owner used by search.
+Direct stdio uses the daemon's catalog projection for tool names.
+`mcp_skills.rs` reads versioned Skill bytes under the selected library, and `mcp_capture.rs` binds a terminal-confirmed summary to the existing Storage and M1 owners.
 A private exact-path predicate selects preview metadata before top-K retention without adding a wire option or read authority.
 The preview borrows Query's typed Source and an admitted extraction from the confined native descriptor through checked output; unknown parser errors retain the exact input in the existing foreground collection owner.
 Version-1 reads remain inspection-only; new libraries use version 2 and old pre-release libraries require fresh init and re-import.

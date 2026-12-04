@@ -55,6 +55,8 @@ Launch the canonical stdio server:
 
 Give each client the absolute executable path and arguments `["--root", "/absolute/path/to/library", "serve", "--stdio"]`.
 This server uses MCP 2025-11-25 and defaults to read-only access.
+It exposes the local Skill catalog and can request a separate terminal confirmation to register a raw summary.
+See the [direct stdio tools](docs/agents.md#direct-stdio-knowledge-tools) for the capture and Skill workflow.
 For existing integrations, `serve-mcp` retains the seven-tool MCP 2024-11-05 interface.
 See [agent operations](docs/agents.md) for that compatibility interface.
 MCP search returns evidence; it does not generate an answer or validate a source's claims.

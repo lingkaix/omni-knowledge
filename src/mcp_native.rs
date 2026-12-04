@@ -95,7 +95,7 @@ impl std::error::Error for FaceRefusal {}
 fn refusal(code: wire::ErrorCode) -> anyhow::Error {
     FaceRefusal(code, None).into()
 }
-fn holding(need: Reservation) -> Result<Holding> {
+pub(crate) fn holding(need: Reservation) -> Result<Holding> {
     match Account::current()?.reserve(need, Origin::BeforeVerification)? {
         Decision::Ready(value) => Ok(value),
         Decision::Waiting(_) => Err(refusal(wire::ErrorCode::Busy)),
@@ -167,6 +167,27 @@ impl NativeQueryHost {
             .iter()
             .map(|s| s.library_id().clone())
             .collect()
+    }
+    /// Resolve a local stdio operation against the actual selected library and a read-only permit.
+    /// An omitted ID means the primary owner-selected root, never a discovered path.
+    pub(crate) fn stdio_scope(
+        &self,
+        library_id: Option<&wire::Id>,
+    ) -> std::result::Result<(&KnowledgeBase, wire::authority::Permit), wire::ErrorCode> {
+        let index = match library_id {
+            Some(id) => self
+                .services
+                .iter()
+                .position(|service| service.library_id() == id),
+            None => Some(0),
+        }
+        .ok_or(wire::ErrorCode::NotExposed)?;
+        let service = &self.services[index];
+        let command = wire::Command::LibraryStatus {
+            library_id: service.library_id().clone(),
+        };
+        let permit = service.native_scope(&self.session, &command, None)?;
+        Ok((&self.libraries[index], permit))
     }
     /// Dispatch another frozen command through the original runtime, retaining its Delivery owner.
     pub fn dispatch(&self, frame: &[u8]) -> Result<wire::runtime::Delivery> {

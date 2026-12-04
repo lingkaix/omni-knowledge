@@ -147,6 +147,86 @@ pub fn mcp_tool_names() -> impl Iterator<Item = &'static str> {
     COMMANDS.iter().copied().filter(|op| mcp_visible(op))
 }
 
+/// Tools of the direct owner-launched stdio face, including the frozen service projection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StdioTool {
+    /// A published frozen wire command with the existing transport and policy checks.
+    Wire(&'static str),
+    /// Governed notebook retrieval.
+    KnowledgeRetrieval,
+    /// List published notebook pages through the notebook owner.
+    NotebookList,
+    /// Submit a candidate through the proposal owner.
+    ProposalDraft,
+    /// List installed skills admitted by the selected workspace schema.
+    SkillList,
+    /// Read one exact file from a digest-identified Skill.
+    SkillContentRead,
+    /// Request native human approval to register one captured summary.
+    SourceRegister,
+}
+
+impl StdioTool {
+    /// Returns the published name used by both direct stdio discovery and dispatch.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Wire(op) => op,
+            Self::KnowledgeRetrieval => "knowledge_retrieval",
+            Self::NotebookList => "knowledge_notebook-list",
+            Self::ProposalDraft => "knowledge_proposal-draft",
+            Self::SkillList => "catalog_skill-list",
+            Self::SkillContentRead => "catalog_skill-content-read",
+            Self::SourceRegister => "knowledge_source-register",
+        }
+    }
+
+    /// Gives the direct stdio argument schema for discovery.
+    pub fn input_schema(self) -> serde_json::Value {
+        use serde_json::json;
+        let fields: &[&str] = match self {
+            Self::SkillList => &[],
+            Self::SkillContentRead => &["skillId", "digest", "path"],
+            Self::SourceRegister => &["libraryId", "title", "content"],
+            _ => return json!({ "type": "object" }),
+        };
+        let properties: serde_json::Map<_, _> = fields
+            .iter()
+            .map(|field| (field.to_string(), json!({ "type": "string" })))
+            .collect();
+        json!({
+            "type":"object", "properties":properties, "required":fields, "additionalProperties":false
+        })
+    }
+
+    /// Describes the intended effect for introspection on the direct stdio face.
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Wire(_) => "Frozen native service command fields excluding op",
+            Self::KnowledgeRetrieval => "Search the eligible pages of the accepted notebook",
+            Self::NotebookList => "List pages of the accepted notebook through its native owner",
+            Self::ProposalDraft => "Draft a candidate through the native proposal owner",
+            Self::SkillList => "List locally installed Skills allowed by the selected library",
+            Self::SkillContentRead => "Read exact local Skill content by its tree digest",
+            Self::SourceRegister => "Ask the local owner to register a captured summary under raw/",
+        }
+    }
+}
+
+/// Returns the direct stdio catalog in discovery order.
+/// The proposed pinned notebook read has no published entry or routing alias.
+pub fn stdio_tools() -> impl Iterator<Item = StdioTool> {
+    [
+        StdioTool::KnowledgeRetrieval,
+        StdioTool::NotebookList,
+        StdioTool::ProposalDraft,
+        StdioTool::SkillList,
+        StdioTool::SkillContentRead,
+        StdioTool::SourceRegister,
+    ]
+    .into_iter()
+    .chain(mcp_tool_names().map(StdioTool::Wire))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{COMMANDS, MCP_EXCLUDED, command_op, mcp_tool_names, mcp_visible};

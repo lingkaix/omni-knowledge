@@ -38,7 +38,7 @@ knowledge-history = { path = "crates/knowledge-history" }
 knowledge-package = { path = "crates/knowledge-package" }
 knowledge-retrieval = { path = "crates/knowledge-retrieval" }
 omni-service = { path = "crates/omni-service" }
-rustix = { version = "1", features = ["process", "fs", "pipe"] }
+rustix = { version = "1", features = ["process", "fs", "pipe", "event", "termios"] }
 knowledge-processing = { path = "crates/knowledge-processing" }
 knowledge-search = { path = "crates/knowledge-search" }
 knowledge-storage = { path = "crates/knowledge-storage" }
@@ -63,6 +63,7 @@ sha2 = "0.10"
 tantivy = "0.26.2"
 tempfile = "3"
 time = { version = "0.3", features = ["local-offset"] }
+unicode-normalization = "0.1"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 walkdir = "2"
