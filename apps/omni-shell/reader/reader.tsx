@@ -1,6 +1,7 @@
 import { createRoot } from "react-dom/client";
 import { KnowledgeBrowser } from "./KnowledgeBrowser";
 import { allowEdit } from "./capabilities";
+import { restoreLineEndings } from "./lineEndings";
 import type { KnowledgeClient, KnowledgeNode, KnowledgeRead } from "./client";
 
 interface Bridge {
@@ -79,7 +80,7 @@ function listed(
   return entry.path !== textRoot && !entry.path.startsWith(`${textRoot}/`);
 }
 
-const pages = new Map<string, { libraryId: string; pageId: string }>();
+const pages = new Map<string, { libraryId: string; pageId: string; bytes: string }>();
 
 function acceptedRevision(version: string): boolean {
   return /^[0-9a-f]{40}$/.test(version);
@@ -115,7 +116,11 @@ const client: KnowledgeClient = {
       typeof reply.page_id === "string" &&
       typeof reply.library_id === "string"
     ) {
-      pages.set(id, { libraryId: reply.library_id, pageId: reply.page_id });
+      pages.set(id, {
+        libraryId: reply.library_id,
+        pageId: reply.page_id,
+        bytes: reply.text,
+      });
       return { node: node(id), body: reply.text, version: reply.version };
     }
     return { node: node(id), body: reply.text, version: "0" };
@@ -140,14 +145,16 @@ const client: KnowledgeClient = {
     if (!allowEdit) throw new Error("hidden");
     const page = pages.get(id);
     if (!page || !acceptedRevision(expectedVersion)) throw new Error("hidden");
+    const exact = restoreLineEndings(page.bytes, body);
     const reply = await call({
       op: "saveText",
       library_id: page.libraryId,
       page_id: page.pageId,
       expected_version: expectedVersion,
-      body,
+      body: exact,
     });
     if (typeof reply.version !== "string") throw new Error("invalid");
+    page.bytes = exact;
     return { version: reply.version };
   },
   async importFile() {

@@ -7,6 +7,7 @@ import {
   type KnowledgeRead,
 } from './client';
 import { allowEdit, allowImport } from './capabilities';
+import { normalizeNewlines, restoreLineEndings } from './lineEndings';
 import './knowledge.css';
 
 /** Host slots. The package does not know what the host renders here. */
@@ -71,6 +72,7 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
   const [searchQuery, setSearchQuery] = useState<string | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [editing, setEditing] = useState(false);
+  const [acceptedBytes, setAcceptedBytes] = useState('');
   const [draft, setDraft] = useState('');
   const [conflict, setConflict] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
@@ -108,7 +110,8 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
     try {
       const read = await client.read(node.id);
       setSelected(read);
-      setDraft(read.body ?? '');
+      setAcceptedBytes(read.body ?? '');
+      setDraft(normalizeNewlines(read.body ?? ''));
       setEditing(false);
       setConflict(null);
       setStatus(null);
@@ -156,8 +159,11 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
     if (!selected) return;
     setConflict(null);
     try {
-      const saved = await client.saveText(selected.node.id, draft, selected.version);
-      setSelected({ ...selected, body: draft, version: saved.version });
+      const body = restoreLineEndings(acceptedBytes, draft);
+      const saved = await client.saveText(selected.node.id, body, selected.version);
+      setAcceptedBytes(body);
+      setDraft(normalizeNewlines(body));
+      setSelected({ ...selected, body, version: saved.version });
       setEditing(false);
       setStatus(null);
     } catch (error) {
