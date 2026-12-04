@@ -6,16 +6,24 @@
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 fn main() {
     let mut args = env::args().skip(1);
-    if args.next().as_deref() == Some("--init-fixture") {
-        let dir = PathBuf::from(args.next().expect("fixture path"));
-        omni_knowledge::KnowledgeBase::init(&dir, "Bridge").expect("init");
-        return;
+    match args.next().as_deref() {
+        Some("--init-fixture") => {
+            let dir = PathBuf::from(args.next().expect("fixture path"));
+            omni_knowledge::KnowledgeBase::init(&dir, "Bridge").expect("init");
+            return;
+        }
+        Some("--accepted") => {
+            show_accepted_revision();
+            return;
+        }
+        _ => {}
     }
     let work = env::temp_dir().join(format!("omni-shell-harness-{}", std::process::id()));
     let _ = fs::remove_dir_all(&work);
@@ -57,6 +65,13 @@ fn main() {
     println!("chromium harness showed the ungoverned pages");
     println!("chromium harness showed the search hit");
     let _ = fs::remove_dir_all(&work);
+    let accepted = Command::new(env::current_exe().expect("harness"))
+        .arg("--accepted")
+        .status()
+        .expect("accepted revision harness");
+    if !accepted.success() {
+        std::process::exit(accepted.code().unwrap_or(1));
+    }
 }
 
 #[derive(Debug)]
@@ -307,6 +322,280 @@ fn posts_of(line: &str) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Publish body A, replace the working file with B, and require the page to show A.
+fn show_accepted_revision() {
+    let work = env::temp_dir().join(format!("omni-shell-accepted-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work);
+    fs::create_dir_all(&work).expect("accepted dir");
+    for name in ["cache", "history", "home", "scratch"] {
+        let path = work.join(name);
+        fs::create_dir(&path).expect("private dir");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("mode");
+    }
+    let work = work.canonicalize().expect("canonical");
+    unsafe {
+        env::set_var("OMNI_CACHE_DIR", work.join("cache"));
+        env::set_var("OMNI_HISTORY_ROOT", work.join("history"));
+    }
+    let dir = work.join("library");
+    let kb = omni_knowledge::KnowledgeBase::init(&dir, "Accepted").expect("library");
+    let library_id = kb.config.library_id.clone().expect("library id");
+    let repo = work.join("history").join(&library_id);
+    publish_accepted(&dir, &repo, &library_id);
+    fs::write(dir.join("pages/home.md"), "WORKING-BODY-B\n").expect("working bytes");
+    fs::write(
+        work.join("reader.js"),
+        include_str!("../../reader/dist/reader.js"),
+    )
+    .expect("reader");
+    fs::write(
+        work.join("reader.css"),
+        include_str!("../../reader/dist/reader.css"),
+    )
+    .expect("css");
+    let library = ui_bridge::open(&dir).expect("open");
+    let shown = render_click(&work, &library, "pages/home.md");
+    if !shown.reader.contains("ACCEPTED-BODY-A")
+        || shown.reader.contains("WORKING-BODY-B")
+        || shown.reader.contains("published")
+        || shown.reader.contains("Import file")
+    {
+        eprintln!("accepted revision was not the rendered page\n{shown:?}");
+        std::process::exit(1);
+    }
+    println!("chromium harness showed the accepted revision");
+    let _ = fs::remove_dir_all(&work);
+}
+
+fn publish_accepted(home: &Path, repo: &Path, library_id: &str) {
+    use knowledge_core::{
+        admission::{Account, Configuration, Scheduling},
+        backend::Budget,
+        data::ContentDigest,
+        jobs::{Key, Outcome, Priority, Submission},
+    };
+    use knowledge_history::{Change, Destination, History, Mode, OwnerContext, Request};
+    use knowledge_storage::{Expected, Phase, Scope, Store, WriteContext, WritePolicy, okf};
+    struct Policy(String);
+    impl WritePolicy for Policy {
+        fn current(&self) -> Result<WriteContext, knowledge_storage::Error> {
+            Ok(WriteContext {
+                library_id: self.0.clone(),
+                revision: 0,
+                text_root: "pages".into(),
+                writable: true,
+                raw_original_writes: false,
+                outside_scope: Vec::new(),
+            })
+        }
+    }
+    let cache = std::fs::File::open(std::env::var_os("OMNI_CACHE_DIR").expect("cache")).unwrap();
+    let account = Account::start(
+        cache,
+        Configuration {
+            memory_bytes: Some(2048 * 1024 * 1024),
+            storage_bytes: None,
+        },
+        Scheduling {
+            max_pending: 8,
+            max_records: 64,
+            max_descriptor_bytes: 128 * 1024,
+            per_mount: 1,
+        },
+    )
+    .unwrap();
+    let owner = OwnerContext {
+        name: "Accepted fixture".into(),
+        email: "fixture@example.invalid".into(),
+        agent: None,
+        tool: None,
+        session: None,
+        mode: Mode::UnsignedExplicit,
+    };
+    let workspace = okf::workspace_id(library_id.parse().unwrap());
+    let body = format!(
+        "---\r\ntype: Decision\r\ntitle: Home\r\nschema_version: openkit-scope-knowledge-schema-v1\r\n\
+         openkit_status: active\r\nreview_state: user-authored\r\nsensitivity: normal\r\nfreshness: current\r\n\
+         created_at: 2024-01-01T00:00:00Z\r\nupdated_at: 2024-01-01T00:00:00Z\r\n\
+         scope: {{kind: workspace, workspaceId: {workspace}}}\r\n\
+         required_features: [openkit.knowledge-owner-scope.v1, openkit.knowledge-git-notebook.v1]\r\n\
+         source_refs: []\r\n---\r\nACCEPTED-BODY-A\r\n"
+    );
+    let id = "accepted-baseline";
+    let descriptor = ContentDigest::new(hex_sha(id.as_bytes())).unwrap();
+    let key = Key {
+        context: "accepted-harness",
+        library: library_id,
+        source: "pages/home.md",
+        mount: None,
+        version: &descriptor,
+        recipe: &descriptor,
+        processor: &descriptor,
+    };
+    let budget = Budget {
+        max_files: 192,
+        max_bytes: 8 * 1024 * 1024,
+        max_millis: 120_000,
+        max_memory_bytes: 96 * 1024 * 1024,
+    };
+    let submission = account
+        .submit(Submission {
+            key,
+            operation_id: id,
+            job_id: id,
+            budget,
+            reservation: History::required_resources(&budget).unwrap(),
+            priority: Priority::Normal,
+            max_attempts: 1,
+        })
+        .unwrap();
+    let claim = account.queue().claim(Instant::now()).unwrap().unwrap();
+    assert_eq!(claim.job(), submission.job);
+    let scope = Scope {
+        claim: &claim,
+        key,
+        scratch_bytes: 16 * 1024 * 1024,
+    };
+    let history = History::init(repo, home, "pages", owner, scope.claim).unwrap();
+    fs::set_permissions(repo, fs::Permissions::from_mode(0o700)).unwrap();
+    let store = Store::open(home, library_id, "history", Policy(library_id.to_owned())).unwrap();
+    let paths = ["pages/home.md", "pages/index.md", "pages/log.md"];
+    let expected: Vec<_> = paths
+        .into_iter()
+        .map(|path| Expected {
+            path: path.into(),
+            version: store.observe(path, &scope).unwrap(),
+        })
+        .collect();
+    let index = "---\nokf_version: \"0.2\"\n---\n# Fixture navigation\n";
+    let log = "# Fixture update log\n";
+    let result = store
+        .apply(
+            &history,
+            &Request {
+                operation_id: id.into(),
+                base: None,
+                destination: Destination::Accepted,
+                changes: vec![
+                    Change {
+                        path: "pages/home.md".into(),
+                        text: Some(body),
+                    },
+                    Change {
+                        path: "pages/index.md".into(),
+                        text: Some(index.into()),
+                    },
+                    Change {
+                        path: "pages/log.md".into(),
+                        text: Some(log.into()),
+                    },
+                ],
+            },
+            &expected,
+            &scope,
+        )
+        .unwrap();
+    assert_eq!(result.phase, Phase::SavedLocal);
+    account
+        .queue()
+        .settle(&claim, key, Outcome::Completed)
+        .unwrap();
+    account.queue().retire(claim.job(), key).unwrap();
+}
+
+fn hex_sha(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn render_click(dir: &Path, library: &ui_bridge::Library, target: &str) -> Shown {
+    let page = omni_shell_page::document();
+    let stub = "<head><script>window.__posts=[];window.nsh={postMessage:function(data){window.__posts.push(String(data));}};</script>";
+    let page = page.replacen("<head>", stub, 1);
+    let html = dir.join("accepted.html");
+    fs::write(&html, page).expect("html");
+    let profile = dir.join("profile-accepted");
+    fs::create_dir_all(&profile).expect("profile");
+    let chromium = env::var("CHROMIUM").unwrap_or_else(|_| chromium_bin());
+    let user_data = format!("--user-data-dir={}", profile.display());
+    let mut browser = Command::new(&chromium)
+        .args([
+            "--headless=new",
+            "--disable-gpu",
+            "--no-sandbox",
+            "--window-size=1280,800",
+            "--remote-debugging-port=0",
+            "--remote-allow-origins=*",
+            user_data.as_str(),
+            "about:blank",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap_or_else(|error| {
+            eprintln!("chromium failed to start: {error}");
+            std::process::exit(2);
+        });
+    let port_file = profile.join("DevToolsActivePort");
+    let started = Instant::now();
+    while !port_file.exists() {
+        if started.elapsed() > Duration::from_secs(10) {
+            let _ = browser.kill();
+            eprintln!("chromium did not open a debugging port");
+            std::process::exit(2);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let node = env::var("NODE").unwrap_or_else(|_| "node".into());
+    let driver = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("drive.mjs");
+    let mut drive = Command::new(node)
+        .arg(driver)
+        .arg(&port_file)
+        .arg(html_url(&html))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("node");
+    let mut input = drive.stdin.take().expect("stdin");
+    let output = drive.stdout.take().expect("stdout");
+    let mut lines = BufReader::new(output).lines();
+    let mut snap = read_snap(&mut lines);
+    let mut seen = 0usize;
+    let mut clicked = false;
+    let deadline = Instant::now();
+    loop {
+        if deadline.elapsed() > Duration::from_secs(40) {
+            let _ = browser.kill();
+            eprintln!("harness timed out before the accepted page finished\n{snap:?}");
+            std::process::exit(1);
+        }
+        while seen < snap.posts.len() {
+            let post = snap.posts[seen].clone();
+            seen += 1;
+            if let Some(reply) = reply_for(library, &post) {
+                writeln!(input, "{}", serde_json::json!({"deliver": reply})).expect("deliver");
+                snap = read_snap(&mut lines);
+            }
+        }
+        if !clicked && snap.shown.reader.contains(target) {
+            writeln!(input, "{}", serde_json::json!({"click": target})).expect("click");
+            snap = read_snap(&mut lines);
+            clicked = true;
+        } else if clicked && snap.shown.reader.contains("ACCEPTED-BODY-A") {
+            break;
+        } else {
+            std::thread::sleep(Duration::from_millis(50));
+            writeln!(input, "{}", serde_json::json!({"snap": true})).expect("snap");
+            snap = read_snap(&mut lines);
+        }
+    }
+    writeln!(input, "{}", serde_json::json!({"exit": true})).expect("exit");
+    let _ = drive.wait();
+    let _ = browser.kill();
+    snap.shown
 }
 
 fn note(dir: &Path, rel: &str, tags: &str, body: &str) {

@@ -68,7 +68,7 @@ pub struct LocalHistory {
 impl LocalHistory {
     /// Detect governed search through the publication journal or a History repository for this library.
     /// A scope schema alone leaves the library in ordinary search.
-    pub(crate) fn governs(kb: &KnowledgeBase) -> Result<bool> {
+    pub fn governs(kb: &KnowledgeBase) -> Result<bool> {
         let library = kb
             .config
             .library_id

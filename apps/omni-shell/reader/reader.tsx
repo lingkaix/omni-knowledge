@@ -59,8 +59,13 @@ function node(path: string): KnowledgeNode {
   };
 }
 
-function listed(entry: { path?: unknown; kind?: unknown }, textRoot: string): boolean {
+function listed(
+  entry: { path?: unknown; kind?: unknown },
+  textRoot: string,
+  history: boolean,
+): boolean {
   if (typeof entry.path !== "string" || typeof entry.kind !== "string") return false;
+  if (entry.kind === "governed") return history;
   if (entry.kind !== "original" && entry.kind !== "ungoverned") return false;
   return entry.path !== textRoot && !entry.path.startsWith(`${textRoot}/`);
 }
@@ -69,23 +74,29 @@ const client: KnowledgeClient = {
   async list() {
     const reply = await call({ op: "browse", path: "", limit: 1000 });
     const textRoot = typeof reply.text_root === "string" ? reply.text_root : "pages";
+    const history = reply.history === true;
     const entries = Array.isArray(reply.entries) ? reply.entries : [];
     return {
       nodes: entries
-        .filter((entry) => listed(entry as { path?: unknown; kind?: unknown }, textRoot))
+        .filter((entry) =>
+          listed(entry as { path?: unknown; kind?: unknown }, textRoot, history),
+        )
         .map((entry) => node((entry as { path: string }).path)),
       nextCursor: null,
     };
   },
   async read(id: string): Promise<KnowledgeRead> {
     const reply = await call({ op: "read", path: id });
-    if (reply.label !== "ungoverned_source" || typeof reply.text !== "string") {
+    if (
+      (reply.label !== "ungoverned_source" && reply.label !== "accepted") ||
+      typeof reply.text !== "string"
+    ) {
       throw new Error("hidden");
     }
-    return { node: node(id), body: reply.text, version: "0" };
+    return { node: node(id), body: reply.text, version: reply.label === "accepted" ? "accepted" : "0" };
   },
   async search(query: string) {
-    const reply = await call({ op: "filter", grep: query, tags: [] });
+    const reply = await call({ op: "search", query });
     const hits = Array.isArray(reply.hits) ? reply.hits : [];
     return {
       nodes: hits
