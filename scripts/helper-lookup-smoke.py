@@ -37,6 +37,18 @@ def digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def host_triple() -> str:
+    """Read the executing rustc host. This does not download a target."""
+    result = subprocess.run(
+        ["rustc", "-vV"], check=True, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True, timeout=30,
+    )
+    for line in result.stdout.splitlines():
+        if line.startswith("host: "):
+            return line.split(": ", 1)[1].strip()
+    raise ValueError("rustc -vV did not report a host triple")
+
+
 def require_stage(stage: Path, system: str) -> None:
     """Require the archive layout for this host. Do not treat a Linux helper as FSEvents proof."""
     omni = stage / "omni"
@@ -119,8 +131,11 @@ def build_harness(work: Path, name: str, source: Path, crates: list[str]) -> Pat
     env["CARGO_NET_OFFLINE"] = "true"
     env["CARGO_BUILD_JOBS"] = "2"
     target_dir = env.get("CARGO_TARGET_DIR") or str(REPO / "target")
+    # The lock lists every platform. Metadata without a filter downloads the
+    # others, and a CI cache only holds the crates this host already built.
     subprocess.run(
         ["cargo", "metadata", "--offline", "--format-version", "1",
+         "--filter-platform", host_triple(),
          "--manifest-path", str(project / "Cargo.toml")],
         check=True, cwd=project, env=env, timeout=180,
         stdout=subprocess.DEVNULL,
