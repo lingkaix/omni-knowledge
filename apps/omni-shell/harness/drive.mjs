@@ -216,6 +216,57 @@ for await (const chunk of process.stdin) {
         return value === expected ? "ok" : "mismatch";
       })()`);
       if (changed !== "ok") throw new Error(`edit ${changed}`);
+    } else if (command.insertBefore) {
+      const selector = command.insertBefore.selector;
+      const encoded = JSON.stringify(selector);
+      const before = JSON.stringify(command.insertBefore.before);
+      const extra = command.insertBefore.text;
+      const placed = await evaluate(`(() => {
+        const el = document.querySelector(${encoded});
+        if (!el) return null;
+        el.focus();
+        const at = el.value.indexOf(${before});
+        if (at < 0) return null;
+        el.setSelectionRange(at, at);
+        return el.value;
+      })()`);
+      if (typeof placed !== "string") throw new Error(`insert before ${command.insertBefore.before}`);
+      await send("Input.insertText", { text: extra });
+      const value = await evaluate(`document.querySelector(${encoded}).value`);
+      const at = placed.indexOf(command.insertBefore.before);
+      const expected = placed.slice(0, at) + extra + placed.slice(at);
+      if (value !== expected) throw new Error(`insert ${JSON.stringify(value)}`);
+    } else if (command.undoDelete) {
+      const encoded = JSON.stringify("textarea[aria-label=\"Page body\"]");
+      const needle = JSON.stringify(command.undoDelete);
+      const removed = await evaluate(`(() => {
+        const el = document.querySelector(${encoded});
+        if (!el) return "missing";
+        el.focus();
+        const before = el.value;
+        const start = before.indexOf(${needle});
+        if (start < 0) return "absent";
+        el.setSelectionRange(start, start + ${needle}.length);
+        document.execCommand("delete");
+        return el.value === before ? "stuck" : "ok";
+      })()`);
+      if (removed !== "ok") throw new Error(`undo delete ${removed}`);
+      const undoKey = {
+        key: "z",
+        code: "KeyZ",
+        windowsVirtualKeyCode: 90,
+        nativeVirtualKeyCode: 90,
+        modifiers: 2,
+      };
+      await send("Input.dispatchKeyEvent", { type: "rawKeyDown", ...undoKey });
+      await send("Input.dispatchKeyEvent", { type: "keyUp", ...undoKey });
+      const restored = await evaluate(`(() => {
+        const el = document.querySelector(${encoded});
+        if (el.value.includes(${needle})) return "ok";
+        document.execCommand("undo");
+        return el.value.includes(${needle}) ? "ok" : "lost";
+      })()`);
+      if (restored !== "ok") throw new Error(`undo ${restored}`);
     } else if (command.exit) {
       socket.close();
       process.exit(0);

@@ -1125,6 +1125,8 @@ fn edited_view(op: &str, view: &str) -> String {
         "third" => format!("{view}\nthird line"),
         "drop" => view.strip_suffix('\n').expect("final break").to_string(),
         "repeat" => view.replacen("repeat\n", "", 1),
+        "paste" => view.replacen("second line", "added line\nadded line\nsecond line", 1),
+        "undo" => view.to_string(),
         other => panic!("unknown ending op {other}"),
     }
 }
@@ -1136,6 +1138,10 @@ fn ending_command(op: &str) -> serde_json::Value {
         "third" => serde_json::json!({"append": {"selector": area, "text": "\nthird line"}}),
         "drop" => serde_json::json!({"backspace": true}),
         "repeat" => serde_json::json!({"deleteText": "repeat\n"}),
+        "paste" => {
+            serde_json::json!({"insertBefore": {"selector": area, "before": "second line", "text": "added line\nadded line\n"}})
+        }
+        "undo" => serde_json::json!({"undoDelete": "second line\n"}),
         other => panic!("unknown ending op {other}"),
     }
 }
@@ -1185,6 +1191,15 @@ fn show_line_endings() {
     require_shape("extended", &extended, 470, 2);
     require_shape("trimmed", &unterminated, 458, 1);
     require_shape("repeat kept", &repeat_kept, 467, 3);
+    let mixed_undo = format!("{header}# Section\r\nsecond line\nthird line\r\n");
+    let pasted = crlf.replacen(
+        "# Section\r\nsecond line",
+        "# Section\r\nadded line\r\nadded line\r\nsecond line",
+        1,
+    );
+    require_shape("mixed undo", &mixed_undo, 471, 2);
+    require_shape("crlf page", &crlf, 475, 17);
+    require_shape("crlf paste", &pasted, 499, 19);
     let index = "---\nokf_version: \"0.2\"\n---\n# Fixture navigation\n";
     let log = "# Fixture update log\n";
     let account = edit_account();
@@ -1201,6 +1216,9 @@ fn show_line_endings() {
             ("pages/extend.md", unterminated.as_str()),
             ("pages/trim.md", mixed.as_str()),
             ("pages/repeat.md", repeat.as_str()),
+            ("pages/paste.md", crlf.as_str()),
+            ("pages/crlf-undo.md", crlf.as_str()),
+            ("pages/mixed-undo.md", mixed_undo.as_str()),
             ("pages/index.md", index),
             ("pages/log.md", log),
         ],
@@ -1226,7 +1244,7 @@ fn show_line_endings() {
     let cases = [
         EndingCase {
             path: "pages/crlf.md",
-            original: crlf,
+            original: crlf.clone(),
             expected: crlf_saved,
             marker: "second line",
             op: "bang",
@@ -1263,6 +1281,30 @@ fn show_line_endings() {
             marker: "repeat",
             op: "repeat",
             label: "chromium harness kept the surviving CRLF",
+        },
+        EndingCase {
+            path: "pages/paste.md",
+            original: crlf.clone(),
+            expected: pasted,
+            marker: "second line",
+            op: "paste",
+            label: "chromium harness kept the pasted CRLFs",
+        },
+        EndingCase {
+            path: "pages/crlf-undo.md",
+            original: crlf.clone(),
+            expected: crlf,
+            marker: "second line",
+            op: "undo",
+            label: "chromium harness undid the all-CRLF deletion",
+        },
+        EndingCase {
+            path: "pages/mixed-undo.md",
+            original: mixed_undo.clone(),
+            expected: mixed_undo,
+            marker: "third line",
+            op: "undo",
+            label: "chromium harness undid the mixed deletion",
         },
     ];
     prove_line_endings(&work, &world, account, &mut library, &cases);
@@ -1337,7 +1379,7 @@ fn prove_line_endings(
     let mut page_ok = true;
     let mut save_seen = false;
     loop {
-        if deadline.elapsed() > Duration::from_secs(180) {
+        if deadline.elapsed() > Duration::from_secs(240) {
             let _ = browser.kill();
             eprintln!("line-ending harness timed out on page {page_index} phase {phase}");
             std::process::exit(1);

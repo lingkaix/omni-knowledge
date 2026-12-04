@@ -7,7 +7,13 @@ import {
   type KnowledgeRead,
 } from './client';
 import { allowEdit, allowImport } from './capabilities';
-import { applyDelimiterEdit, openAccepted, reconstructDraft } from './lineEndings';
+import {
+  delimiterChange,
+  openAccepted,
+  reconstructDraft,
+  rememberDraft,
+  type DraftMark,
+} from './lineEndings';
 import './knowledge.css';
 
 /** Host slots. The package does not know what the host renders here. */
@@ -74,6 +80,7 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
   const [styles, setStyles] = useState<string[]>([]);
+  const [history, setHistory] = useState<DraftMark[]>([]);
   const [endingsHold, setEndingsHold] = useState(false);
   const [conflict, setConflict] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
@@ -114,6 +121,7 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
       setSelected(read);
       setDraft(opened.draft);
       setStyles(opened.styles);
+      setHistory(rememberDraft([], opened));
       setEndingsHold(false);
       setEditing(false);
       setConflict(null);
@@ -171,6 +179,7 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
       const opened = openAccepted(body);
       setDraft(opened.draft);
       setStyles(opened.styles);
+      setHistory(rememberDraft([], opened));
       setSelected({ ...selected, body, version: saved.version });
       setEditing(false);
       setStatus(null);
@@ -317,13 +326,33 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
                       onChange={(event) => {
                         const next = event.currentTarget.value;
                         const caret = event.currentTarget.selectionEnd;
+                        const native = event.nativeEvent;
+                        const inputType =
+                          'inputType' in native && typeof native.inputType === 'string'
+                            ? native.inputType
+                            : '';
                         setDraft(next);
                         if (typeof caret !== 'number') {
                           setEndingsHold(true);
+                          setStyles([]);
                           setStatus('Could not keep the line endings.');
                           return;
                         }
-                        setStyles((current) => applyDelimiterEdit(current, draft, next, caret));
+                        const changed = delimiterChange(
+                          history,
+                          { draft, styles },
+                          next,
+                          caret,
+                          inputType,
+                        );
+                        if (changed.styles === null) {
+                          setEndingsHold(true);
+                          setStyles([]);
+                          setStatus('Could not keep the line endings.');
+                          return;
+                        }
+                        setStyles(changed.styles);
+                        setHistory(changed.history);
                       }}
                     />
                   </label>
