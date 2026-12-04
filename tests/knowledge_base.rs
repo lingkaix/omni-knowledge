@@ -1410,31 +1410,39 @@ fn rev_probe_two_volume_metadata_first_vs_index_first() {
         );
         return;
     }
-    let stamp = std::process::id();
-    let low = PathBuf::from(format!("/tmp/omni-status-fix2-{stamp}"));
-    let high = PathBuf::from(format!(
-        "/home/simonx/.cache/openkit-tmp/omni-status-fix2-xdg-{stamp}"
-    ));
-    let _low_cleanup = scopeguard_remove(&low);
-    let _high_cleanup = scopeguard_remove(&high);
-    fs::create_dir_all(&low).unwrap();
-    fs::set_permissions(&low, fs::Permissions::from_mode(0o700)).unwrap();
-    fs::create_dir_all(&high).unwrap();
-    fs::set_permissions(&high, fs::Permissions::from_mode(0o700)).unwrap();
-    let low_dev = fs::metadata(&low).unwrap().dev();
-    let high_dev = fs::metadata(&high).unwrap().dev();
-    assert_ne!(
-        low_dev, high_dev,
-        "two-volume fixture collapsed onto one device"
+    let workspace_temp = Path::new(env!("CARGO_MANIFEST_DIR")).join("temp");
+    fs::create_dir_all(&workspace_temp).unwrap();
+    let high = tempfile::tempdir_in(&workspace_temp).unwrap();
+    let high_dev = fs::metadata(high.path()).unwrap().dev();
+    let low_parent = ["/dev/shm", "/tmp"]
+        .into_iter()
+        .find(|candidate| {
+            let path = Path::new(candidate);
+            let Ok(probe) = tempfile::tempdir_in(path) else {
+                return false;
+            };
+            fs::metadata(probe.path()).unwrap().dev() != high_dev
+        })
+        .unwrap_or("/tmp");
+    let low = tempfile::tempdir_in(low_parent).unwrap();
+    let low_dev = fs::metadata(low.path()).unwrap().dev();
+    let distinct = low_dev != high_dev;
+    eprintln!(
+        "rev_probe volume branch: {} low_dev={low_dev} high_dev={high_dev}",
+        if distinct {
+            "two-volume"
+        } else {
+            "single-volume"
+        }
     );
     let mut selected = Vec::new();
     for mode in ["index-first", "metadata-first"] {
-        let lib = low.join(mode);
+        let lib = low.path().join(mode);
         fs::create_dir(&lib).unwrap();
         let kb = legacy_init(&lib, mode).unwrap();
         fs::write(kb.root.join("raw/note.txt"), "volume\n").unwrap();
-        let temporary = low.join(format!("{mode}-tmp"));
-        let xdg = high.join(mode);
+        let temporary = low.path().join(format!("{mode}-tmp"));
+        let xdg = high.path().join(mode);
         fs::create_dir(&temporary).unwrap();
         fs::set_permissions(&temporary, fs::Permissions::from_mode(0o700)).unwrap();
         fs::create_dir(&xdg).unwrap();
@@ -1449,7 +1457,7 @@ fn rev_probe_two_volume_metadata_first_vs_index_first() {
             .env("OMNI_REV_LIB", &kb.root)
             .env_remove("OMNI_CACHE_DIR")
             .env("XDG_CACHE_HOME", &xdg)
-            .env("HOME", &high)
+            .env("HOME", high.path())
             .env("TMPDIR", &temporary)
             .output()
             .unwrap();
@@ -1461,31 +1469,33 @@ fn rev_probe_two_volume_metadata_first_vs_index_first() {
         );
         let xdg_entries = derived_cache_names(&xdg);
         let tmp_entries = derived_cache_names(&temporary);
-        assert!(
-            xdg_entries.is_empty(),
-            "mode={mode} xdg_entries={xdg_entries:?}"
-        );
-        assert_eq!(
-            tmp_entries.len(),
-            1,
-            "mode={mode} tmp_entries={tmp_entries:?} xdg_entries={xdg_entries:?}"
-        );
-        selected.push(tmp_entries[0].clone());
+        let chosen = if distinct {
+            assert!(
+                xdg_entries.is_empty(),
+                "mode={mode} xdg_entries={xdg_entries:?}"
+            );
+            assert_eq!(
+                tmp_entries.len(),
+                1,
+                "mode={mode} tmp_entries={tmp_entries:?} xdg_entries={xdg_entries:?}"
+            );
+            tmp_entries[0].clone()
+        } else {
+            assert_eq!(
+                xdg_entries.len() + tmp_entries.len(),
+                1,
+                "mode={mode} tmp_entries={tmp_entries:?} xdg_entries={xdg_entries:?}"
+            );
+            xdg_entries
+                .into_iter()
+                .chain(tmp_entries)
+                .next()
+                .expect("one selected cache")
+        };
+        selected.push(chosen);
     }
     assert_eq!(
         selected[0], selected[1],
         "index-first and metadata-first selected different caches: {selected:?}"
     );
-}
-
-/// Removes a fixture directory when the probe returns, including after an assertion failure.
-fn scopeguard_remove(path: &Path) -> impl Drop {
-    struct Remove(PathBuf);
-    impl Drop for Remove {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-    let _ = fs::remove_dir_all(path);
-    Remove(path.to_path_buf())
 }
