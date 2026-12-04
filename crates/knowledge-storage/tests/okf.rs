@@ -210,7 +210,18 @@ fn link_and_citation_checks_use_markdown_events_and_owned_targets() {
 /// The version marker belongs to the bundle root and the log keeps newest entries first.
 #[test]
 fn reserved_documents_have_their_own_structure() {
-    let index = "---\r\nokf_version: \"0.2\"\r\n---\r\n# Index\r\n";
+    let crlf_index = "---\r\nokf_version: \"0.2\"\r\n---\r\n# Index\r\n";
+    let root = validate(
+        LIBRARY,
+        "index.md",
+        crlf_index,
+        None,
+        Check::Existing,
+        |_| false,
+    );
+    error(&root, "okf.invalid_index_frontmatter", "okf_version");
+
+    let index = "---\nokf_version: \"0.2\"\n---\n# Index\n";
     let root = validate(LIBRARY, "index.md", index, None, Check::Existing, |_| false);
     assert_eq!(root.conformance, Conformance::Reserved);
     let nested = validate(
@@ -226,6 +237,206 @@ fn reserved_documents_have_their_own_structure() {
     let log = "# Log\n\n## 2026-12-04\n* First\n\n## 2026-12-05\n* Second\n";
     let report = validate(LIBRARY, "log.md", log, None, Check::Existing, |_| false);
     error(&report, "okf.invalid_log_structure", "body");
+}
+
+/// Concept framing requires exact LF delimiters and preserves the original body.
+#[test]
+fn concept_frontmatter_requires_two_lf_delimiter_boundaries() {
+    let page = page("Entity", "", "# Entity\r\n");
+    let valid = validate(LIBRARY, "entity.md", &page, None, Check::Existing, |_| {
+        false
+    });
+    assert_eq!(valid.conformance, Conformance::ScopeSchemaValid);
+
+    let crlf = page.replace('\n', "\r\n");
+    let report = validate(LIBRARY, "entity.md", &crlf, None, Check::Existing, |_| {
+        false
+    });
+    error(&report, "okf.missing_frontmatter", "frontmatter");
+}
+
+/// The closing delimiter needs an independent preceding LF and a trailing LF.
+#[test]
+fn reserved_frontmatter_closing_line_must_be_complete() {
+    check_reserved(
+        "index.md",
+        &[
+            (
+                "---\nokf_version: \"0.2\"\n---",
+                Some(("okf.unclosed_frontmatter", "frontmatter")),
+            ),
+            (
+                "---\nokf_version: \"0.2\"\n---\r\n# Index\n",
+                Some(("okf.unclosed_frontmatter", "frontmatter")),
+            ),
+            (
+                "---\n---\n# Index\n",
+                Some(("okf.unclosed_frontmatter", "frontmatter")),
+            ),
+            (
+                "---\n# Comment\r\nokf_version: \"0.2\"\n---\n# Index\r\n",
+                None,
+            ),
+        ],
+    );
+}
+
+/// Checks the parser's reserved-index paths and the notebook's root version rule.
+#[test]
+fn reserved_index_frontmatter_follows_concept_id_and_notebook_root() {
+    let versioned = "---\nokf_version: \"0.2\"\n---\n# Index\n";
+    check_reserved(
+        "index.md",
+        &[
+            (
+                "# Index\n",
+                Some(("okf.invalid_index_frontmatter", "okf_version")),
+            ),
+            (
+                "---\nokf_version: 0.2\n---\n# Index\n",
+                Some(("okf.invalid_index_frontmatter", "okf_version")),
+            ),
+            (
+                "---\nokf_version: \"0.2\"\nextension: value\n---\n# Index\n",
+                Some(("okf.invalid_index_frontmatter", "okf_version")),
+            ),
+            (
+                "---\n[0.2]\n---\n# Index\n",
+                Some(("okf.frontmatter_not_mapping", "frontmatter")),
+            ),
+        ],
+    );
+    check_reserved(
+        "pages/index.md",
+        &[(versioned, Some(("okf.reserved_frontmatter", "frontmatter")))],
+    );
+    check_reserved(
+        "nested/pages/index.md",
+        &[(versioned, None), ("# Index\n", None)],
+    );
+    check_reserved(
+        "nested/index.md",
+        &[("---\r\nokf_version: \"0.2\"\r\n---\r\n# Index\r\n", None)],
+    );
+    check_reserved(
+        "log.md",
+        &[(
+            "---\nkey: value\n---\n# Log\n## 2026-12-04\n* Entry\n",
+            Some(("okf.reserved_frontmatter", "frontmatter")),
+        )],
+    );
+}
+
+/// Index headings use OpenKit's multiline textual grammar.
+#[test]
+fn reserved_index_requires_a_nonempty_atx_heading_match() {
+    const STRUCTURE: Option<(&str, &str)> = Some(("okf.invalid_index_structure", "body"));
+    check_reserved(
+        "nested/index.md",
+        &[
+            ("# \n", STRUCTURE),
+            ("Index\n=====\n", STRUCTURE),
+            ("  ## Index\n", STRUCTURE),
+            ("> ## Index\n", STRUCTURE),
+            ("####### Index\n", STRUCTURE),
+            ("##\u{0085}Index\n", STRUCTURE),
+            ("# #\n", None),
+            ("###### Index\n", None),
+            ("```\n## Index\n```\n", None),
+            ("---\r# Index\r", None),
+            ("Text\u{2028}##\u{feff}Index\u{2029}", None),
+            ("##\nIndex\n", None),
+        ],
+    );
+}
+
+/// Log headings and entries use source text and require a group for each matched date.
+#[test]
+fn reserved_log_checks_literal_heading_and_entry_patterns() {
+    const STRUCTURE: Option<(&str, &str)> = Some(("okf.invalid_log_structure", "body"));
+    check_reserved(
+        "log.md",
+        &[
+            ("Log\n===\n## 2026-12-04\n* Entry\n", STRUCTURE),
+            ("  # Log\n## 2026-12-04\n* Entry\n", STRUCTURE),
+            ("# Log\n## *2026-12-04*\n* Entry\n", STRUCTURE),
+            ("# Log\n## 2026-12-04 ##\n* Entry\n", STRUCTURE),
+            ("# Log\n## 2026-12-04 \n* Entry\n", STRUCTURE),
+            ("# Log\n  ## 2026-12-04\n* Entry\n", STRUCTURE),
+            ("# Log\n## 2026-12-04\n- Entry\n", STRUCTURE),
+            ("# Log\n## 2026-12-04\n+ Entry\n", STRUCTURE),
+            ("# Log\n## 2026-12-04\n1. Entry\n", STRUCTURE),
+            ("# Log\n## 2026-12-04\n* \n", STRUCTURE),
+            ("# Log\n## 2026-12-04\n  * Entry\n", STRUCTURE),
+            ("# Log\n* Entry\n## 2026-12-04\n", STRUCTURE),
+            ("# Log\n## 2026-12-04\n* Entry\n##    \n", STRUCTURE),
+            ("# Log\n## 2026-12-04\n* Entry\n## \n", None),
+            ("# \n## 2026-12-04\n* Entry\n", None),
+            ("```\n# Log\n## 2026-12-04\n* Entry\n```", None),
+            ("# Log\n##\u{feff}2026-12-04\n*\u{a0}Entry\n", None),
+        ],
+    );
+}
+
+/// Log date and entry checks split on LF while the title uses multiline anchors.
+#[test]
+fn reserved_log_distinguishes_crlf_title_date_and_entry_lines() {
+    const STRUCTURE: Option<(&str, &str)> = Some(("okf.invalid_log_structure", "body"));
+    check_reserved(
+        "dir/log.md",
+        &[
+            ("# Log\r\n## 2026-12-04\n* Entry\n", None),
+            ("# Log\n## 2026-12-04\r\n* Entry\n", STRUCTURE),
+            ("# Log\n## 2026-12-04\n* Entry\r\n", STRUCTURE),
+            ("# Log\n## 2026-12-04\u{2028}\n* Entry\n", STRUCTURE),
+            ("# Log\n## 2026-12-04\n* Entry\u{2029}\n", STRUCTURE),
+            (
+                "# Log\n## 2026-12-03\n* Entry\n## 2026-12-04\r\n* Entry\n",
+                None,
+            ),
+            ("# Log\n## 2026-12-03\n* Entry\n## \r\n", None),
+        ],
+    );
+}
+
+/// Dates must round-trip as Gregorian dates and every group needs an entry.
+#[test]
+fn reserved_log_requires_valid_nonincreasing_dates() {
+    const STRUCTURE: Option<(&str, &str)> = Some(("okf.invalid_log_structure", "body"));
+    check_reserved(
+        "log.md",
+        &[
+            ("# Log\n## 2026-2-01\n* Entry\n", STRUCTURE),
+            ("# Log\n## 2026-02-29\n* Entry\n", STRUCTURE),
+            ("# Log\n## 2024-02-29\n## 0000-02-29\n* Entry\n", STRUCTURE),
+            (
+                "# Log\n## 2024-02-29\n* Entry\n## 2024-02-29\n* Entry\n## 0000-02-29\n* Entry\n",
+                None,
+            ),
+        ],
+    );
+}
+
+/// Checks every synthetic case and shows their reports together when any verdict differs.
+fn check_reserved(path: &str, cases: &[(&str, Option<(&'static str, &'static str)>)]) {
+    let mut mismatches = Vec::new();
+    for &(text, expected) in cases {
+        let report = validate(LIBRARY, path, text, None, Check::Existing, |_| false);
+        let matches = match expected {
+            Some((code, field)) => {
+                report.conformance == Conformance::Invalid
+                    && report.errors.contains(&Diagnostic {
+                        code,
+                        field: Some(field),
+                    })
+            }
+            None => report.conformance == Conformance::Reserved && report.errors.is_empty(),
+        };
+        if !matches {
+            mismatches.push((text, expected, report));
+        }
+    }
+    assert!(mismatches.is_empty(), "{path}: {mismatches:#?}");
 }
 
 /// Malformed or over-expanded YAML fails without silently choosing a default schema.

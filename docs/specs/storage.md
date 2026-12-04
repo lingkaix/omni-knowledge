@@ -51,7 +51,7 @@ A copied library with the same lineage cannot bypass local root selection or exp
 `pages/` is the Open Knowledge Format (OKF) 0.2 bundle root.
 New libraries put the version declaration in `pages/index.md` and the bundle update history in `pages/log.md`.
 At any depth the names `index.md` and `log.md` are reserved for navigation and history.
-Only the bundle root index declares `okf_version: "0.2"`.
+The bundle root index must declare `okf_version: "0.2"` as its only frontmatter field.
 Library-root navigation and history remain outside the bundle.
 
 ### Local OKF validation
@@ -61,6 +61,15 @@ It reports `scope-schema-valid` for a conforming concept, `reserved` for valid n
 A failed check produces a nonzero command status.
 Validation preserves authored bytes and existing index eligibility.
 It makes no changes to page retrieval, publishing, or ownership.
+
+The OpenKit parser recognizes a frontmatter opener only as `---\n` at the start of the document.
+It then searches the remaining bytes for the closing pattern `\n---\n`.
+Reserved headings and log entries are recognized in source text using the OpenKit line patterns.
+An index needs a nonempty ATX heading with one through six hash characters.
+A log needs a nonempty one-hash heading and at least one two-hash date group.
+Each group needs a plain `YYYY-MM-DD` date and a nonempty asterisk entry.
+Groups must appear in nonincreasing date order.
+OpenKit permits version frontmatter when the index concept ID is `index`, including when it derives that ID by stripping through the first `/pages/` in the bundle-relative path.
 
 The profile requires `type`, `title`, `schema_version`, `openkit_status`, `scope`, `required_features`, `source_refs`, `review_state`, `sensitivity`, `freshness`, `created_at`, and `updated_at`.
 The schema version is `openkit-scope-knowledge-schema-v1`.

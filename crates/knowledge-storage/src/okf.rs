@@ -181,21 +181,23 @@ pub fn validate(
         return report;
     };
     let filename = path.rsplit('/').next().unwrap_or_default();
+    let Ok(fields) = frontmatter
+        .map(yaml::mapping)
+        .transpose()
+        .inspect_err(|code| report.error(code, "frontmatter"))
+    else {
+        return report;
+    };
     if matches!(filename, "index.md" | "log.md") {
-        validate_reserved(path, filename, frontmatter, body, &mut report);
+        validate_reserved(path, filename, fields.as_ref(), body, &mut report);
         references::links(path, body, None, &mut target_exists, &mut report);
         if report.errors.is_empty() {
             report.conformance = Conformance::Reserved;
         }
         return report;
     }
-    let Some(frontmatter) = frontmatter else {
+    let Some(fields) = fields else {
         report.error("okf.missing_frontmatter", "frontmatter");
-        return report;
-    };
-    let Ok(fields) = yaml::mapping(frontmatter).inspect_err(|code| {
-        report.error(code, "frontmatter");
-    }) else {
         return report;
     };
     validate_profile(&fields, &mut report);
@@ -224,26 +226,18 @@ pub fn is_page_path(path: &str) -> bool {
             .all(|part| !matches!(part, "" | "." | ".." | ".git" | ".omni"))
 }
 
-/// Returns borrowed frontmatter and body without rewriting delimiters, comments, or values.
+/// Splits at the exact LF delimiters used by OpenKit and bounds the frontmatter search.
 fn split_document(text: &str) -> Result<(Option<&str>, &str), &'static str> {
-    let Some(rest) = text
-        .strip_prefix("---\n")
-        .or_else(|| text.strip_prefix("---\r\n"))
-    else {
+    const CLOSING: &str = "\n---\n";
+    let Some(rest) = text.strip_prefix("---\n") else {
         return Ok((None, text));
     };
-    let mut start = 0;
-    for line in rest.split_inclusive('\n') {
-        let end = start + line.len();
-        if line.trim_end_matches(['\r', '\n']) == "---" {
-            return Ok((Some(&rest[..start]), &rest[end..]));
-        }
-        if end > MAX_YAML_BYTES {
-            return Err("okf.yaml_too_large");
-        }
-        start = end;
+    let limit = rest.floor_char_boundary(MAX_YAML_BYTES + CLOSING.len());
+    match rest[..limit].find(CLOSING) {
+        Some(end) => Ok((Some(&rest[..end]), &rest[end + CLOSING.len()..])),
+        None if rest.len() > MAX_YAML_BYTES => Err("okf.yaml_too_large"),
+        None => Err("okf.unclosed_frontmatter"),
     }
-    Err("okf.unclosed_frontmatter")
 }
 
 /// Applies the OpenKit required-field checks and lifecycle projection to a concept.
@@ -412,22 +406,38 @@ fn timestamp(value: &str) -> bool {
     }
 }
 
-/// Checks OKF navigation document framing and date groups without treating them as concepts.
+/// Checks OpenKit's reserved filename grammar and the notebook's root version requirement.
 fn validate_reserved(
     path: &str,
     filename: &str,
-    frontmatter: Option<&str>,
+    frontmatter: Option<&Mapping>,
     body: &str,
     report: &mut Report,
 ) {
-    use pulldown_cmark::{Event, HeadingLevel, Parser, Tag, TagEnd};
+    // OpenKit uses ECMAScript whitespace and multiline anchors on the original body.
+    const SPACE: &str = r" \t\n\r\x0B\x0C\u{00A0}\u{1680}\u{2000}-\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}";
+    const LINE_END: &str = r"\r\n\u{2028}\u{2029}";
+    static INDEX_HEADING: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(&format!(r"(?:\A|[{LINE_END}])#{{1,6}}[{SPACE}]+[^{SPACE}]"))
+            .expect("fixed index heading pattern")
+    });
+    static LOG_HEADING: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(&format!(r"(?:\A|[{LINE_END}])#[{SPACE}]+[^{SPACE}]"))
+            .expect("fixed log heading pattern")
+    });
+    static LOG_LINE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(&format!(
+            r"\A(?:##[{SPACE}]+([^{LINE_END}]+)|\*[{SPACE}]+[^{SPACE}][^{LINE_END}]*)\z"
+        ))
+        .expect("fixed log date and entry patterns")
+    });
 
     if filename == "index.md" {
+        // OpenKit strips through the first /pages/ when deriving the concept ID.
+        let concept_path = path.split_once("/pages/").map_or(path, |(_, tail)| tail);
         match frontmatter {
-            Some(text) if path == "index.md" => {
-                if !yaml::mapping(text).is_ok_and(|fields| {
-                    fields.len() == 1 && string(fields.get("okf_version")) == Some("0.2")
-                }) {
+            Some(fields) if concept_path == "index.md" => {
+                if fields.len() != 1 || string(fields.get("okf_version")) != Some("0.2") {
                     report.error("okf.invalid_index_frontmatter", "okf_version");
                 }
             }
@@ -437,7 +447,7 @@ fn validate_reserved(
             }
             None => {}
         }
-        if !Parser::new(body).any(|event| matches!(event, Event::Start(Tag::Heading { .. }))) {
+        if !INDEX_HEADING.is_match(body) {
             report.error("okf.invalid_index_structure", "body");
         }
         return;
@@ -445,44 +455,28 @@ fn validate_reserved(
     if frontmatter.is_some() {
         report.error("okf.reserved_frontmatter", "frontmatter");
     }
-    let mut heading = None;
-    let mut date_heading = String::new();
-    let mut title = false;
     let mut current_date = None;
     let mut entry = false;
-    for event in Parser::new(body) {
-        match event {
-            Event::Start(Tag::Heading { level, .. }) => {
-                heading = Some(level);
-                date_heading.clear();
+    for line in body.split('\n') {
+        let Some(parts) = LOG_LINE.captures(line) else {
+            continue;
+        };
+        if let Some(date) = parts.get(1) {
+            let date = date.as_str();
+            let valid_date = date.len() == 10
+                && time::Date::parse(date, &time::format_description::well_known::Iso8601::DATE)
+                    .is_ok_and(|parsed| parsed.to_string() == date);
+            if !valid_date || current_date.is_some_and(|previous| !entry || previous < date) {
+                report.error("okf.invalid_log_structure", "body");
+                return;
             }
-            Event::Text(text) if heading == Some(HeadingLevel::H2) => date_heading.push_str(&text),
-            Event::End(TagEnd::Heading(HeadingLevel::H1)) => {
-                title = true;
-                heading = None;
-            }
-            Event::End(TagEnd::Heading(HeadingLevel::H2)) => {
-                let parsed = time::Date::parse(
-                    &date_heading,
-                    &time::format_description::well_known::Iso8601::DATE,
-                )
-                .ok();
-                if !parsed.is_some_and(|date| date.to_string() == date_heading)
-                    || (current_date.is_some() && (!entry || current_date < parsed))
-                {
-                    report.error("okf.invalid_log_structure", "body");
-                    return;
-                }
-                current_date = parsed;
-                entry = false;
-                heading = None;
-            }
-            Event::End(TagEnd::Heading(_)) => heading = None,
-            Event::Start(Tag::Item) if current_date.is_some() => entry = true,
-            _ => {}
+            current_date = Some(date);
+            entry = false;
+        } else if current_date.is_some() {
+            entry = true;
         }
     }
-    if !title || current_date.is_none() || !entry {
+    if !entry || !LOG_HEADING.is_match(body) {
         report.error("okf.invalid_log_structure", "body");
     }
 }
