@@ -83,6 +83,11 @@ pub fn open(root: &Path) -> Result<Library, Error> {
     })
 }
 
+/// The selected library root. Callers pass it to the native search owner.
+pub fn root(library: &Library) -> &Path {
+    &library.root
+}
+
 /// U2 and U3 plug in here. Part 1 returns [`Error::NotLanded`] and does not open `relative_path`.
 pub fn governed_body(relative_path: &str) -> Result<Body, Error> {
     let _ = relative_path;

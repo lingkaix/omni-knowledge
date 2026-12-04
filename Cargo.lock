@@ -5410,7 +5410,6 @@ dependencies = [
  "tempfile",
  "time",
  "ui-bridge",
- "ui-filters",
  "url",
  "uuid",
  "walkdir",
@@ -8704,6 +8703,7 @@ dependencies = [
 name = "ui-filters"
 version = "0.1.0"
 dependencies = [
+ "omni-knowledge",
  "serde_json",
  "ui-bridge",
 ]
