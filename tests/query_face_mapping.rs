@@ -487,6 +487,55 @@ fn canonical_mcp_catalog_selection_and_readonly_are_real() {
         let unavailable = session.canonical(name, json!({}));
         assert_eq!(unavailable["error"]["code"], "unsupported", "{name}");
     }
+    let skill_list = session.tool("catalog_skill-list", json!({}));
+    assert_eq!(skill_list["result"]["isError"], false, "{skill_list}");
+    let skills = skill_list["result"]["structuredContent"]["skills"]
+        .as_array()
+        .unwrap();
+    let km = skills
+        .iter()
+        .find(|entry| entry["skillId"] == "km")
+        .unwrap();
+    assert_eq!(km["digestFormat"], "openkit-tree-v1");
+    let km_digest = km["digest"].as_str().unwrap();
+    let km_read = session.tool(
+        "catalog_skill-content-read",
+        json!({"skillId": "km", "digest": km_digest, "path": "SKILL.md"}),
+    );
+    assert_eq!(km_read["result"]["isError"], false, "{km_read}");
+    let km_bytes = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        km_read["result"]["structuredContent"]["contentBase64"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(km_bytes.as_slice(), include_bytes!("../skills/km/SKILL.md"));
+    assert!(km_bytes.len() <= 6 * 1024);
+    let km_text = std::str::from_utf8(&km_bytes).unwrap();
+    for heading in [
+        "## When To Use",
+        "## Read Rules",
+        "## Write Path",
+        "## Capture Of Discussion Records",
+        "## Memory Bridge",
+        "## Maintenance",
+    ] {
+        assert!(km_text.contains(heading), "{heading}");
+    }
+    let wrong_digest = session.tool(
+        "catalog_skill-content-read",
+        json!({
+            "skillId": "km",
+            "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            "path": "SKILL.md"
+        }),
+    );
+    assert_eq!(wrong_digest["result"]["isError"], true);
+    assert_eq!(
+        wrong_digest["result"]["structuredContent"]["result"]["error"]["code"],
+        "not_found"
+    );
     let libraries = session.canonical("library_list", json!({}));
     let selected = libraries["libraries"].as_array().unwrap();
     assert_eq!(selected.len(), 1);
