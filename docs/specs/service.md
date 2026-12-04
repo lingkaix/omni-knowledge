@@ -424,7 +424,8 @@ IPC carries one newline-delimited `Request`/`Response` per frame with matching I
 CLI cancellation uses the same operation/job IDs; diagnostics go to bounded stderr.
 
 `omni serve --stdio` directly serves MCP; `omni mcp --stdio` proxies the daemon for multiple clients.
-MCP uses JSON-RPC lifecycle and `tools/list`/`tools/call`; tool names equal permitted `Command.op` values and arguments are the command fields excluding `op`.
+MCP uses the JSON-RPC lifecycle and `tools/list` and `tools/call`.
+Frozen service tool names equal permitted `Command.op` values, and their arguments are the command fields excluding `op`.
 Tool results carry the `Response` as structured content and equivalent JSON text, with `isError` true only for `result.type: "error"`.
 MCP protocol errors concern framing/lifecycle; domain failures use `ServiceError` rather than fabricated successful empty content.
 MCP negotiates protocol revision `2025-11-25`; unsupported revisions and transport semantics are refused explicitly.
@@ -435,6 +436,45 @@ HTTP returns 200 for an admitted domain response including typed failure; malfor
 Host and Origin checks use literal configured allowlists; reject cross-origin browser requests, redirects, and ambient proxy-driven provider routing.
 No public listener, account server, OAuth stack, raw index-file endpoint, or exposed inference port is added.
 Existing secure tunnels are the recommended remote access method; loopback is not proof of per-user identity or an OS ACL.
+
+### Direct Stdio Knowledge And Skills
+
+The direct owner-launched stdio catalog has one source for discovery names and dispatch.
+It projects the frozen service tools and the local Knowledge and Skill operations.
+Daemon proxy and HTTP routes use the frozen service catalog.
+The direct initialize result includes up to 1.5 KiB of instructions for governed reads, citations, applicable rules, and the ENG-CAPTURE-1204 capture step.
+
+| Direct stdio name | Owner and effect |
+| --- | --- |
+| `knowledge_retrieval` | Governed retrieval from eligible accepted pages |
+| `knowledge_notebook-list` | List pages from the published notebook |
+| `knowledge_proposal-draft` | Submit a candidate through the proposal owner |
+| `catalog_skill-list` | List installed Skills admitted by the selected library |
+| `catalog_skill-content-read` | Read exact Skill file bytes by catalog identity, tree digest, and path |
+| `knowledge_source-register` | Present an exact raw summary registration intention to the local owner |
+
+The first three operations return `unsupported` when their governed owners are absent.
+The proposed `knowledge_notebook-read` has no catalog entry or dispatch route.
+The frozen `query` tool remains available for its ordinary source search behavior.
+
+Skill discovery returns each `skillId`, `digest`, and `digestFormat` in `skills`.
+The catalog bundles `km`.
+An installed `skills/bwm/` tree is admitted only when the selected library has a valid `schema/scope-schema.yaml` that allows Claim, Effect, and Objective.
+Skill reads take `skillId`, `digest`, and relative `path`.
+The read returns exact bytes as `contentBase64` with `entryId`, `digest`, and `path`.
+The tree digest uses `openkit-tree-v1`, including entry kinds, UTF-8 path ordering, and executable bits.
+An unavailable tree, mismatched digest, or absent file cannot produce content.
+
+Source registration takes `libraryId`, `title`, and the exact UTF-8 summary as `content`.
+The native owner sees the selected destination, title, and summary on a separate local controlling terminal before any storage effect.
+The prompt presents a fresh confirmation code.
+An affirmative terminal response approves that invocation only.
+A veto, unavailable terminal, or invalid request leaves the source files untouched.
+The operation creates one exclusive raw file and its matching M1 source pointer through the selected root.
+The receipt carries the library ID, actual M1 source ID, raw and pointer paths, and SHA-256 digest.
+An incomplete write returns a typed failure and leaves inspectable Storage evidence.
+The read-only service session retains its current exposure throughout this local owner effect.
+Only the capture action can use the terminal decision, and its scope ends before any page mutation or publication.
 
 ### Web Status Snapshots
 

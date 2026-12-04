@@ -76,7 +76,9 @@ pub(crate) mod gui_assets;
 )]
 mod legacy_search;
 pub mod mcp;
+mod mcp_capture;
 pub mod mcp_native;
+mod mcp_skills;
 /// Mature media compatibility uses actual shared resources and the actual owned-child RSS watchdog.
 pub mod media {
     pub use knowledge_processing::media::*;

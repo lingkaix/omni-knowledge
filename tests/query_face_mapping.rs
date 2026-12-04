@@ -287,6 +287,7 @@ struct Mcp {
     reader: Option<std::thread::JoinHandle<()>>,
     stderr: File,
     next_id: u64,
+    instructions: Option<String>,
 }
 impl Mcp {
     /// Start the actual product with either retained legacy framing or canonical service framing.
@@ -330,10 +331,14 @@ impl Mcp {
             reader: Some(reader),
             stderr,
             next_id: 0,
+            instructions: None,
         };
         let revision = if legacy { "2024-11-05" } else { "2025-11-25" };
         let initialized = session.request("initialize", json!({"protocolVersion":revision,"capabilities":{},"clientInfo":{"name":"synthetic-query-face","version":"1"}}));
         assert_eq!(initialized["result"]["protocolVersion"], revision);
+        session.instructions = initialized["result"]["instructions"]
+            .as_str()
+            .map(str::to_owned);
         writeln!(
             session.input.as_mut().unwrap(),
             "{}",
@@ -447,11 +452,41 @@ fn canonical_mcp_catalog_selection_and_readonly_are_real() {
         .map(|tool| tool["name"].as_str().unwrap().to_owned())
         .collect::<BTreeSet<_>>();
     let wanted = knowledge_daemon::mcp_tool_names()
+        .chain([
+            "knowledge_retrieval",
+            "knowledge_notebook-list",
+            "knowledge_proposal-draft",
+            "catalog_skill-list",
+            "catalog_skill-content-read",
+            "knowledge_source-register",
+        ])
         .map(str::to_owned)
         .collect::<BTreeSet<_>>();
     assert_eq!(actual, wanted);
+    assert_eq!(
+        catalog["result"]["tools"].as_array().unwrap().len(),
+        actual.len()
+    );
     assert!(!actual.contains("exposure_set"));
     assert!(!actual.contains("library_open"));
+    assert!(!actual.contains("confirm_merge"));
+    assert!(!actual.contains("knowledge_notebook-read"));
+    let proposed = session.tool("knowledge_notebook-read", json!({}));
+    assert_eq!(proposed["error"]["code"], -32602);
+
+    let instructions = session.instructions.as_deref().unwrap();
+    assert!(instructions.len() <= 1536);
+    assert!(instructions.contains("ENG-CAPTURE-1204"));
+    assert!(instructions.contains("applies_to"));
+    assert!(instructions.contains("catalog_skill-content-read"));
+    for name in [
+        "knowledge_retrieval",
+        "knowledge_notebook-list",
+        "knowledge_proposal-draft",
+    ] {
+        let unavailable = session.canonical(name, json!({}));
+        assert_eq!(unavailable["error"]["code"], "unsupported", "{name}");
+    }
     let libraries = session.canonical("library_list", json!({}));
     let selected = libraries["libraries"].as_array().unwrap();
     assert_eq!(selected.len(), 1);

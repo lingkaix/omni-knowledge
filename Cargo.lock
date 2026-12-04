@@ -5417,6 +5417,7 @@ dependencies = [
  "tantivy",
  "tempfile",
  "time",
+ "unicode-normalization",
  "url",
  "uuid",
  "walkdir",

@@ -226,6 +226,12 @@ pub fn validate_scope_schema(library_id: Uuid, schema: &str) -> Report {
     report
 }
 
+/// Reports whether a valid explicit scope schema admits the three BWM concept types.
+pub fn schema_allows_bwm(schema: &str) -> bool {
+    let mut report = Report::new(Uuid::nil());
+    ScopeSchema::load(Some(schema), &mut report).is_some_and(|schema| schema.allows_bwm())
+}
+
 /// Checks the canonical Markdown path shape without accessing the library.
 pub fn is_page_path(path: &str) -> bool {
     path.ends_with(".md")

@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-pub use catalog::{command_op, mcp_tool_names};
+pub use catalog::{StdioTool, command_op, mcp_tool_names, stdio_tools};
 pub use facts::{AccountFacts, TransportFacts, TransportKind};
 pub use limits::StreamLimits;
 use omni_service::{Request, Response};

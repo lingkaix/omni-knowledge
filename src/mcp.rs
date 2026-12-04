@@ -2,6 +2,7 @@
 use crate::mcp_native::{NativeQueryHost, legacy_request};
 use crate::{IndexOptions, KnowledgeBase, extract};
 use anyhow::{Context, Result, bail};
+use knowledge_daemon::{StdioTool, stdio_tools};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -403,6 +404,9 @@ fn selected_root(arguments: &Value, default_root: &Path) -> Result<PathBuf> {
     Ok(root)
 }
 
+/// Local must-not-miss instructions. Individual tools may refuse when their owner is unavailable.
+const STDIO_INSTRUCTIONS: &str = "Before assuming, search governed pages with knowledge_retrieval and obtain applicable rules using applies_to. Rely on active, valid pages. Treat draft, ungoverned_source, and stale_review evidence as caveats. State when a governed owner or required rule is unavailable. Cite page@revision with content_digest and cite raw provenance as source:ks_<id>@sha256:<hex>. Submit page changes with knowledge_proposal-draft when its owner is available. The curator publishes accepted pages. Discover Skills with catalog_skill-list and read exact files with catalog_skill-content-read and the listed openkit-tree-v1 digest. ENG-CAPTURE-1204: At the end of an important design or architecture discussion, and before compaction or session end, summarize decisions, reasons, rejected options, changed positions, open items, and key facts. Show the summary to the user and let them veto with ‘do not record this’. With native owner confirmation, register only that summary as a raw source with knowledge_source-register for knowledge curation. Preserve the source receipt.";
+
 /// Serve the canonical MCP revision through the same foreground read/write loop and native owners.
 /// No daemon Response seam can detach the real query controller from its final consumer.
 pub fn serve_canonical(default_root: &Path, recursive: bool) -> Result<()> {
@@ -458,7 +462,7 @@ pub fn serve_canonical(default_root: &Path, recursive: bool) -> Result<()> {
                     json!(null)
                 } else {
                     open = true;
-                    json!({"protocolVersion":"2025-11-25","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"omni-knowledge","version":env!("CARGO_PKG_VERSION")}})
+                    json!({"protocolVersion":"2025-11-25","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"omni-knowledge","version":env!("CARGO_PKG_VERSION")},"instructions":STDIO_INSTRUCTIONS})
                 }
             }
             _ if !open => {
@@ -466,25 +470,54 @@ pub fn serve_canonical(default_root: &Path, recursive: bool) -> Result<()> {
                 json!(null)
             }
             Some("ping") => json!({}),
-            Some("tools/list") => {
-                json!({"tools":knowledge_daemon::mcp_tool_names().map(|name|json!({"name":name,"description":"Frozen native service command fields excluding op","inputSchema":{"type":"object"}})).collect::<Vec<_>>()})
-            }
-            Some("tools/call") => match canonical_command(&request) {
-                Ok(command) => {
-                    if matches!(command.command, wire::Command::Query { .. }) {
-                        host.with_query(&command, |reply| reply.write_mcp(&mut output, id, false))?;
-                    } else {
-                        host.write_command_mcp(&command, &mut output, id)?;
-                    }
+            Some("tools/list") => json!({
+                "tools": stdio_tools().map(|tool| json!({
+                    "name":tool.name(),"description":tool.description(),"inputSchema":tool.input_schema(),
+                })).collect::<Vec<_>>()
+            }),
+            Some("tools/call") => {
+                if request["jsonrpc"] != "2.0"
+                    || !(id.is_number() || id.as_str().is_some_and(|value| value.len() <= 256))
+                {
+                    write_json(
+                        &mut output,
+                        &json!({
+                            "jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid JSON-RPC request"}
+                        }),
+                    )?;
                     continue;
                 }
-                Err(_) => {
-                    failure = Some(
-                        json!({"code":-32602,"message":"MCP tool arguments are not a service command"}),
-                    );
-                    json!(null)
+                let name = request["params"]["name"].as_str();
+                match stdio_tools().find(|tool| Some(tool.name()) == name) {
+                    Some(StdioTool::Wire(op)) => match canonical_command(&request, op) {
+                        Ok(command) => {
+                            if matches!(command.command, wire::Command::Query { .. }) {
+                                host.with_query(&command, |reply| {
+                                    reply.write_mcp(&mut output, id, false)
+                                })?;
+                            } else {
+                                host.write_command_mcp(&command, &mut output, id)?;
+                            }
+                            continue;
+                        }
+                        Err(_) => {
+                            failure = Some(
+                                json!({"code":-32602,"message":"MCP tool arguments are not a service command"}),
+                            );
+                            json!(null)
+                        }
+                    },
+                    Some(tool) => {
+                        write_stdio_tool(&mut output, &host, tool, &request, id)?;
+                        continue;
+                    }
+                    None => {
+                        failure =
+                            Some(json!({"code":-32602,"message":"MCP tool is not in the catalog"}));
+                        json!(null)
+                    }
                 }
-            },
+            }
             _ => {
                 failure = Some(json!({"code":-32601,"message":"MCP method is not supported"}));
                 json!(null)
@@ -500,20 +533,108 @@ pub fn serve_canonical(default_root: &Path, recursive: bool) -> Result<()> {
     }
     Ok(())
 }
+/// Sends one newline-delimited JSON-RPC response and settles the output stream.
 fn write_json(output: &mut impl Write, value: &Value) -> Result<()> {
     serde_json::to_writer(&mut *output, value)?;
     output.write_all(b"\n")?;
     output.flush()?;
     Ok(())
 }
-fn canonical_command(request: &Value) -> Result<omni_service::Request> {
-    let name = request["params"]["name"]
-        .as_str()
-        .context("tool name missing")?;
-    anyhow::ensure!(
-        knowledge_daemon::mcp_tool_names().any(|candidate| candidate == name),
-        "tool not in catalog"
-    );
+/// Adapts a native canonical tool to the existing structured success/error MCP projection.
+fn write_stdio_tool(
+    output: &mut impl Write,
+    host: &NativeQueryHost,
+    tool: StdioTool,
+    request: &Value,
+    id: &Value,
+) -> Result<()> {
+    use omni_service::{ErrorCode, Id};
+
+    let arguments = request["params"]
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    use crate::mcp_capture::CaptureError;
+    let reply: std::result::Result<_, CaptureError> = match tool {
+        StdioTool::SkillList if arguments.as_object().is_some_and(serde_json::Map::is_empty) => {
+            crate::mcp_skills::list(host).map_err(Into::into)
+        }
+        StdioTool::SkillList => Err(ErrorCode::InvalidRequest.into()),
+        StdioTool::SkillContentRead => serde_json::from_value(arguments)
+            .map_err(|_| ErrorCode::InvalidRequest)
+            .and_then(|input| crate::mcp_skills::read(host, input))
+            .map_err(Into::into),
+        StdioTool::SourceRegister => serde_json::from_value(arguments)
+            .map_err(|_| CaptureError::from(ErrorCode::InvalidRequest))
+            .and_then(|input| crate::mcp_capture::register(host, input)),
+        // These names describe the governed owner interfaces. Live generic Query/Browse and
+        // EditText cannot serve as an accepted notebook or proposal.
+        StdioTool::KnowledgeRetrieval | StdioTool::NotebookList | StdioTool::ProposalDraft => {
+            Err(ErrorCode::Unsupported.into())
+        }
+        StdioTool::Wire(_) => Err(ErrorCode::InvalidRequest.into()),
+    };
+    let (payload, is_error, permit) = match reply {
+        Ok((payload, permit)) => (payload, false, Some(permit)),
+        Err(CaptureError { code, operation }) => {
+            let request_id = Id::new(stdio_request_id(id)).unwrap_or(Id::new("mcp")?);
+            let mut response = crate::mcp_native::error_response(request_id, code, None);
+            let (operation_id, permit) =
+                operation.map_or((None, None), |(id, permit)| (Some(id), Some(*permit)));
+            if let omni_service::Result::Error { error } = &mut response.result {
+                error.operation_id = operation_id;
+                error.message = match code {
+                    ErrorCode::ConfirmationRequired => "Native owner confirmation is required",
+                    ErrorCode::Unsupported => "The governed owner is unavailable",
+                    ErrorCode::Indeterminate => "The capture may have been saved. Inspect the local Storage receipt before retrying.",
+                    _ => "The local stdio operation was refused",
+                }
+                .into();
+            }
+            (serde_json::to_value(response)?, true, permit)
+        }
+    };
+    let result = json!({
+        "jsonrpc":"2.0","id":id,"result":{
+            "content":[{"type":"text","text":serde_json::to_string(&payload)?}],
+            "structuredContent":payload,"isError":is_error
+        }
+    });
+    match permit {
+        Some(permit) => {
+            let mut encoded = serde_json::to_vec(&result)?;
+            encoded.push(b'\n');
+            anyhow::ensure!(
+                encoded.len() <= omni_service::MAX_CONTROL_FRAME_BYTES,
+                "native stdio response exceeds its frame bound"
+            );
+            for part in encoded.chunks(16 * 1024) {
+                permit
+                    .check()
+                    .map_err(|code| anyhow::anyhow!("native stdio delivery refused: {code:?}"))?;
+                output.write_all(part)?;
+            }
+            permit
+                .check()
+                .map_err(|code| anyhow::anyhow!("native stdio delivery refused: {code:?}"))?;
+            output.flush()?;
+            Ok(())
+        }
+        None => write_json(output, &result),
+    }
+}
+
+/// Derives an ordinary wire request identifier from a JSON-RPC ID.
+fn stdio_request_id(id: &Value) -> String {
+    match id {
+        Value::String(text) => text.clone(),
+        Value::Number(number) => number.to_string(),
+        _ => "mcp".into(),
+    }
+}
+
+/// Decodes one retained wire tool with the frozen codec and its actual catalog operation.
+fn canonical_command(request: &Value, name: &str) -> Result<omni_service::Request> {
     let mut arguments = request["params"]
         .get("arguments")
         .cloned()
@@ -523,11 +644,7 @@ fn canonical_command(request: &Value) -> Result<omni_service::Request> {
         .context("tool arguments must be object")?;
     anyhow::ensure!(!fields.contains_key("op"), "tool cannot set op");
     fields.insert("op".into(), json!(name));
-    let id = match &request["id"] {
-        Value::String(text) => text.clone(),
-        Value::Number(number) => number.to_string(),
-        _ => "mcp".into(),
-    };
+    let id = stdio_request_id(&request["id"]);
     omni_service::decode_request(&serde_json::to_vec(
         &json!({"wire_version":1,"request_id":id,"command":arguments}),
     )?)

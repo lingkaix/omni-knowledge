@@ -23,6 +23,19 @@ The server supports newline-delimited JSON-RPC over stdio and the MCP 2024-11-05
 See the primary [transport](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) and [lifecycle](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle) specifications.
 No HTTP listener or remote account is required.
 
+## Direct Stdio Knowledge Tools
+
+Run `omni --root LIBRARY serve --stdio` for the direct MCP 2025-11-25 face.
+Read `InitializeResult.instructions` and discover the current tools with `tools/list`.
+Use `catalog_skill-list` to find the installed KM Skill.
+Pass its ID and exact tree digest with `path: "SKILL.md"` to `catalog_skill-content-read` and decode `contentBase64`.
+
+For ENG-CAPTURE-1204, show a decision summary to the user and let them veto it before requesting registration.
+Use `knowledge_source-register` with the selected library ID, title, and summary.
+The local owner can confirm the specific summary on the controlling terminal.
+The tool returns the raw source and its digest when registration completes.
+See [direct stdio operations](specs/service.md#direct-stdio-knowledge-and-skills) for the scope of the capability.
+
 ## Workflow
 
 1. Read the generated library `AGENTS.md` and navigation.
