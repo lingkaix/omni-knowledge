@@ -150,6 +150,9 @@ struct IndexSummary {
     #[serde(default)]
     library_id: Option<String>,
     indexed_at: u64,
+    /// Corpus rules used to produce the inspected generation.
+    #[serde(default)]
+    index_filter: Option<String>,
     records: Vec<SourceStamp>,
     /// Exact compatibility generation inspected under the existing publication gate.
     #[serde(skip)]
@@ -442,14 +445,19 @@ impl Drop for MetadataCharge {
 /// Status never starts an account or submits work. Pressure/unbound startup means Checking,
 /// not corruption, absence or permission to bypass the shared admission owner.
 fn metadata_charge(bytes: u64) -> Result<Arc<MetadataCharge>> {
-    use knowledge_core::{
-        admission::{Account, Decision, Origin},
-        jobs::Reservation,
-    };
     let bytes = bytes
         .checked_mul(16)
         .and_then(|n| n.checked_add(4096))
         .ok_or(ScanIncomplete("status metadata accounting overflow"))?;
+    reserve_status_metadata(bytes)
+}
+
+/// Prepays status work that has an explicit memory quote.
+fn reserve_status_metadata(bytes: u64) -> Result<Arc<MetadataCharge>> {
+    use knowledge_core::{
+        admission::{Account, Decision, Origin},
+        jobs::Reservation,
+    };
     let account =
         Account::current().map_err(|_| ScanIncomplete("status process account is unavailable"))?;
     match account.reserve(
@@ -834,6 +842,10 @@ fn compare_sources(
     status: &mut FolderStatus,
     start: Instant,
 ) -> Result<()> {
+    let _corpus_charge = (!kb.config.index_exclude.is_empty())
+        .then(|| reserve_status_metadata(knowledge_local::CorpusFilter::MEMORY_BYTES))
+        .transpose()?;
+    let filter = knowledge_local::CorpusFilter::compile(&kb.config.index_exclude)?;
     let indexed: BTreeMap<_, _> = summary
         .records
         .iter()
@@ -851,6 +863,18 @@ fn compare_sources(
             "source scan budget exceeded; use a manual index refresh for complete reconciliation"
         );
         let entry = entry?;
+        if entry.depth() > 0
+            && entry
+                .path()
+                .strip_prefix(&kb.root)?
+                .to_str()
+                .is_some_and(|path| filter.excludes(path))
+        {
+            if entry.file_type().is_dir() {
+                walker.skip_current_dir();
+            }
+            continue;
+        }
         if entry.depth() > 0
             && entry.file_type().is_dir()
             && (matches!(entry.file_name().to_str(), Some(".omni" | ".git"))
@@ -885,8 +909,8 @@ fn compare_sources(
         }
     }
     status.removed = remaining.len();
-    status.metadata_changed =
-        modified_ms(&fs::metadata(kb.root.join(CONFIG_FILE))?)? > summary.indexed_at;
+    status.metadata_changed = filter.fingerprint() != summary.index_filter.as_deref()
+        || modified_ms(&fs::metadata(kb.root.join(CONFIG_FILE))?)? > summary.indexed_at;
     storage::check_components(&kb.root, Path::new(".omni/metadata"), false)?;
     if kb.root.join(".omni/metadata").exists() {
         let metadata_root = kb.root.join(".omni/metadata");

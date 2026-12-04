@@ -434,12 +434,8 @@ mod admitted {
         }
     }
     /// Charge before any snapshot decoding or retained inventory/record construction.
-    pub(super) fn memory<T>(
-        kb: &KnowledgeBase,
-        build: bool,
-        body: impl FnOnce() -> Result<T>,
-    ) -> Result<T> {
-        memory_funded(kb, build, &mut Funding::BeforeVerification, |_| body())
+    pub(super) fn memory<T>(kb: &KnowledgeBase, body: impl FnOnce() -> Result<T>) -> Result<T> {
+        memory_funded(kb, None, &mut Funding::BeforeVerification, |_, _| body())
     }
     #[derive(Debug)]
     pub struct Stopped(pub knowledge_core::jobs::Cancellation);
@@ -462,10 +458,16 @@ mod admitted {
     /// Admit resident snapshot input and the working copy before running a compatibility build.
     pub(super) fn memory_funded<T>(
         kb: &KnowledgeBase,
-        build: bool,
+        patterns: Option<&[String]>,
         funding: &mut Funding<'_>,
-        body: impl FnOnce(&mut Funding<'_>) -> Result<T>,
+        body: impl FnOnce(&mut Funding<'_>, &knowledge_local::CorpusFilter) -> Result<T>,
     ) -> Result<T> {
+        let build = patterns.is_some();
+        let filter_memory = if patterns.is_some_and(|patterns| !patterns.is_empty()) {
+            knowledge_local::CorpusFilter::MEMORY_BYTES
+        } else {
+            0
+        };
         checkpoint()?;
         funded_checkpoint(funding)?;
         let native = native_for_build(Some(kb.root.as_path()))?;
@@ -476,12 +478,13 @@ mod admitted {
             holding: std::sync::Mutex::new(holding(
                 funding,
                 Reservation {
-                    memory_bytes: 1024 * 1024,
+                    memory_bytes: 1024 * 1024 + filter_memory,
                     temporary_bytes: 0,
                 },
             )?),
             copy_remaining: std::sync::Mutex::new(0),
         };
+        let filter = knowledge_local::CorpusFilter::compile(patterns.unwrap_or_default())?;
         let mut copies = 0u64;
         let mut bytes = 0_u64;
         if let Ok(file) = File::open(kb.root.join(".omni/current.json")) {
@@ -508,102 +511,80 @@ mod admitted {
             }
         }
         if build {
-            // The first bounded walk estimates before creating the path vector or parser output.
-            let mut walker = WalkDir::new(&kb.root).follow_links(false).into_iter();
-            while let Some(entry) = walker.next() {
-                let entry = entry?;
-                if entry.depth() > 0
-                    && entry.file_type().is_dir()
-                    && (matches!(entry.file_name().to_str(), Some(".omni" | ".git"))
-                        || storage::has_marker(entry.path())?)
-                {
-                    walker.skip_current_dir();
-                    continue;
-                }
-                if entry.file_type().is_file() {
-                    if matches!(
-                        entry.file_name().to_str(),
-                        Some(CONFIG_FILE | ".git" | ".omni")
-                    ) {
-                        continue;
-                    }
-                    funded_checkpoint(funding)?;
-                    let actual_length = entry.metadata()?.len();
-                    // The bounded extractor returns metadata only above the input ceiling.
-                    let length = if actual_length > MAX_TEXT_BYTES as u64 {
-                        0
+            // Quote only source entries admitted by the same walker as the index.
+            kb.visit_index_paths(&filter, |entry, relative| {
+                funded_checkpoint(funding)?;
+                let actual_length = entry.metadata()?.len();
+                // The bounded extractor returns metadata only above the input ceiling.
+                let length = if actual_length > MAX_TEXT_BYTES as u64 {
+                    0
+                } else {
+                    actual_length
+                };
+                if matches!(funding, Funding::Claim { .. } | Funding::ClaimStage { .. }) {
+                    let mut magic = [0u8; 5];
+                    use std::os::unix::fs::FileExt;
+                    let file = source_file(kb, relative)?;
+                    let _ = file.read_at(&mut magic, 0)?;
+                    let opaque = actual_length <= MAX_TEXT_BYTES as u64
+                        && (&magic == b"%PDF-"
+                            || matches!(
+                                entry
+                                    .path()
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase()
+                                    .as_str(),
+                                "pdf"
+                                    | "html"
+                                    | "htm"
+                                    | "epub"
+                                    | "docx"
+                                    | "docm"
+                                    | "xlsx"
+                                    | "xlsm"
+                                    | "pptx"
+                                    | "pptm"
+                                    | "odt"
+                                    | "ods"
+                                    | "odp"
+                                    | "doc"
+                                    | "rtf"
+                            ));
+                    let copy = if opaque {
+                        (MAX_TEXT_BYTES as u64 * 4 + 65_536) * 16
                     } else {
-                        actual_length
+                        length
+                            .checked_mul(16)
+                            .and_then(|n| n.checked_add(128 * 1024))
+                            .context("copy plan overflow")?
                     };
-                    if matches!(funding, Funding::Claim { .. } | Funding::ClaimStage { .. }) {
-                        let relative = entry
-                            .path()
-                            .strip_prefix(&kb.root)?
-                            .to_str()
-                            .context("source path is not UTF-8")?;
-                        let mut magic = [0u8; 5];
-                        use std::os::unix::fs::FileExt;
-                        let file = source_file(kb, relative)?;
-                        let _ = file.read_at(&mut magic, 0)?;
-                        let opaque = actual_length <= MAX_TEXT_BYTES as u64
-                            && (&magic == b"%PDF-"
-                                || matches!(
-                                    entry
-                                        .path()
-                                        .extension()
-                                        .and_then(|e| e.to_str())
-                                        .unwrap_or("")
-                                        .to_ascii_lowercase()
-                                        .as_str(),
-                                    "pdf"
-                                        | "html"
-                                        | "htm"
-                                        | "epub"
-                                        | "docx"
-                                        | "docm"
-                                        | "xlsx"
-                                        | "xlsm"
-                                        | "pptx"
-                                        | "pptm"
-                                        | "odt"
-                                        | "ods"
-                                        | "odp"
-                                        | "doc"
-                                        | "rtf"
-                                ));
-                        let copy = if opaque {
-                            (MAX_TEXT_BYTES as u64 * 4 + 65_536) * 16
-                        } else {
-                            length
-                                .checked_mul(16)
-                                .and_then(|n| n.checked_add(128 * 1024))
-                                .context("copy plan overflow")?
-                        };
-                        copies = copies.checked_add(copy).context("copy plan overflow")?;
-                        let metadata = kb.metadata_path(relative)?;
-                        if let Ok(meta) = fs::symlink_metadata(metadata) {
-                            if !meta.is_file() || meta.file_type().is_symlink() {
-                                bail!("invalid authored metadata source");
-                            }
-                            let extra = meta
-                                .len()
-                                .checked_mul(32)
-                                .context("metadata plan overflow")?;
-                            bytes = bytes.checked_add(extra).context("metadata plan overflow")?;
-                            copies = copies
-                                .checked_add(extra)
-                                .context("metadata copy plan overflow")?;
+                    copies = copies.checked_add(copy).context("copy plan overflow")?;
+                    let metadata = kb.metadata_path(relative)?;
+                    if let Ok(meta) = fs::symlink_metadata(metadata) {
+                        if !meta.is_file() || meta.file_type().is_symlink() {
+                            bail!("invalid authored metadata source");
                         }
+                        let extra = meta
+                            .len()
+                            .checked_mul(32)
+                            .context("metadata plan overflow")?;
+                        bytes = bytes.checked_add(extra).context("metadata plan overflow")?;
+                        copies = copies
+                            .checked_add(extra)
+                            .context("metadata copy plan overflow")?;
                     }
-                    let cost = length
-                        .checked_mul(24)
-                        .and_then(|v| v.checked_add(32 * 1024))
-                        .context("inventory memory accounting overflow")?;
-                    bytes = bytes
-                        .checked_add(cost)
-                        .context("inventory memory accounting overflow")?;
                 }
-            }
+                let cost = length
+                    .checked_mul(24)
+                    .and_then(|v| v.checked_add(32 * 1024))
+                    .context("inventory memory accounting overflow")?;
+                bytes = bytes
+                    .checked_add(cost)
+                    .context("inventory memory accounting overflow")?;
+                Ok(())
+            })?;
         }
         resize_preflight(
             memory
@@ -613,6 +594,7 @@ mod admitted {
             Reservation {
                 memory_bytes: bytes
                     .checked_add(copies)
+                    .and_then(|bytes| bytes.checked_add(filter_memory))
                     .context("retained plan overflow")?,
                 temporary_bytes: 0,
             },
@@ -628,7 +610,7 @@ mod admitted {
         if build {
             PUBLISHED.with(|published| *published.borrow_mut() = None);
         }
-        body(funding)
+        body(funding, &filter)
     }
     /// Parse one native sidecar only after its declared memory requirement is admitted.
     /// Successful retained metadata joins the actual snapshot lifetime; errors settle immediately.
@@ -1805,6 +1787,9 @@ pub struct Config {
     pub version: u32,
     /// Display name for this library.
     pub name: String,
+    /// Optional library-relative globs pruned before indexing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub index_exclude: Vec<String>,
     /// Stable UUID lineage for portable indexes; absent until an explicit legacy index upgrade.
     #[serde(default)]
     pub library_id: Option<String>,
@@ -1903,6 +1888,9 @@ pub(crate) struct Snapshot {
     pub library_id: Option<String>,
     /// Build time in Unix milliseconds.
     pub indexed_at: u64,
+    /// Exclusion rules used to build this generation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_filter: Option<String>,
     /// Source records sorted by root-relative path.
     pub records: Vec<FileRecord>,
     /// Vectors for sources or fragments.
@@ -1930,6 +1918,9 @@ pub struct IndexOptions {
 pub struct IndexReport {
     /// Total admitted regular files.
     pub files: usize,
+    /// Number of entry roots pruned by the library's index exclusions.
+    #[serde(default)]
+    pub excluded: u64,
     /// Files with extracted content.
     pub extracted: usize,
     /// Files with metadata only.
@@ -2118,6 +2109,7 @@ impl KnowledgeBase {
         let config = Config {
             version: 2,
             name: name.to_owned(),
+            index_exclude: Vec::new(),
             library_id: Some(uuid::Uuid::new_v4().to_string()),
             embedding: None,
             whisper_executable: None,
@@ -2297,307 +2289,325 @@ impl KnowledgeBase {
         funding: &mut knowledge_processing::funding::Funding<'_>,
         child_rss_bytes: Option<u64>,
     ) -> Result<IndexReport> {
-        admitted::memory_funded(self, true, funding, |funding| {
-            let _lock = self.writer_lock()?;
-            let library_id = storage::identity_for_index(self)?;
-            let old = storage::load(self).ok().map(|loaded| loaded.0);
-            let previous: HashMap<&str, &FileRecord> = old
-                .as_ref()
-                .map(|s| s.records.iter().map(|r| (r.path.as_str(), r)).collect())
-                .unwrap_or_default();
-            let provider_config = if options.embeddings {
-                Some(
-                    self.config
-                        .embedding
-                        .clone()
-                        .context("embedding is not configured")?,
-                )
-            } else {
-                old.as_ref().and_then(|s| s.embedding.clone())
-            };
-            let provider = if options.embeddings {
-                let client = embedding::EmbeddingClient::new(provider_config.as_ref().unwrap())?;
-                client.health()?;
-                Some(client)
-            } else {
-                None
-            };
-            let mut report = IndexReport {
-                files: 0,
-                extracted: 0,
-                metadata_only: 0,
-                vectors: 0,
-                reused: 0,
-                warnings: vec![],
-                generation: String::new(),
-            };
-            let mut records = vec![];
-            let mut vectors = vec![];
-            let speech_identity = self.speech_identity();
-            for relative in self.source_paths()? {
-                admitted::funded_checkpoint(funding)?;
-                let original = self.resolve(&relative)?;
-                let selected_media = options.embeddings
-                    && matches!(
-                        media::media_kind(&original),
-                        Some("audio" | "video" | "image")
-                    );
-                let stage = admitted::stage(
-                    self,
-                    &relative,
-                    if selected_media {
-                        None
-                    } else {
-                        Some(MAX_TEXT_BYTES as u64 + 1)
-                    },
-                )?;
-                let path = stage.path.clone();
-                let info = &stage.metadata;
-                let hash = stage.digest.clone();
-                let metadata = self.read_metadata_funded(&relative, funding)?;
-                let kind = media::media_kind(&path);
-                let transcript_path =
-                    PathBuf::from(format!("{}.transcript.json", original.display()));
-                let dependency_hash = if matches!(kind, Some("audio" | "video")) {
-                    if transcript_path.exists() {
-                        let transcript_relative = transcript_path
-                            .strip_prefix(&self.root)?
-                            .to_str()
-                            .context("transcript path is not UTF-8")?;
-                        self.resolve(transcript_relative)?;
-                        admitted::hash_source(self, transcript_relative)?
-                    } else {
-                        format!("missing-transcript:{speech_identity}")
-                    }
+        let config = storage::read_config(&self.root)?;
+        admitted::memory_funded(
+            self,
+            Some(&config.index_exclude),
+            funding,
+            |funding, filter| {
+                let _lock = self.writer_lock()?;
+                let library_id = storage::identity_for_index(self)?;
+                let old = storage::load(self).ok().map(|loaded| loaded.0);
+                let previous: HashMap<&str, &FileRecord> = old
+                    .as_ref()
+                    .map(|s| s.records.iter().map(|r| (r.path.as_str(), r)).collect())
+                    .unwrap_or_default();
+                let provider_config = if options.embeddings {
+                    Some(
+                        self.config
+                            .embedding
+                            .clone()
+                            .context("embedding is not configured")?,
+                    )
                 } else {
-                    String::new()
+                    old.as_ref().and_then(|s| s.embedding.clone())
                 };
-                let dependency_hash =
-                    format!("{}:{dependency_hash}", admitted::processor_identity());
-                let mut record = if !options.force
-                    && previous
-                        .get(relative.as_str())
-                        .is_some_and(|r| r.sha256 == hash && r.dependency_hash == dependency_hash)
-                {
-                    report.reused += 1;
-                    (*previous[relative.as_str()]).clone()
+                let provider = if options.embeddings {
+                    let client =
+                        embedding::EmbeddingClient::new(provider_config.as_ref().unwrap())?;
+                    client.health()?;
+                    Some(client)
                 } else {
-                    let extraction = knowledge_processing::extract::extract_file_funded(
-                        &stage.file,
-                        &path,
-                        MAX_TEXT_BYTES,
-                        child_rss_bytes,
-                        funding,
-                    );
-                    let extracted = match extraction {
-                        Ok(value) => admitted::retain_funded(value, funding)?,
-                        Err(error) => return Err(admitted::processing_error(error, stage, None)),
+                    None
+                };
+                let mut report = IndexReport {
+                    files: 0,
+                    excluded: 0,
+                    extracted: 0,
+                    metadata_only: 0,
+                    vectors: 0,
+                    reused: 0,
+                    warnings: vec![],
+                    generation: String::new(),
+                };
+                let mut records = vec![];
+                let mut vectors = vec![];
+                let speech_identity = self.speech_identity();
+                let mut paths = Vec::new();
+                report.excluded = self.visit_index_paths(filter, |_, relative| {
+                    paths.push(relative.to_owned());
+                    Ok(())
+                })?;
+                paths.sort();
+                for relative in paths {
+                    admitted::funded_checkpoint(funding)?;
+                    let original = self.resolve(&relative)?;
+                    let selected_media = options.embeddings
+                        && matches!(
+                            media::media_kind(&original),
+                            Some("audio" | "video" | "image")
+                        );
+                    let stage = admitted::stage(
+                        self,
+                        &relative,
+                        if selected_media {
+                            None
+                        } else {
+                            Some(MAX_TEXT_BYTES as u64 + 1)
+                        },
+                    )?;
+                    let path = stage.path.clone();
+                    let info = &stage.metadata;
+                    let hash = stage.digest.clone();
+                    let metadata = self.read_metadata_funded(&relative, funding)?;
+                    let kind = media::media_kind(&path);
+                    let transcript_path =
+                        PathBuf::from(format!("{}.transcript.json", original.display()));
+                    let dependency_hash = if matches!(kind, Some("audio" | "video")) {
+                        if transcript_path.exists() {
+                            let transcript_relative = transcript_path
+                                .strip_prefix(&self.root)?
+                                .to_str()
+                                .context("transcript path is not UTF-8")?;
+                            self.resolve(transcript_relative)?;
+                            admitted::hash_source(self, transcript_relative)?
+                        } else {
+                            format!("missing-transcript:{speech_identity}")
+                        }
+                    } else {
+                        String::new()
                     };
-                    FileRecord {
-                        path: relative.clone(),
-                        title: path.file_name().unwrap().to_string_lossy().into_owned(),
-                        media_type: mime_guess::from_path(&path)
-                            .first_or_octet_stream()
-                            .to_string(),
-                        size: info.len(),
-                        modified: 0,
-                        sha256: hash.clone(),
-                        dependency_hash: dependency_hash.clone(),
-                        tags: vec![],
-                        description: String::new(),
-                        text: extracted.text,
-                        status: extracted.status,
-                        warnings: extracted.warnings,
-                        transcript: vec![],
-                    }
-                };
-                record.warnings.retain(|warning| {
-                    !warning.starts_with("embedding unavailable:")
-                        && !warning.starts_with("transcription unavailable:")
-                });
-                if matches!(kind, Some("audio" | "video"))
-                    && (options.force
-                        || record.transcript.is_empty()
-                        || record.dependency_hash != dependency_hash)
-                {
-                    let directory = admitted::tempdir()?;
-                    let speech = if transcript_path.exists() {
-                        let relative = transcript_path
-                            .strip_prefix(&self.root)?
-                            .to_str()
-                            .context("transcript path is not UTF-8")?;
-                        let transcript_stage =
-                            admitted::stage(self, relative, Some(MAX_TEXT_BYTES as u64 + 1))?;
-                        Some(
-                            match knowledge_processing::media::parse_transcript_file_funded(
-                                &transcript_stage.file,
-                                Some(MAX_TEXT_BYTES as u64),
-                                funding,
-                            ) {
-                                Ok(value) => admitted::retain_funded(value, funding),
-                                Err(error) => {
-                                    return Err(admitted::processing_error(
-                                        error,
-                                        transcript_stage,
-                                        Some(directory),
-                                    ));
-                                }
-                            },
-                        )
-                    } else if options.embeddings {
-                        if let (Some(executable), Some(model)) =
-                            (&self.config.whisper_executable, &self.config.whisper_model)
-                        {
-                            let storage_bytes = funding.available()?.temporary_bytes / 2;
+                    let dependency_hash =
+                        format!("{}:{dependency_hash}", admitted::processor_identity());
+                    let mut record = if !options.force
+                        && previous.get(relative.as_str()).is_some_and(|r| {
+                            r.sha256 == hash && r.dependency_hash == dependency_hash
+                        }) {
+                        report.reused += 1;
+                        (*previous[relative.as_str()]).clone()
+                    } else {
+                        let extraction = knowledge_processing::extract::extract_file_funded(
+                            &stage.file,
+                            &path,
+                            MAX_TEXT_BYTES,
+                            child_rss_bytes,
+                            funding,
+                        );
+                        let extracted = match extraction {
+                            Ok(value) => admitted::retain_funded(value, funding)?,
+                            Err(error) => {
+                                return Err(admitted::processing_error(error, stage, None));
+                            }
+                        };
+                        FileRecord {
+                            path: relative.clone(),
+                            title: path.file_name().unwrap().to_string_lossy().into_owned(),
+                            media_type: mime_guess::from_path(&path)
+                                .first_or_octet_stream()
+                                .to_string(),
+                            size: info.len(),
+                            modified: 0,
+                            sha256: hash.clone(),
+                            dependency_hash: dependency_hash.clone(),
+                            tags: vec![],
+                            description: String::new(),
+                            text: extracted.text,
+                            status: extracted.status,
+                            warnings: extracted.warnings,
+                            transcript: vec![],
+                        }
+                    };
+                    record.warnings.retain(|warning| {
+                        !warning.starts_with("embedding unavailable:")
+                            && !warning.starts_with("transcription unavailable:")
+                    });
+                    if matches!(kind, Some("audio" | "video"))
+                        && (options.force
+                            || record.transcript.is_empty()
+                            || record.dependency_hash != dependency_hash)
+                    {
+                        let directory = admitted::tempdir()?;
+                        let speech = if transcript_path.exists() {
+                            let relative = transcript_path
+                                .strip_prefix(&self.root)?
+                                .to_str()
+                                .context("transcript path is not UTF-8")?;
+                            let transcript_stage =
+                                admitted::stage(self, relative, Some(MAX_TEXT_BYTES as u64 + 1))?;
                             Some(
-                                match knowledge_processing::media::transcribe_file_funded(
-                                    &stage.file,
-                                    executable,
-                                    model,
-                                    directory.path(),
-                                    knowledge_processing::media::AsrPlan {
-                                        child_rss_bytes,
-                                        storage_bytes,
-                                        transcript_bytes: MAX_TEXT_BYTES,
-                                    },
+                                match knowledge_processing::media::parse_transcript_file_funded(
+                                    &transcript_stage.file,
+                                    Some(MAX_TEXT_BYTES as u64),
                                     funding,
                                 ) {
                                     Ok(value) => admitted::retain_funded(value, funding),
                                     Err(error) => {
                                         return Err(admitted::processing_error(
                                             error,
-                                            stage,
+                                            transcript_stage,
                                             Some(directory),
                                         ));
                                     }
                                 },
                             )
+                        } else if options.embeddings {
+                            if let (Some(executable), Some(model)) =
+                                (&self.config.whisper_executable, &self.config.whisper_model)
+                            {
+                                let storage_bytes = funding.available()?.temporary_bytes / 2;
+                                Some(
+                                    match knowledge_processing::media::transcribe_file_funded(
+                                        &stage.file,
+                                        executable,
+                                        model,
+                                        directory.path(),
+                                        knowledge_processing::media::AsrPlan {
+                                            child_rss_bytes,
+                                            storage_bytes,
+                                            transcript_bytes: MAX_TEXT_BYTES,
+                                        },
+                                        funding,
+                                    ) {
+                                        Ok(value) => admitted::retain_funded(value, funding),
+                                        Err(error) => {
+                                            return Err(admitted::processing_error(
+                                                error,
+                                                stage,
+                                                Some(directory),
+                                            ));
+                                        }
+                                    },
+                                )
+                            } else {
+                                None
+                            }
                         } else {
                             None
-                        }
-                    } else {
-                        None
-                    };
-                    if let Some(result) = speech {
-                        match result {
-                            Ok(items) => {
-                                record.text = items
-                                    .iter()
-                                    .map(|item| item.text.as_str())
-                                    .collect::<Vec<_>>()
-                                    .join("\n");
-                                record.transcript = items;
-                                record.status = "transcript".into();
+                        };
+                        if let Some(result) = speech {
+                            match result {
+                                Ok(items) => {
+                                    record.text = items
+                                        .iter()
+                                        .map(|item| item.text.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
+                                    record.transcript = items;
+                                    record.status = "transcript".into();
+                                }
+                                Err(error) => return Err(error),
                             }
-                            Err(error) => return Err(error),
+                        }
+                        record.dependency_hash = dependency_hash.clone();
+                    }
+                    record.size = info.len();
+                    record.modified = info
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|t| t.as_millis() as u64)
+                        .unwrap_or(0);
+                    record.description = metadata.description.clone();
+                    let (frontmatter, _) = extract::markdown_frontmatter(&record.text);
+                    if let Some(title) = frontmatter.get("title").and_then(|v| v.as_str()) {
+                        record.title = title.to_owned();
+                    }
+                    record.tags = normalized_tags(&metadata.tags);
+                    if let Some(tags) = frontmatter.get("tags").and_then(|v| v.as_array()) {
+                        record
+                            .tags
+                            .extend(tags.iter().filter_map(|t| t.as_str()).map(str::to_owned));
+                        record.tags = normalized_tags(&record.tags);
+                    }
+                    if let Some(tags) = frontmatter.get("tags").and_then(|v| v.as_str()) {
+                        record.tags.extend(tags.split(',').map(str::to_owned));
+                        record.tags = normalized_tags(&record.tags);
+                    }
+                    // Create a general metadata record for every regular file without replacing edits.
+                    if self.config.version == 1 && !self.metadata_path(&relative)?.exists() {
+                        self.write_metadata(&metadata)?;
+                    }
+                    let content_unchanged = previous.get(relative.as_str()).is_some_and(|r| {
+                        r.sha256 == hash
+                            && r.dependency_hash == dependency_hash
+                            && r.description == record.description
+                            && r.text == record.text
+                    });
+                    let old_vectors: Vec<VectorRecord> = old
+                        .as_ref()
+                        .filter(|s| s.embedding == provider_config)
+                        .map(|s| {
+                            s.vectors
+                                .iter()
+                                .filter(|v| v.path == relative)
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if content_unchanged && !options.force && !old_vectors.is_empty() {
+                        vectors.extend(old_vectors);
+                    } else if let Some(client) = &provider {
+                        match self.vectorize(&record, &stage, client, funding, child_rss_bytes) {
+                            Ok(items) => vectors.extend(items),
+                            Err(error) if admitted::resource_failure(&error) => {
+                                return Err(admitted::processing_error(error, stage, None));
+                            }
+                            Err(error)
+                                if error
+                                    .downcast_ref::<embedding::ProviderRequestError>()
+                                    .is_some() =>
+                            {
+                                return Err(error).context(format!(
+                                    "provider failed for {relative}; previous index preserved"
+                                ));
+                            }
+                            Err(error) => record
+                                .warnings
+                                .push(format!("embedding unavailable: {error:#}")),
                         }
                     }
-                    record.dependency_hash = dependency_hash.clone();
-                }
-                record.size = info.len();
-                record.modified = info
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|t| t.as_millis() as u64)
-                    .unwrap_or(0);
-                record.description = metadata.description.clone();
-                let (frontmatter, _) = extract::markdown_frontmatter(&record.text);
-                if let Some(title) = frontmatter.get("title").and_then(|v| v.as_str()) {
-                    record.title = title.to_owned();
-                }
-                record.tags = normalized_tags(&metadata.tags);
-                if let Some(tags) = frontmatter.get("tags").and_then(|v| v.as_array()) {
-                    record
-                        .tags
-                        .extend(tags.iter().filter_map(|t| t.as_str()).map(str::to_owned));
-                    record.tags = normalized_tags(&record.tags);
-                }
-                if let Some(tags) = frontmatter.get("tags").and_then(|v| v.as_str()) {
-                    record.tags.extend(tags.split(',').map(str::to_owned));
-                    record.tags = normalized_tags(&record.tags);
-                }
-                // Create a general metadata record for every regular file without replacing edits.
-                if self.config.version == 1 && !self.metadata_path(&relative)?.exists() {
-                    self.write_metadata(&metadata)?;
-                }
-                let content_unchanged = previous.get(relative.as_str()).is_some_and(|r| {
-                    r.sha256 == hash
-                        && r.dependency_hash == dependency_hash
-                        && r.description == record.description
-                        && r.text == record.text
-                });
-                let old_vectors: Vec<VectorRecord> = old
-                    .as_ref()
-                    .filter(|s| s.embedding == provider_config)
-                    .map(|s| {
-                        s.vectors
-                            .iter()
-                            .filter(|v| v.path == relative)
-                            .cloned()
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if content_unchanged && !options.force && !old_vectors.is_empty() {
-                    vectors.extend(old_vectors);
-                } else if let Some(client) = &provider {
-                    match self.vectorize(&record, &stage, client, funding, child_rss_bytes) {
-                        Ok(items) => vectors.extend(items),
-                        Err(error) if admitted::resource_failure(&error) => {
-                            return Err(admitted::processing_error(error, stage, None));
-                        }
-                        Err(error)
-                            if error
-                                .downcast_ref::<embedding::ProviderRequestError>()
-                                .is_some() =>
-                        {
-                            return Err(error).context(format!(
-                                "provider failed for {relative}; previous index preserved"
-                            ));
-                        }
-                        Err(error) => record
+                    report.files += 1;
+                    if record.text.is_empty() {
+                        report.metadata_only += 1;
+                    } else {
+                        report.extracted += 1;
+                    }
+                    report.warnings.extend(
+                        record
                             .warnings
-                            .push(format!("embedding unavailable: {error:#}")),
+                            .iter()
+                            .map(|warning| format!("{relative}: {warning}")),
+                    );
+                    if admitted::hash_source(self, &relative)? != hash {
+                        bail!(
+                            "source changed while indexing; previous complete generation preserved"
+                        );
                     }
+                    records.push(record);
                 }
-                report.files += 1;
-                if record.text.is_empty() {
-                    report.metadata_only += 1;
-                } else {
-                    report.extracted += 1;
-                }
-                report.warnings.extend(
-                    record
-                        .warnings
-                        .iter()
-                        .map(|warning| format!("{relative}: {warning}")),
-                );
-                if admitted::hash_source(self, &relative)? != hash {
-                    bail!("source changed while indexing; previous complete generation preserved");
-                }
-                records.push(record);
-            }
-            // Preserve the old wire field, not another lexical/trigram construction. Actual grep
-            // and lexical evidence both come from the admitted vendored kernel component.
-            let trigrams = BTreeMap::new();
-            let snapshot = Snapshot {
-                _allocation: admitted::allocation(),
-                version: 1,
-                root: self.root.clone(),
-                library_id: Some(library_id),
-                indexed_at: now_ms(),
-                records,
-                vectors,
-                embedding: provider_config,
-                trigrams,
-            };
-            report.vectors = snapshot.vectors.len();
-            admitted::publish(&snapshot, funding)?;
-            let (generation, cleanup_warnings) = storage::publish(self, &snapshot)?;
-            report.generation = generation;
-            report.warnings.extend(cleanup_warnings);
-            Ok(report)
-        })
+                // Preserve the old wire field, not another lexical/trigram construction. Actual grep
+                // and lexical evidence both come from the admitted vendored kernel component.
+                let trigrams = BTreeMap::new();
+                let snapshot = Snapshot {
+                    _allocation: admitted::allocation(),
+                    version: 1,
+                    root: self.root.clone(),
+                    library_id: Some(library_id),
+                    indexed_at: now_ms(),
+                    index_filter: filter.fingerprint().map(str::to_owned),
+                    records,
+                    vectors,
+                    embedding: provider_config,
+                    trigrams,
+                };
+                report.vectors = snapshot.vectors.len();
+                admitted::publish(&snapshot, funding)?;
+                let (generation, cleanup_warnings) = storage::publish(self, &snapshot)?;
+                report.generation = generation;
+                report.warnings.extend(cleanup_warnings);
+                Ok(report)
+            },
+        )
     }
 
     /// Searches one published snapshot and refuses unindexed or incompatible semantic requests.
@@ -2608,7 +2618,7 @@ impl KnowledgeBase {
         if options.limit > 10_000 {
             bail!("result limit exceeds 10000");
         }
-        admitted::memory(self, false, || {
+        admitted::memory(self, || {
             let loaded = storage::load_search(self)?;
             let current = KnowledgeBase {
                 root: self.root.clone(),
@@ -2632,7 +2642,7 @@ impl KnowledgeBase {
         if options.limit == 0 {
             return Ok(vec![]);
         }
-        admitted::memory(self, false, || {
+        admitted::memory(self, || {
             let loaded = storage::load_search(self)?;
             let current = KnowledgeBase {
                 root: self.root.clone(),
@@ -2677,39 +2687,70 @@ impl KnowledgeBase {
 
     /// Reads the selected immutable snapshot and rejects foreign or malformed state.
     fn snapshot(&self) -> Result<Snapshot> {
-        admitted::memory(self, false, || Ok(storage::load(self)?.0))
+        admitted::memory(self, || Ok(storage::load(self)?.0))
     }
 
-    /// Enumerates owned regular files, stopping at child libraries and internal state.
-    fn source_paths(&self) -> Result<Vec<String>> {
-        let mut paths = vec![];
-        let mut walker = WalkDir::new(&self.root).follow_links(false).into_iter();
+    /// Walks admitted source paths and counts excluded entry roots before descent or file reads.
+    /// The same walk controls memory quoting and actual indexing.
+    fn visit_index_paths(
+        &self,
+        filter: &knowledge_local::CorpusFilter,
+        mut visit: impl FnMut(&walkdir::DirEntry, &str) -> Result<()>,
+    ) -> Result<u64> {
+        let mut excluded = 0;
+        let mut walker = WalkDir::new(&self.root)
+            .min_depth(1)
+            .follow_links(false)
+            .into_iter();
         while let Some(entry) = walker.next() {
             let entry = entry?;
-            if entry.depth() > 0 && entry.file_type().is_dir() {
-                let name = entry.file_name().to_str().unwrap_or("");
-                if matches!(name, ".omni" | ".git") || storage::has_marker(entry.path())? {
+            let directory = entry.file_type().is_dir();
+            if matches!(entry.file_name().to_str(), Some(".omni" | ".git"))
+                || entry.path() == self.root.join(CONFIG_FILE)
+                || entry.path() == self.root.join(".DS_Store")
+            {
+                if directory {
                     walker.skip_current_dir();
-                    continue;
                 }
+                continue;
+            }
+            if !directory && !entry.file_type().is_file() && filter.fingerprint().is_none() {
+                continue;
+            }
+            let relative = entry
+                .path()
+                .strip_prefix(&self.root)?
+                .to_str()
+                .context("source path is not UTF-8")?;
+            if filter.excludes(relative) {
+                excluded += 1;
+                if directory {
+                    walker.skip_current_dir();
+                }
+                continue;
+            }
+            if directory && storage::has_marker(entry.path())? {
+                walker.skip_current_dir();
+                continue;
             }
             if entry.file_type().is_file() {
-                let relative = entry
-                    .path()
-                    .strip_prefix(&self.root)?
-                    .to_str()
-                    .context("source path is not UTF-8")?
-                    .to_owned();
-                if relative != CONFIG_FILE
-                    && relative != ".DS_Store"
-                    && !matches!(entry.file_name().to_str(), Some(".git" | ".omni"))
-                {
-                    paths.push(relative);
-                }
+                visit(&entry, relative)?;
             }
         }
-        paths.sort();
-        Ok(paths)
+        Ok(excluded)
+    }
+
+    /// Collects the current source enumeration for the native parity fixture.
+    #[cfg(test)]
+    fn source_paths(&self) -> Result<Vec<String>> {
+        let filter = knowledge_local::CorpusFilter::compile(&self.config.index_exclude)?;
+        let mut result = Vec::new();
+        self.visit_index_paths(&filter, |_, relative| {
+            result.push(relative.to_owned());
+            Ok(())
+        })?;
+        result.sort();
+        Ok(result)
     }
 
     /// Acquires the sole mutation lock and recreates missing managed directories after restoration.
@@ -2986,12 +3027,9 @@ pub mod native_service {
     };
     use wire::runtime::{Delivery, Domain, DomainHost, ResolvedScope, Runtime, RuntimeError};
 
-    /// Native marker bytes from the selected descriptor, not a pathname or decoded authority claim.
-    fn current_marker(root: &File) -> std::result::Result<[u8; 32], wire::ErrorCode> {
-        // The actual selection's CurrentContext retains its prepaid 64KiB scratch/FD
-        // lifetime. Checks are serialized by that SAME selected-root lock, not late
-        // global reservations that could falsely revoke a valid fully funded source.
-        let mut file = File::from(
+    /// Opens the portable library marker under its held native root.
+    fn open_marker(root: &File) -> std::result::Result<File, wire::ErrorCode> {
+        Ok(File::from(
             rustix::fs::openat(
                 root,
                 CONFIG_FILE,
@@ -3002,7 +3040,13 @@ pub mod native_service {
                 rustix::fs::Mode::empty(),
             )
             .map_err(|_| wire::ErrorCode::NotExposed)?,
-        );
+        ))
+    }
+
+    /// Native marker bytes from the selected descriptor, not a pathname or decoded authority claim.
+    fn current_marker(root: &File) -> std::result::Result<[u8; 32], wire::ErrorCode> {
+        // The selected CurrentContext retains its prepaid scratch and descriptor lifetime.
+        let mut file = open_marker(root)?;
         let before = file.metadata().map_err(refused)?;
         if !before.is_file() || before.len() > wire::MAX_CONTROL_FRAME_BYTES as u64 {
             return Err(wire::ErrorCode::NotExposed);
@@ -3028,11 +3072,56 @@ pub mod native_service {
         }
         Ok(hash.finalize().into())
     }
+    /// Loads the locally authored index filter from the same selected marker used by the lease.
+    fn selected_index_filter(
+        root: &File,
+        marker: &[u8; 32],
+        stored_id: Option<&str>,
+    ) -> Result<(knowledge_local::CorpusFilter, Option<Work>)> {
+        let holding = match Work::reserve(
+            Reservation {
+                memory_bytes: knowledge_local::CorpusFilter::MEMORY_BYTES + 4 * 1024 * 1024,
+                temporary_bytes: 0,
+            },
+            Origin::BeforeVerification,
+        )? {
+            Decision::Ready(work) => work,
+            Decision::Waiting(reason) => return Err(admitted::WaitingFor(reason).into()),
+        };
+        #[derive(Deserialize)]
+        struct Settings {
+            #[serde(default)]
+            library_id: Option<String>,
+            #[serde(default)]
+            index_exclude: Vec<String>,
+        }
+        let mut bytes = Vec::new();
+        open_marker(root)
+            .map_err(|_| anyhow::anyhow!("native marker unavailable"))?
+            .take(wire::MAX_CONTROL_FRAME_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        anyhow::ensure!(
+            bytes.len() <= wire::MAX_CONTROL_FRAME_BYTES
+                && Sha256::digest(&bytes).as_slice() == marker,
+            "selected library settings changed",
+        );
+        let settings: Settings = serde_json::from_slice(&bytes)?;
+        anyhow::ensure!(
+            settings.library_id.as_deref() == stored_id,
+            "selected library identity changed",
+        );
+        let filter = knowledge_local::CorpusFilter::compile(&settings.index_exclude)?;
+        drop((settings, bytes));
+        let credit = filter.fingerprint().is_some().then_some(holding);
+        Ok((filter, credit))
+    }
+
     /// Actual native runtime plus real selected-library hostcalls, never an authority inferred from JSON.
     pub struct NativeLibraryService {
         authority: NativeAuthority,
         selection: Selection,
         library: wire::Id,
+        corpus_filter: knowledge_local::CorpusFilter,
         runtime: Runtime,
         host: Mutex<LibraryHost>,
     }
@@ -3081,13 +3170,15 @@ pub mod native_service {
             let selected_path = kb.root.clone();
             let marker = current_marker(&selected_root)
                 .map_err(|_| anyhow::anyhow!("native marker unavailable"))?;
+            let (corpus_filter, index_credit) =
+                selected_index_filter(&selected_root, &marker, kb.config.library_id.as_deref())?;
             let selection = owner
                 .select_current(
                     library.clone(),
                     selected_root,
                     policy,
                     std::sync::Arc::new(move |root| {
-                        let _actual_context_credit = &marker_memory;
+                        let _actual_context_credit = (&marker_memory, &index_credit);
                         let Ok(held) = root.metadata() else {
                             return false;
                         };
@@ -3112,6 +3203,7 @@ pub mod native_service {
                 Decision::Waiting(_) => bail!("waiting for native host memory"),
             };
             let service = Self {
+                corpus_filter,
                 runtime: Runtime::new(authority.clone()),
                 authority,
                 selection: selection.clone(),

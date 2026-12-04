@@ -614,6 +614,16 @@ fn json_control_memory(control_extent: u64) -> Result<u64> {
         .context("JSON memory plan overflow")
 }
 
+/// Compares a committed legacy snapshot to the current manifest's corpus selection.
+fn check_index_filter(config: &Config, snapshot: &Snapshot) -> Result<()> {
+    let fingerprint = knowledge_local::CorpusFilter::fingerprint_for(&config.index_exclude);
+    anyhow::ensure!(
+        fingerprint == snapshot.index_filter,
+        "library index exclusions changed; rebuild this library's index",
+    );
+    Ok(())
+}
+
 /// Publishes a fully built generation; a failed operation leaves the previous pointer intact.
 pub(crate) fn publish(kb: &KnowledgeBase, snapshot: &Snapshot) -> Result<(String, Vec<String>)> {
     if snapshot.version != 1
@@ -621,6 +631,7 @@ pub(crate) fn publish(kb: &KnowledgeBase, snapshot: &Snapshot) -> Result<(String
     {
         bail!("index version or library identity mismatch; rebuild this library's index");
     }
+    check_index_filter(&read_config(&kb.root)?, snapshot)?;
     // The caller owns the resident Snapshot and has already prepared the shared lexical index.
     // This publication pays streaming JSON scratch and generated compatibility file extents.
     let account = native_account()?;
@@ -839,6 +850,7 @@ fn decode_snapshot(source: &mut SnapshotSource) -> Result<Snapshot> {
 pub(crate) fn load(kb: &KnowledgeBase) -> Result<(Snapshot, PathBuf, File)> {
     let mut source = open_snapshot_source(kb)?;
     let snapshot = decode_snapshot(&mut source)?;
+    check_index_filter(&source.key.config, &snapshot)?;
     Ok((snapshot, source.directory, source.readers))
 }
 
@@ -882,6 +894,7 @@ fn load_search_using(
             snapshot
         }
     };
+    check_index_filter(&source.key.config, &snapshot)?;
     Ok(SearchSnapshot {
         snapshot,
         directory: source.directory,

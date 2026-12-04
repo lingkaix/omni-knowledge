@@ -724,7 +724,8 @@ impl NativeLibraryService {
                 && data.library == self.library.as_str()
                 && data.original_root == original_root
                 && data.stage_root == pointer.stage_root
-                && data.machinery == admitted::build_identity(),
+                && data.machinery == admitted::build_identity()
+                && data.index_filter.as_deref() == self.corpus_filter.fingerprint(),
             "whole tuple consuming/root identity differs; rebuild required"
         );
         anyhow::ensure!(

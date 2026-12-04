@@ -715,6 +715,9 @@ impl NativeQueryPartition {
                 && std::str::from_utf8(&bytes).is_ok()
                 && hex::encode(Sha256::digest(&bytes)) == *digest
                 && !absence.is_match(&bytes)
+                // The newly accelerated phrase path must still let the kernel report a
+                // line-budget refusal. Use strictly less than its 64 KiB line ceiling.
+                && (!keyword.contains(' ') || bytes.as_slice().split(|byte| *byte == b'\n').all(|line| line.len() < 64 * 1024))
             {
                 return Ok(None);
             }

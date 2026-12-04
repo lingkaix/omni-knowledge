@@ -2942,12 +2942,13 @@ impl NativeScanRun {
             )
         };
         if let Some(mut partition) = selected.partition {
-            // An ASCII word is a plain substring in both scan modes. A missing
-            // substring in a verified fragment cannot occur in any individual LF line.
-            // Keep the canonical kernel's validation for all remaining requests.
+            // ASCII words and spaces are literal in both scan modes. A missing phrase in
+            // a verified fragment cannot occur in any individual LF line.
             let absence = (limit <= 1000
                 && (1..=64).contains(&keyword.len())
-                && keyword.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+                && keyword
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b' '))
             .then(|| {
                 regex::bytes::RegexBuilder::new(&keyword)
                     .case_insensitive(!case_sensitive)

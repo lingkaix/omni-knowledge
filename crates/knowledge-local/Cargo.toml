@@ -6,6 +6,8 @@ description = "Confined ordinary-local read adapter for one selected mount root"
 license = "Apache-2.0"
 
 [dependencies]
+globset = "=0.4.20"
+regex = "1"
 knowledge-core = { path = "../knowledge-core" }
 sha2 = "=0.10.9"
 

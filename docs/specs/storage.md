@@ -46,6 +46,28 @@ Unknown optional authored extension fields survive round trips; unknown required
 A moved library retains its ID and can reuse compatible external cache facts after explicit root validation; identical names never prove identity.
 A copied library with the same lineage cannot bypass local root selection or exposure approval.
 
+### Library Corpus Exclusions
+
+A library can set the optional `index_exclude` array in its `omni-knowledge.json`.
+The array contains positive, library-relative glob patterns.
+Use slash-separated names without a leading or trailing slash.
+`*` and `?` match within a path component. `**` can span directories.
+Each pattern is rooted at the selected library, and matching is case-sensitive.
+A matched directory prunes the entire subtree before any of its contents are walked, verified, or indexed.
+For example, `["logs", "tools", "wiki/**/*.json"]` keeps those entries out of the corpus.
+The files remain in their authored locations and can stay tracked by Git.
+
+An omitted or empty array uses the default corpus.
+The setting permits up to 64 patterns of at most 256 UTF-8 bytes each.
+Negation, bracket classes, braces, and backslash escapes are unsupported.
+Invalid rules refuse corpus construction.
+This setting determines corpus membership. Direct file operations still follow the existing exposure and ownership policy.
+Changing the rules gives the corpus a new identity.
+Foreground native search refreshes that corpus before retrieval.
+The compatibility index needs an explicit `omni index` after the setting changes.
+The local index report counts pruned entry roots in `excluded`. Each pruned directory counts once.
+Public query results do not disclose this count.
+
 ## Pages And Source Pointers
 
 Pages use core Open Knowledge Format 0.2 conventions without governed host requirements.

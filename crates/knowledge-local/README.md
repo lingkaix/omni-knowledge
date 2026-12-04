@@ -29,6 +29,10 @@ This adapter does not detect `omni-knowledge.json`, inner mounts, or which of th
 A path equal to an outside scope, or a descendant of one, is refused before lookup.
 A prefix that does not end on a path boundary is not an exclusion (`hidden` does not exclude `hidden-file`).
 
+The native consumer can bind the [library corpus filter](../../docs/specs/storage.md#library-corpus-exclusions) to its inventory view.
+`visit_corpus` counts matching entry roots and prunes each one before lookup, traversal, or byte verification.
+The filter contributes to the corpus scan identity. It conveys no read authority.
+
 ## Operations
 
 `capabilities` reports range reads only. Stable file id, watch, conditional write, and residency are false.

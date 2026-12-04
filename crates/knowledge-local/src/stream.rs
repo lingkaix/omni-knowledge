@@ -23,7 +23,32 @@ impl<P: LocalReadPolicy> LocalMount<P> {
         &self,
         budget: Budget,
         holding: &knowledge_core::admission::Holding,
+        consume: impl FnMut(ListedEntry) -> Result<(), BackendError>,
+    ) -> Result<Enumeration, BackendError> {
+        self.visit_corpus(budget, holding, consume)
+            .map(|(result, _)| result)
+    }
+
+    /// Counts only pruned corpus exclusions encountered by this walk, including one per
+    /// pruned directory. Access-policy omissions contribute no counts.
+    pub fn visit_corpus(
+        &self,
+        budget: Budget,
+        holding: &knowledge_core::admission::Holding,
+        consume: impl FnMut(ListedEntry) -> Result<(), BackendError>,
+    ) -> Result<(Enumeration, u64), BackendError> {
+        let mut excluded = 0;
+        let result = self.visit_entries(budget, holding, consume, &mut excluded)?;
+        Ok((result, excluded))
+    }
+
+    /// Streams the selected corpus and records each pruned entry before lookup or descent.
+    fn visit_entries(
+        &self,
+        budget: Budget,
+        holding: &knowledge_core::admission::Holding,
         mut consume: impl FnMut(ListedEntry) -> Result<(), BackendError>,
+        excluded: &mut u64,
     ) -> Result<Enumeration, BackendError> {
         admitted_budget(holding, budget)?;
         let root = self.root()?;
@@ -115,6 +140,10 @@ impl<P: LocalReadPolicy> LocalMount<P> {
                     let path = RelativePath::new(child_path(&frame.prefix, text))
                         .map_err(|_| BackendError::Unavailable(Unavailable::Unsupported))?;
                     if outside(path.as_str(), &a.outside) {
+                        continue;
+                    }
+                    if self.corpus_excludes(path.as_str()) {
+                        *excluded += 1;
                         continue;
                     }
                     let observed = match native::observe(&frame.dir, &name) {

@@ -91,18 +91,20 @@ struct InventoryOwner {
     check_budget: Budget,
     input_bytes: u64,
     input_objects: u64,
+    excluded: u64,
     // Current opaque owner epoch and actual context credit survive every dependent page/source.
     // Never retain a Permit here: a source's delivery checks may retain this inventory.
     _funding: InventoryCredit,
 }
 impl InventoryOwner {
     pub(super) fn path_excluded(&self, path: &str) -> bool {
-        self.policy.0.read.outside_scope.iter().any(|p| {
-            path == p.as_str()
-                || path
-                    .strip_prefix(p.as_str())
-                    .is_some_and(|tail| tail.starts_with('/'))
-        })
+        self.mount.corpus_excludes(path)
+            || self.policy.0.read.outside_scope.iter().any(|p| {
+                path == p.as_str()
+                    || path
+                        .strip_prefix(p.as_str())
+                        .is_some_and(|tail| tail.starts_with('/'))
+            })
     }
 }
 #[derive(Clone)]
@@ -417,7 +419,8 @@ impl NativeLibraryService {
             self.library.as_str(),
             None,
             policy.clone(),
-        )?;
+        )?
+        .with_corpus_filter(self.corpus_filter.clone());
         drop(host);
         Ok((store, mount, policy))
     }
@@ -537,6 +540,7 @@ impl NativeLibraryService {
                 root,
                 input_bytes: 0,
                 input_objects: 0,
+                excluded: 0,
                 check_budget: Budget {
                     max_files: 1,
                     max_bytes: 128 * 1024,
@@ -656,6 +660,7 @@ impl NativeLibraryService {
                     root,
                     input_bytes: 0,
                     input_objects: 0,
+                    excluded: reconciled.excluded,
                     check_budget,
                     _funding: context_funding,
                 }),

@@ -17,6 +17,9 @@ pub(super) struct Header {
     pub library: String,
     pub original_root: (u64, u64),
     pub stage_root: (u64, u64),
+    /// Current library requirements for which entries belong in the corpus.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_filter: Option<String>,
     pub scan: String,
     pub descriptor: String,
     pub recipe: String,
@@ -325,6 +328,14 @@ pub(super) fn prepare(
         library: owner.job.cause.library.as_str().to_owned(),
         original_root: owner.job.cause.inventory.owner.root,
         stage_root: (m.dev(), m.ino()),
+        index_filter: owner
+            .job
+            .cause
+            .inventory
+            .owner
+            .mount
+            .corpus_fingerprint()
+            .map(str::to_owned),
         scan: owner.job.cause.inventory.owner.scan.clone(),
         descriptor: owner.job.cause.version.as_str().to_owned(),
         recipe: owner.job.cause.recipe.as_str().to_owned(),

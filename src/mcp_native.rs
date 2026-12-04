@@ -857,33 +857,32 @@ impl<'a> NativeQueryReply<'a> {
                 controller,
                 encoded,
             } => {
-                let mut checked = Checked { output, controller };
-                checked.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":")?;
-                serde_json::to_writer(&mut checked, id)?;
-                checked.write_all(b",\"result\":{\"content\":[{\"type\":\"text\",\"text\":")?;
-                if legacy {
-                    checked.write_all(b"\"")?;
-                    let result = controller.search_result()?;
-                    serde_json::to_writer(
-                        Escaped {
-                            output: &mut checked,
-                        },
-                        &LegacyHits {
-                            result,
-                            libraries: self.libraries,
-                        },
-                    )?;
-                    checked.write_all(b"\"")?;
-                } else {
-                    serde_json::to_writer(&mut checked, std::str::from_utf8(encoded)?)?;
-                }
-                checked.write_all(b"}]")?;
-                if !legacy {
-                    checked.write_all(b",\"structuredContent\":")?;
-                    checked.write_all(encoded)?;
-                }
-                checked.write_all(b",\"isError\":false}}\n")?;
-                checked.flush()?;
+                write_checked(output, controller, |checked| {
+                    checked.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":")?;
+                    serde_json::to_writer(&mut *checked, id)?;
+                    checked.write_all(b",\"result\":{\"content\":[{\"type\":\"text\",\"text\":")?;
+                    if legacy {
+                        checked.write_all(b"\"")?;
+                        let result = controller.search_result()?;
+                        serde_json::to_writer(
+                            Escaped { output: checked },
+                            &LegacyHits {
+                                result,
+                                libraries: self.libraries,
+                            },
+                        )?;
+                        checked.write_all(b"\"")?;
+                    } else {
+                        serde_json::to_writer(&mut *checked, std::str::from_utf8(encoded)?)?;
+                    }
+                    checked.write_all(b"}]")?;
+                    if !legacy {
+                        checked.write_all(b",\"structuredContent\":")?;
+                        checked.write_all(encoded)?;
+                    }
+                    checked.write_all(b",\"isError\":false}}\n")?;
+                    Ok(())
+                })?;
             }
             ReplyContent::Error {
                 cause,
@@ -908,10 +907,10 @@ impl<'a> NativeQueryReply<'a> {
             return self.write_wire(output);
         };
         let result = controller.search_result()?;
-        let mut checked = Checked { output, controller };
-        serde_json::to_writer(&mut checked, result)?;
-        checked.flush()?;
-        Ok(())
+        write_checked(output, controller, |checked| {
+            serde_json::to_writer(checked, result)?;
+            Ok(())
+        })
     }
     /// Print native per-library hits without sorting incomparable scores across groups.
     pub fn write_text(&mut self, output: &mut impl Write) -> Result<()> {
@@ -919,23 +918,23 @@ impl<'a> NativeQueryReply<'a> {
             return self.write_wire(output);
         };
         let result = controller.search_result()?;
-        let mut checked = Checked { output, controller };
-        for group in &result.groups {
-            for hit in &group.files {
-                writeln!(
-                    checked,
-                    "{}  {}  {}",
-                    group.library_id.as_str(),
-                    hit.source.path.as_str(),
-                    hit.score.map_or(0.0, |score| score.get())
-                )?;
-                if let Some(evidence) = hit.evidence.first() {
-                    writeln!(checked, "  {}", evidence.snippet)?;
+        write_checked(output, controller, |checked| {
+            for group in &result.groups {
+                for hit in &group.files {
+                    writeln!(
+                        checked,
+                        "{}  {}  {}",
+                        group.library_id.as_str(),
+                        hit.source.path.as_str(),
+                        hit.score.map_or(0.0, |score| score.get())
+                    )?;
+                    if let Some(evidence) = hit.evidence.first() {
+                        writeln!(checked, "  {}", evidence.snippet)?;
+                    }
                 }
             }
-        }
-        checked.flush()?;
-        Ok(())
+            Ok(())
+        })
     }
     /// Legacy array projection for the original CLI/MCP aliases; groups retain native ordering.
     pub fn write_legacy(&mut self, output: &mut impl Write) -> Result<()> {
@@ -943,16 +942,16 @@ impl<'a> NativeQueryReply<'a> {
             return self.write_wire(output);
         };
         let result = controller.search_result()?;
-        let mut checked = Checked { output, controller };
-        serde_json::to_writer(
-            &mut checked,
-            &LegacyHits {
-                result,
-                libraries: self.libraries,
-            },
-        )?;
-        checked.flush()?;
-        Ok(())
+        write_checked(output, controller, |checked| {
+            serde_json::to_writer(
+                checked,
+                &LegacyHits {
+                    result,
+                    libraries: self.libraries,
+                },
+            )?;
+            Ok(())
+        })
     }
 }
 /// Translate the original single-string aliases without changing whole tag or keyword values.
@@ -1016,6 +1015,20 @@ pub fn error_response(
         },
     }
 }
+/// Buffers serializer fragments above the live delivery checks within the prepaid transport window.
+fn write_checked<W: Write>(
+    output: &mut W,
+    controller: &NativeQueryController,
+    encode: impl FnOnce(&mut io::BufWriter<Checked<'_, W>>) -> Result<()>,
+) -> Result<()> {
+    let mut staged = io::BufWriter::with_capacity(16 * 1024, Checked { output, controller });
+    let result = encode(&mut staged).and_then(|()| staged.flush().map_err(Into::into));
+    // Drop any undelivered bytes after an error without an implicit second delivery attempt.
+    let _ = staged.into_parts();
+    result
+}
+
+/// Checks current source ownership and versions before each output chunk.
 struct Checked<'a, W> {
     output: &'a mut W,
     controller: &'a NativeQueryController,

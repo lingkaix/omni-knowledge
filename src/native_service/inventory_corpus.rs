@@ -177,6 +177,9 @@ pub struct NativeCorpusCoverage {
     pub observations: u64,
     /// Nondeleted observations actually classified unavailable by M1.
     pub unavailable: u64,
+    /// Corpus exclusion decisions recorded during actual inventory traversal.
+    #[serde(default)]
+    pub excluded: u64,
     /// Actual current-scan M1 tombstones, never materialized as fake byte sources.
     pub tombstones: u64,
 }
@@ -286,6 +289,7 @@ impl NativeRefreshJob {
         }
     }
     fn owned(self, claim: Claim) -> NativeCorpusDraft {
+        let excluded = self.cause.inventory.owner.excluded;
         NativeCorpusDraft {
             job: Arc::new(self),
             claim: Some(claim),
@@ -304,7 +308,10 @@ impl NativeRefreshJob {
             #[cfg(test)]
             test_before_retirement_delete: None,
             sealed_files: None,
-            coverage: NativeCorpusCoverage::default(),
+            coverage: NativeCorpusCoverage {
+                excluded,
+                ..NativeCorpusCoverage::default()
+            },
             source_errors: Arc::new(Mutex::new(Vec::with_capacity(64))),
             refusals: Arc::new(Mutex::new(Vec::with_capacity(64))),
             sources: 0,

@@ -33,6 +33,8 @@ No HTTP listener or remote account is required.
 6. Write synthesis with source links and update navigation and history.
 
 The `list` tool returns compact metadata without document bodies.
+The retained MCP `read` operation uses the indexed source projection, so it requires an included source.
+Use an authorized direct file read for an original outside the corpus.
 The `read` tool uses the normal 8 MiB extraction ceiling and bounds returned text to 128 KiB on a valid UTF-8 boundary.
 It reports truncation and extraction coverage explicitly.
 Read larger originals through the agent's file tools after using the returned path.

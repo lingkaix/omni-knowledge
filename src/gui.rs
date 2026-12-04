@@ -4869,6 +4869,7 @@ mod tests {
         let root = Path::new("/library-a");
         let mut report = IndexReport {
             files: 2,
+            excluded: 0,
             extracted: 1,
             metadata_only: 1,
             vectors: 0,

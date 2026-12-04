@@ -166,6 +166,8 @@ pub struct Reconciled {
     pub failed: u64,
     /// Actual unsupported body checks, not empty successful extraction.
     pub unsupported: u64,
+    /// Corpus-filtered entry roots pruned before lookup or descent.
+    pub excluded: u64,
     /// Only complete relevant successful enumeration can establish absence.
     pub complete: bool,
     /// Last-complete journal checkpoint was actually synchronized for this scan.
@@ -589,6 +591,7 @@ impl<P: WritePolicy> Store<P> {
             pending: 0,
             failed: 0,
             unsupported: 0,
+            excluded: 0,
             complete: false,
             last_complete: None,
             schedule: options.schedule,
@@ -599,7 +602,7 @@ impl<P: WritePolicy> Store<P> {
             max_memory_bytes: b.memory / 4,
             ..preflight.budget
         };
-        let listing = mount.visit(budget, preflight.holding, |entry| {
+        let listing = mount.visit_corpus(budget, preflight.holding, |entry| {
             let run = (|| -> Result<(), Error> {
                 b.check()?;
                 self.live(&c)?;
@@ -714,11 +717,15 @@ impl<P: WritePolicy> Store<P> {
         if let Some(e) = failure {
             return Err(e);
         }
-        result.complete = matches!(listing, Ok(Enumeration::Complete { .. }));
-        if let Err(e) = listing {
-            journal.append(&scan, &hash(scan.as_bytes()), None, "reconcile_unavailable")?;
-            return Err(Error::Backend(e));
-        }
+        let (listing, excluded) = match listing {
+            Ok(listing) => listing,
+            Err(e) => {
+                journal.append(&scan, &hash(scan.as_bytes()), None, "reconcile_unavailable")?;
+                return Err(Error::Backend(e));
+            }
+        };
+        result.complete = matches!(listing, Enumeration::Complete { .. });
+        result.excluded = excluded;
         if mount
             .read_scope(preflight.budget, preflight.holding)
             .map_err(Error::Backend)?

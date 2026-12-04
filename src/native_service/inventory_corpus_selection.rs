@@ -492,6 +492,7 @@ impl NativeLibraryService {
             || header.original_root != original_root
             || header.stage_root != pointer.stage_root
             || header.machinery != crate::admitted::build_identity()
+            || header.index_filter.as_deref() != self.corpus_filter.fingerprint()
         {
             return Ok(false);
         }
@@ -511,9 +512,9 @@ impl NativeLibraryService {
             &time::format_description::well_known::Rfc3339,
         )?;
         let observed = offset_to_system(observed)?;
-        let pages = directory_freshness(&root, "pages", observed)?;
-        let wiki = directory_freshness(&root, "wiki", observed)?;
-        let raw = directory_freshness(&root, "raw", observed)?;
+        let pages = directory_freshness(&root, "pages", observed, &self.corpus_filter)?;
+        let wiki = directory_freshness(&root, "wiki", observed, &self.corpus_filter)?;
+        let raw = directory_freshness(&root, "raw", observed, &self.corpus_filter)?;
         Ok(corpus_reusable(pages, wiki, raw))
     }
 }
@@ -604,11 +605,16 @@ fn offset_to_system(observed: time::OffsetDateTime) -> Result<std::time::SystemT
     anyhow::ensure!(unix >= 0, "checkpoint time is not a unix timestamp");
     Ok(std::time::UNIX_EPOCH + std::time::Duration::new(unix as u64, observed.nanosecond()))
 }
+/// Checks freshness through the same corpus selection before opening the subtree.
 fn directory_freshness(
     root: &File,
     name: &str,
     observed: std::time::SystemTime,
+    filter: &knowledge_local::CorpusFilter,
 ) -> Result<Freshness> {
+    if filter.excludes(name) {
+        return Ok(Freshness::Current);
+    }
     use std::os::unix::io::AsRawFd;
     // Stat the child itself. /proc/self/fd/<root> is only an intermediate link, so
     // symlink_metadata does not follow `name` and does not stat the fd symlink.
@@ -631,17 +637,27 @@ fn directory_freshness(
         return Ok(Freshness::Newer);
     }
     let dir = open_directory(root, name)?;
-    if tree_newer(&dir, observed)? {
+    if tree_newer(&dir, std::path::Path::new(name), observed, filter)? {
         Ok(Freshness::Newer)
     } else {
         Ok(Freshness::Current)
     }
 }
-fn tree_newer(dir: &File, observed: std::time::SystemTime) -> Result<bool> {
+/// Walks only retained corpus paths while checking for changes since the checkpoint.
+fn tree_newer(
+    dir: &File,
+    prefix: &std::path::Path,
+    observed: std::time::SystemTime,
+    filter: &knowledge_local::CorpusFilter,
+) -> Result<bool> {
     use std::os::unix::io::AsRawFd;
     for entry in std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))? {
         let entry = entry?;
         let name = entry.file_name();
+        let relative = prefix.join(&name);
+        if relative.to_str().is_some_and(|path| filter.excludes(path)) {
+            continue;
+        }
         let mut path = std::path::PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
         path.push(&name);
         let meta = std::fs::symlink_metadata(&path)?;
@@ -652,7 +668,7 @@ fn tree_newer(dir: &File, observed: std::time::SystemTime) -> Result<bool> {
             continue;
         }
         let child = open_directory(dir, &name.to_string_lossy())?;
-        if tree_newer(&child, observed)? {
+        if tree_newer(&child, &relative, observed, filter)? {
             return Ok(true);
         }
     }

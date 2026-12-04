@@ -96,6 +96,8 @@ A successful complete scan can remove deleted sources from current retrieval whi
 Offline/incomplete scans cannot manufacture deletion or silently certify current original content from cache.
 Exclusions apply before corpus statistics, candidate enumeration, and vector distance eligibility, not only final result filtering.
 No names, counts, snippets, or history of excluded sources leak through a public result.
+The [library corpus rules](storage.md#library-corpus-exclusions) also determine which home entries are indexed.
+Their identity belongs to the generation. A generation built with other rules cannot answer a current query.
 
 Distinguish bounded top-k from complete occurrence enumeration and distinguish both from corpus processing coverage.
 Scan all admitted partitions for an exact/regex completeness claim; report partial if any budget/partition/source is incomplete.

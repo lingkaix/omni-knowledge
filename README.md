@@ -45,6 +45,13 @@ Use `--mode regex` (or `grep`) for regular expressions and `--mode files` for me
 The installed parser succeeded on a small DEFLATE DOCX, refused a new source while its sibling was absent, and succeeded after restoration.
 Do not remove the parser for normal use.
 
+## Exclude Library Paths From Search
+
+Set `"index_exclude": ["logs", "tools", "wiki/**/*.json"]` in the library's `omni-knowledge.json`.
+Omni keeps the original files and prunes the matched files or directories before indexing.
+Run `omni --root LIBRARY --json index` to rebuild and see the `excluded` count.
+See the [corpus exclusion rules](docs/specs/storage.md#library-corpus-exclusions) for the pattern syntax and counting rules.
+
 ## Connect An MCP Client
 
 Launch the canonical stdio server:

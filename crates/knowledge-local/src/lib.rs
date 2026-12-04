@@ -10,7 +10,9 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod corpus_filter;
 mod monitor;
+pub use corpus_filter::{CorpusFilter, CorpusFilterError};
 mod native;
 mod stream;
 mod watch;
@@ -125,6 +127,7 @@ pub struct LocalMount<P: LocalReadPolicy> {
     library_id: String,
     mount_id: Option<String>,
     policy: P,
+    corpus: CorpusFilter,
     /// Actual selected native backend class, never inferred from path or portable declarations.
     kind: BackendKind,
 }
@@ -157,6 +160,7 @@ impl<P: LocalReadPolicy> LocalMount<P> {
             mount_id,
             policy,
             kind: BackendKind::Local,
+            corpus: CorpusFilter::default(),
         })
     }
 
@@ -188,10 +192,28 @@ impl<P: LocalReadPolicy> LocalMount<P> {
             mount_id,
             policy,
             kind: BackendKind::Local,
+            corpus: CorpusFilter::default(),
         };
         selected.root().map_err(|_| LocalError::InvalidRoot)?;
         Ok(selected)
     }
+    /// Applies the library's corpus selection to this dedicated inventory and verification view.
+    /// The application's ordinary direct-file views use their existing unfiltered mount.
+    pub fn with_corpus_filter(mut self, filter: CorpusFilter) -> Self {
+        self.corpus = filter;
+        self
+    }
+
+    /// Checks whether a relative entry is outside this corpus, independent of exposure.
+    pub fn corpus_excludes(&self, path: &str) -> bool {
+        self.corpus.excludes(path)
+    }
+
+    /// Returns the compiled rules' identity for the bound corpus view.
+    pub fn corpus_fingerprint(&self) -> Option<&str> {
+        self.corpus.fingerprint()
+    }
+
     /// Bind one explicitly selected existing OS-mounted NAS without mounting/authenticating or assuming reliable events.
     /// Every operation still requires OsMountedNas from the actual current native read owner.
     pub fn open_os_mount(
@@ -221,7 +243,7 @@ impl<P: LocalReadPolicy> LocalMount<P> {
             Gate::Cancel => return Err(BackendError::Unavailable(Unavailable::Unknown)),
             Gate::Refuse(e) => return Err(e),
         };
-        if outside(path.as_str(), &admission.outside) {
+        if outside(path.as_str(), &admission.outside) || self.corpus_excludes(path.as_str()) {
             return Err(BackendError::Unavailable(Unavailable::Denied));
         }
         if !metadata_fits(path.as_str(), budget) || expired(started, budget.max_millis) {
@@ -284,7 +306,9 @@ impl<P: LocalReadPolicy> LocalMount<P> {
             Gate::Cancel => return Err(BackendError::Unavailable(Unavailable::Unknown)),
             Gate::Refuse(error) => return Err(error),
         };
-        if outside(expected.path.as_str(), &admission.outside) {
+        if outside(expected.path.as_str(), &admission.outside)
+            || self.corpus_excludes(expected.path.as_str())
+        {
             return Err(BackendError::Unavailable(Unavailable::Denied));
         }
         if budget.max_files == 0
@@ -401,6 +425,10 @@ impl<P: LocalReadPolicy> LocalMount<P> {
             h.update((p.as_str().len() as u64).to_le_bytes());
             h.update(p.as_str().as_bytes());
         }
+        if let Some(fingerprint) = self.corpus_fingerprint() {
+            h.update(b"index-exclude-v1");
+            h.update(fingerprint.as_bytes());
+        }
         Ok(format!("{:x}", h.finalize()))
     }
     /// Measure owned qualifier-copy costs before a native consumer allocates its context projection.
@@ -489,7 +517,7 @@ impl<P: LocalReadPolicy> MountBackend for LocalMount<P> {
             Gate::Cancel => return Err(BackendError::Unavailable(Unavailable::Unknown)),
             Gate::Refuse(error) => return Err(error),
         };
-        if outside(path.as_str(), &admission.outside) {
+        if outside(path.as_str(), &admission.outside) || self.corpus_excludes(path.as_str()) {
             return Err(BackendError::Unavailable(Unavailable::Denied));
         }
         if !metadata_fits(path.as_str(), budget) || expired(started, budget.max_millis) {
@@ -540,7 +568,7 @@ impl<P: LocalReadPolicy> MountBackend for LocalMount<P> {
             Gate::Refuse(error) => return Err(error),
         };
         let path = &expected_version.snapshot.path;
-        if outside(path.as_str(), &admission.outside) {
+        if outside(path.as_str(), &admission.outside) || self.corpus_excludes(path.as_str()) {
             return Err(BackendError::Unavailable(Unavailable::Denied));
         }
         if expired(started, budget.max_millis) || !metadata_fits(path.as_str(), budget) {
@@ -788,7 +816,9 @@ fn walk<P: LocalReadPolicy>(
                         progress(examined, bytes_read, started),
                     ));
                 };
-                if outside(path.as_str(), &admission.outside) {
+                if outside(path.as_str(), &admission.outside)
+                    || mount.corpus_excludes(path.as_str())
+                {
                     continue;
                 }
                 let observed = {

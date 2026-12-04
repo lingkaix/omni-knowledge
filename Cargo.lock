@@ -4162,9 +4162,11 @@ dependencies = [
 name = "knowledge-local"
 version = "0.1.0"
 dependencies = [
+ "globset",
  "knowledge-core",
  "knowledge-processing",
  "libc",
+ "regex",
  "rustix 1.1.5",
  "sha2 0.10.9",
 ]
