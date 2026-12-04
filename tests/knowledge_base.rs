@@ -1165,6 +1165,7 @@ fn public_add_above_64_mib_writes_one_pointer() {
     OpenOptions::new()
         .create(true)
         .write(true)
+        .truncate(true)
         .open(&source)
         .unwrap()
         .set_len(length)
