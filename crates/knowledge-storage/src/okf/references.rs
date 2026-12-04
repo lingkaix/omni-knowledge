@@ -1,0 +1,274 @@
+//! Syntax and bundle-local checks for provenance and Markdown links.
+
+use super::{Report, Value, add_diagnostic, string};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+use pulldown_cmark::{Event, Options, Parser, Tag};
+use std::collections::BTreeSet;
+use uuid::{Uuid, Variant};
+
+const URI_ESCAPES: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+const MAX_LINK_CHECKS: usize = 1024;
+
+/// Checks the exact typed OpenKit entity ID shape, including canonical UUID spelling.
+pub(super) fn entity(value: &str, kind: &str, versions: &[usize]) -> bool {
+    value.split_once('_').is_some_and(|(prefix, id)| {
+        prefix == kind
+            && Uuid::parse_str(id).is_ok_and(|uuid| {
+                uuid.hyphenated().to_string() == id
+                    && uuid.get_variant() == Variant::RFC4122
+                    && versions.contains(&uuid.get_version_num())
+            })
+    })
+}
+
+/// Checks an OpenKit SHA-256 pin without claiming target byte verification.
+fn digest(value: &str) -> bool {
+    value.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    })
+}
+
+/// Checks supported provenance-reference syntax while leaving resolution to the owning runtime.
+pub(super) fn source_reference(value: &str) -> bool {
+    if let Some(rest) = value.strip_prefix("source:") {
+        let (target, pin) = rest
+            .split_once('@')
+            .map_or((rest, None), |(id, pin)| (id, Some(pin)));
+        entity(target, "ks", &[7]) && pin.is_none_or(digest)
+    } else if value.starts_with("openkit:") {
+        openkit_reference(value, true)
+    } else {
+        url::Url::parse(value).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+    }
+}
+
+/// Checks a canonical scope-qualified OpenKit reference and any attached digest.
+pub(super) fn openkit_reference(value: &str, page_only: bool) -> bool {
+    let Some(rest) = value.strip_prefix("openkit:") else {
+        return false;
+    };
+    let (path, pin) = rest
+        .split_once('@')
+        .map_or((rest, None), |(path, pin)| (path, Some(pin)));
+    if !pin.is_none_or(digest) {
+        return false;
+    }
+    let mut parts = path.split('/');
+    let (Some(family), Some(owner)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    if page_only && family != "page" {
+        return false;
+    }
+    let workspace = |value| entity(value, "ws", &[5, 7]);
+    let kb = |value| entity(value, "kb", &[7]);
+    let thread = |value| entity(value, "th", &[5, 7]);
+    let scope_valid = match (family, owner) {
+        ("page" | "raw", "server") => parts.next().is_some_and(kb),
+        ("page" | "raw", "user") => {
+            parts.next().is_some_and(|id| entity(id, "usr", &[7])) && parts.next().is_some_and(kb)
+        }
+        ("page" | "raw", "workspace") => {
+            parts.next().is_some_and(workspace) && parts.next().is_some_and(kb)
+        }
+        ("skill", "server") => true,
+        ("skill" | "artifact" | "material", "workspace") => parts.next().is_some_and(workspace),
+        ("input" | "retrieval-trace", "turn") => {
+            parts.next().is_some_and(workspace)
+                && parts.next().is_some_and(thread)
+                && parts.next().is_some_and(|id| entity(id, "tu", &[5, 7]))
+        }
+        ("retrieval-trace", "thread") => {
+            parts.next().is_some_and(workspace) && parts.next().is_some_and(thread)
+        }
+        _ => false,
+    };
+    scope_valid
+        && match family {
+            "artifact" => one_object(parts, |id| entity(id, "ar", &[5, 7])),
+            "material" => one_object(parts, |id| entity(id, "mat", &[5, 7])),
+            "retrieval-trace" => one_object(parts, |id| entity(id, "krt", &[5, 7])),
+            "input" => one_object(parts, |id| {
+                id.parse::<u64>()
+                    .is_ok_and(|index| index <= 9_007_199_254_740_991 && index.to_string() == id)
+            }),
+            "skill" => {
+                pin.is_some()
+                    && one_object(parts, |id| {
+                        id.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+                            && id.split('-').all(|part| {
+                                !part.is_empty()
+                                    && part
+                                        .bytes()
+                                        .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit())
+                            })
+                    })
+            }
+            _ => {
+                parts.clone().next().is_some()
+                    && parts.all(|encoded| {
+                        percent_decode_str(encoded)
+                            .decode_utf8()
+                            .is_ok_and(|decoded| {
+                                safe_segment(&decoded)
+                                    && utf8_percent_encode(&decoded, URI_ESCAPES).to_string()
+                                        == encoded
+                            })
+                    })
+            }
+        }
+}
+
+/// Checks the shape of an object that occupies one URI path segment.
+fn one_object(mut parts: std::str::Split<'_, char>, valid: impl FnOnce(&str) -> bool) -> bool {
+    parts.next().is_some_and(valid) && parts.next().is_none()
+}
+
+/// Checks a page ID as a nonempty safe logical path, without adding a file extension.
+pub(super) fn page_id(id: &str) -> bool {
+    id.split('/').all(safe_segment)
+}
+
+/// Checks internal path data without native path normalization.
+fn safe_segment(segment: &str) -> bool {
+    !matches!(segment, "" | "." | "..")
+        && !segment.contains(['/', '\\'])
+        && !segment.chars().any(char::is_control)
+}
+
+/// Validates source attribution and finds Markdown links without treating code examples as links.
+/// Targets are checked through the caller's selected bundle and never fetched remotely.
+pub(super) fn links(
+    path: &str,
+    body: &str,
+    sources: Option<&Value>,
+    target_exists: &mut impl FnMut(&str) -> bool,
+    report: &mut Report,
+) {
+    let mut checker = Links {
+        path,
+        target_exists,
+        report,
+        checked: BTreeSet::new(),
+    };
+    let labels = checker.sources(sources);
+    for event in Parser::new_ext(body, Options::ENABLE_OLD_FOOTNOTES) {
+        match event {
+            Event::FootnoteReference(label) if !labels.contains(label.as_ref()) => {
+                checker.report.error("okf.unknown_source_id", "sources");
+            }
+            Event::Start(Tag::Link { dest_url, .. }) => checker.target(&dest_url, "body", true),
+            _ => {}
+        }
+    }
+}
+
+/// One document's link observations and shared bound on filesystem probes.
+struct Links<'a, F> {
+    path: &'a str,
+    target_exists: &'a mut F,
+    report: &'a mut Report,
+    checked: BTreeSet<String>,
+}
+
+impl<F: FnMut(&str) -> bool> Links<'_, F> {
+    /// Checks source entries and collects the unique optional labels used by footnotes.
+    fn sources<'a>(&mut self, sources: Option<&'a Value>) -> BTreeSet<&'a str> {
+        let mut labels = BTreeSet::new();
+        let Some(sources) = sources else {
+            return labels;
+        };
+        let Some(entries) = sources.as_sequence() else {
+            self.report.error("okf.invalid_sources", "sources");
+            return labels;
+        };
+        for entry in entries {
+            let Some(fields) = entry.as_mapping() else {
+                self.report.error("okf.invalid_source", "sources");
+                continue;
+            };
+            if let Some(resource) = string(fields.get("resource")) {
+                if resource.starts_with(['/', '.']) {
+                    self.target(resource, "sources", false);
+                }
+            } else {
+                self.report.error("okf.invalid_source_resource", "sources");
+            }
+            if let Some(value) = fields.get("id") {
+                match string(Some(value)) {
+                    Some(label) if labels.insert(label) => {}
+                    Some(_) => self.report.error("okf.duplicate_source_id", "sources"),
+                    None => self.report.error("okf.invalid_source_id", "sources"),
+                }
+            }
+        }
+        labels
+    }
+
+    /// Validates a local link and records missing targets as non-fatal OKF observations.
+    fn target(&mut self, destination: &str, field: &'static str, markdown_only: bool) {
+        let local = destination.split(['#', '?']).next().unwrap_or_default();
+        if local.is_empty() || local.starts_with("//") || url::Url::parse(destination).is_ok() {
+            return;
+        }
+        if markdown_only
+            && !percent_decode_str(local)
+                .decode_utf8()
+                .is_ok_and(|decoded| decoded.ends_with(".md"))
+        {
+            return;
+        }
+        let Some(target) = bundle_path(self.path, local) else {
+            self.report.error("okf.link_outside_bundle", field);
+            return;
+        };
+        if self.checked.contains(&target) {
+            return;
+        }
+        if self.checked.len() >= MAX_LINK_CHECKS {
+            self.report.error("okf.link_limit", field);
+            return;
+        }
+        if target != self.path && !(self.target_exists)(&target) {
+            add_diagnostic(
+                &mut self.report.warnings,
+                "okf.unresolved_link",
+                Some(field),
+            );
+        }
+        self.checked.insert(target);
+    }
+}
+
+/// Resolves one local Markdown destination lexically, without escaping the OKF bundle.
+fn bundle_path(page: &str, link: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    let relative = if let Some(absolute) = link.strip_prefix('/') {
+        absolute
+    } else {
+        if let Some((parent, _)) = page.rsplit_once('/') {
+            parts.extend(parent.split('/').map(str::to_owned));
+        }
+        link
+    };
+    for segment in relative.split('/') {
+        let decoded = percent_decode_str(segment).decode_utf8().ok()?;
+        match decoded.as_ref() {
+            "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            ".git" | ".omni" => return None,
+            name if safe_segment(name) => parts.push(name.to_owned()),
+            _ => return None,
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}

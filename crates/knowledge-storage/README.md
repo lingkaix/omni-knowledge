@@ -5,6 +5,10 @@ It consumes the existing process admission account and [local Git seam](../knowl
 Native authorized context comes from the actual service owner, never a manifest declaration, wire boolean or recovery record.
 The [M1 native consumer freeze](m1-interface.md) gives compatible compiled calls and exact migration notes for the seven corrections of review subject `24f1d9f3535f3d932b8858883a0099bd2bd2a31d`.
 
+`okf` checks caller-supplied page and schema bytes against the [local OKF contract](../../docs/specs/storage.md#local-okf-validation).
+The caller supplies selected bundle link checks.
+The validator reports conformance and never installs or rewrites bytes.
+
 ## Durable Encodings And Safe Boundary
 
 Visible `journal/<writer-id>.jsonl` records use `format_version: 1` with writer-local canonical decimal-string sequence numbers.

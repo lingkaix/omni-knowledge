@@ -60,6 +60,14 @@ enum Operation {
         #[arg(long)]
         recursive: bool,
     },
+    /// Check one authored Markdown file against the local OpenKit OKF profile.
+    Validate {
+        /// Library-relative path under pages/.
+        path: String,
+        /// Apply the project schema's requirements for new authorship.
+        #[arg(long)]
+        authoring: bool,
+    },
     /// Retrieve source-linked evidence with exact optional tag filters.
     Search {
         /// Query text or grep regular expression.
@@ -303,6 +311,22 @@ fn run(arguments: &Arguments) -> Result<()> {
                 reports.push(serde_json::json!({"root":library.root,"report":library.index(&IndexOptions {embeddings:*embeddings,force:*force})?}));
             }
             print(&reports, arguments.json)
+        }
+        Operation::Validate { path, authoring } => {
+            use knowledge_storage::okf::{Check, Conformance};
+
+            let check = if *authoring {
+                Check::Authoring
+            } else {
+                Check::Existing
+            };
+            let report = kb.validate_okf(path, check)?;
+            print(&report, arguments.json)?;
+            anyhow::ensure!(
+                report.conformance != Conformance::Invalid,
+                "OKF validation failed"
+            );
+            Ok(())
         }
         Operation::Search {
             query,

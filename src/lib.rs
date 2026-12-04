@@ -133,6 +133,7 @@ mod search {
         super::admitted::write_reference(directory)
     }
 }
+mod okf;
 pub mod status;
 mod storage;
 
@@ -960,7 +961,7 @@ mod admitted {
         _resources: Work,
     }
     /// Descriptor-relative source open refuses component symlinks instead of trusting a checked pathname.
-    fn source_file(kb: &KnowledgeBase, relative: &str) -> Result<File> {
+    pub(super) fn source_file(kb: &KnowledgeBase, relative: &str) -> Result<File> {
         checkpoint()?;
         storage::validate_relative(Path::new(relative))?;
         if relative
