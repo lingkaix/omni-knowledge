@@ -15,7 +15,9 @@ use std::{
 
 const CHILD_ROOT: &str = "OMNI_REFRESH_ACTIVATION_FIXTURE_ROOT";
 const TEST_NAME: &str = "activation_deadline_reports_incomplete_without_switching_the_pointer";
-const LIVE_BUDGET_MILLIS: u64 = 10_000;
+// Leave time for real inventory, parsing, and tuple sealing on a shared debug test host.
+// The held writer still forces the budget to expire before publication.
+const LIVE_BUDGET_MILLIS: u64 = 30_000;
 
 /// List the current tuple stage names in the fixture's single cache namespace.
 fn stage_names(namespace: &Path) -> BTreeSet<OsString> {
