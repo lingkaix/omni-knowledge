@@ -1,0 +1,122 @@
+//! Shell page. It asks for one raw original and echoes the ungoverned reply.
+//!
+//! This page has no Import control and no Edit control.
+
+/// Marker the packaged page shows, and that tests look for.
+pub const MARKER: &str = "omni-shell-ready";
+
+/// HTML loaded in the shell WebView.
+///
+/// The lifecycle field filter is inserted only when U2's projection exists.
+pub fn document() -> String {
+    DOCUMENT.replace(
+        "<!--lifecycle-->",
+        &ui_filters::field_filter_markup(ui_filters::lifecycle_projection()),
+    )
+}
+
+/// Answer a page message. `None` means the shell posts nothing.
+pub fn reply(message: &str) -> Option<&'static str> {
+    let value: serde_json::Value = serde_json::from_str(message).ok()?;
+    if value.get("op").and_then(|op| op.as_str()) == Some("ping") {
+        Some(r#"{"op":"pong"}"#)
+    } else {
+        None
+    }
+}
+
+const DOCUMENT: &str = "<!DOCTYPE html>\n\
+<html lang=\"en\">\n\
+<head><meta charset=\"utf-8\"><title>Omni Knowledge</title></head>\n\
+<body><meta name=\"omni-reader-pin\" content=\"127eff70e5a3c937c77fc5034098febe3491ec48 ce9a5e1f993bfe800326285b634db116f5ae0f826fbc025c8fd2417b3928c89b 7c177a6b0dbaf7685c7db6a9a6aa6f2b54cd1f000f4f7cca475fd5d1665ed21f\">\n\
+<p id=\"omni-shell-ready\">Omni Knowledge</p>\n\
+<div id=\"knowledge-ui\"></div>\n\
+<link rel=\"stylesheet\" href=\"reader.css\">\n\
+<script src=\"reader.js\"></script>\n\
+<form id=\"omni-filters\">\n\
+<label>Grep <input id=\"omni-grep\" name=\"grep\"></label>\n\
+<label>Tags <input id=\"omni-tags\" name=\"tags\"></label>\n\
+</form>\n\
+<ul id=\"omni-hits\"></ul>\n\
+<p><button id=\"omni-refresh\" type=\"button\">Refresh</button> <span id=\"omni-refresh-status\"></span></p>\n\
+<!--lifecycle-->\n\
+<script>\n\
+window.addEventListener('message', function (event) {\n\
+  if (typeof event.data !== 'string') return;\n\
+  if (event.data.indexOf('ungoverned_source') >= 0) {\n\
+    var node = document.getElementById('omni-shell-ready');\n\
+    if (node) node.textContent = event.data;\n\
+    if (window.nsh) window.nsh.postMessage(JSON.stringify({op:'seen', text: event.data}));\n\
+    return;\n\
+  }\n\
+  if (event.data.indexOf('\"op\":\"refresh\"') >= 0) {\n\
+    var status = document.getElementById('omni-refresh-status');\n\
+    if (status) status.textContent = event.data;\n\
+    return;\n\
+  }\n\
+  if (event.data.indexOf('\"op\":\"filter\"') < 0) return;\n\
+  var hits = document.getElementById('omni-hits');\n\
+  if (hits) hits.textContent = event.data;\n\
+});\n\
+var refresh = document.getElementById('omni-refresh');\n\
+if (refresh) refresh.addEventListener('click', function () {\n\
+  if (window.nsh) window.nsh.postMessage(JSON.stringify({op:'refresh'}));\n\
+});\n\
+var form = document.getElementById('omni-filters');\n\
+if (form) form.addEventListener('submit', function (event) {\n\
+  event.preventDefault();\n\
+  var grep = document.getElementById('omni-grep');\n\
+  var tags = document.getElementById('omni-tags');\n\
+  var list = [];\n\
+  if (tags && tags.value) {\n\
+    tags.value.split(',').forEach(function (item) {\n\
+      var text = item.trim();\n\
+      if (text) list.push(text);\n\
+    });\n\
+  }\n\
+  if (window.nsh) window.nsh.postMessage(JSON.stringify({op:'filter', grep: grep ? grep.value : '', tags: list}));\n\
+});\n\
+if (window.nsh) window.nsh.postMessage(JSON.stringify({op:'read', path:'raw/hello.md'}));\n\
+</script>\n\
+</body>\n\
+</html>\n";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn placeholder_shows_the_marker_and_hides_import_and_edit() {
+        let html = document();
+        assert!(html.contains(MARKER));
+        assert!(!html.contains("Import"));
+        assert!(!html.contains("Edit"));
+    }
+
+    #[test]
+    fn page_asks_for_the_raw_original_and_echoes_it() {
+        let html = document();
+        assert!(html.contains("raw/hello.md"));
+        assert!(html.contains("ungoverned_source"));
+        assert!(html.contains("omni-grep"));
+        assert!(html.contains("omni-tags"));
+        assert!(html.contains("omni-refresh"));
+        assert!(html.contains("knowledge-ui"));
+        assert!(html.contains("reader.js"));
+        assert!(html.contains("127eff70e5a3c937c77fc5034098febe3491ec48"));
+        assert!(html.contains("op:'filter'"));
+        assert!(!html.contains("embedding"));
+        assert!(!html.contains("omni-lifecycle"));
+        assert!(!html.contains("openkit_status"));
+        assert!(!html.contains("published"));
+        assert!(!html.contains("Import"));
+        assert!(!html.contains("Edit"));
+    }
+
+    #[test]
+    fn ping_answers_pong_and_other_messages_stay_quiet() {
+        assert_eq!(reply(r#"{"op":"ping"}"#), Some(r#"{"op":"pong"}"#));
+        assert_eq!(reply(r#"{"op":"saveText"}"#), None);
+        assert_eq!(reply("not json"), None);
+    }
+}

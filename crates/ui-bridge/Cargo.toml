@@ -1,0 +1,11 @@
+[package]
+name = "ui-bridge"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Scoped read adapter for the Omni shell."
+license = "Apache-2.0"
+
+[dependencies]
+omni-knowledge = { path = "../.." }
+serde_json = "1"

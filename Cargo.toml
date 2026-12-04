@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "vendor/retrieval-kernel", "crates/knowledge-core", "crates/knowledge-local", "crates/knowledge-processing", "crates/omni-service", "crates/knowledge-retrieval", "crates/knowledge-search", "crates/knowledge-daemon", "crates/knowledge-history", "crates/knowledge-package", "crates/knowledge-storage"]
+members = [".", "vendor/retrieval-kernel", "crates/knowledge-core", "crates/knowledge-local", "crates/knowledge-processing", "crates/omni-service", "crates/knowledge-retrieval", "crates/knowledge-search", "crates/knowledge-daemon", "crates/knowledge-history", "crates/knowledge-package", "crates/knowledge-storage", "crates/ui-bridge", "crates/ui-filters", "crates/ui-settings"]
 resolver = "3"
 
 [package]
