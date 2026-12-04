@@ -154,6 +154,19 @@ Current access restrictions apply to either option.
 The governed search host selects one published library per request.
 It examines up to 1,000 entries and 8 MiB of input under a 4 MiB lexical projection limit.
 
+## List and read published pages
+
+Run `omni --root LIBRARY list --pages --json` to list eligible logical page IDs and titles with their library ID and accepted revision.
+Governed `search --json` and `search --canonical` hits carry `page_id`, `notebook_revision`, `content_digest`, `representation_digest`, `source_refs`, and `superseded_by`.
+`stale_review` is present when the page has a review date and becomes true when that date is reached.
+The two digests are distinct fields and have the same SHA-256 value for exact inline Markdown.
+
+Run `omni --root LIBRARY read PAGE_ID --revision REVISION` to recover the exact published Markdown bytes, including front matter and line endings.
+Pass `--json` for the page content, library ID, page ID, revision, and content digest in one object.
+Omit `--revision` to select the current publication.
+Use the `page_id` from a hit or listing, such as `rules/example`.
+Reads require current eligibility and access in the same selected library.
+
 ## Known Limits And Open Items
 
 - Native foreground refresh is bounded to 1,000 sources, 2 GiB of original input, and 512 MiB of memory per invocation.

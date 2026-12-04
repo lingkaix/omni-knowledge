@@ -4272,6 +4272,13 @@ pub mod native_service {
                 } else {
                     files.push(wire::FileHit {
                         governance: None,
+                        page_id: None,
+                        notebook_revision: None,
+                        content_digest: None,
+                        representation_digest: None,
+                        source_refs: None,
+                        superseded_by: None,
+                        stale_review: None,
                         source,
                         rank: wire::PositiveInteger::new(files.len() as u64 + 1)
                             .map_err(|_| wire::ErrorCode::Internal)?,

@@ -8,16 +8,17 @@ use knowledge_core::{
     data::{ContentDigest, RelativePath as BackendPath},
     jobs::{Claim, Key, Outcome, Priority, Reservation, Submission},
 };
+use knowledge_history::Oid;
 use knowledge_local::{
     CurrentAdmission, LocalMount, LocalReadPolicy, LocalityPremise, ReadDecision,
 };
 use knowledge_retrieval::{
     Content, Control, Document, KernelAdapter, Mode, Query, ScopeView, SourceKey, Work,
 };
-use knowledge_storage::{Scope, okf};
+use knowledge_storage::{AcceptedSnapshot, Scope, okf};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::Read,
+    io::{Read, Write},
     sync::Arc,
     time::Instant,
 };
@@ -35,6 +36,7 @@ pub(crate) struct PublishedDelivery {
     raw: Vec<NativeSource>,
     permit: Permit,
     history: Option<LocalHistory>,
+    revision: Option<Oid>,
     job: PublishedJob,
 }
 
@@ -48,10 +50,34 @@ impl PublishedDelivery {
         }
         if let Some(history) = &self.history {
             let scope = self.job.scope();
-            for hit in self.result.groups.iter().flat_map(|group| &group.files) {
-                if hit.governance.is_none() {
-                    history.check_published_path(hit.source.path.as_str(), &scope)?;
+            for group in &self.result.groups {
+                let workspace = okf::workspace_id(Uuid::parse_str(group.library_id.as_str())?);
+                for hit in group.files.iter().filter(|hit| hit.page_id.is_some()) {
+                    check_page_path(
+                        history,
+                        &scope,
+                        &self.permit,
+                        &group.library_id,
+                        &hit.source.path,
+                    )?;
+                    for id in hit.superseded_by.iter().flatten() {
+                        let path = wire::RelativePath::new(format!("pages/{id}.md"))?;
+                        check_page_path(history, &scope, &self.permit, &group.library_id, &path)?;
+                    }
+                    for reference in hit.source_refs.iter().flatten() {
+                        check_reference_path(
+                            history,
+                            &scope,
+                            &self.permit,
+                            &group.library_id,
+                            &workspace,
+                            reference,
+                        )?;
+                    }
                 }
+            }
+            if let Some(revision) = &self.revision {
+                settle_history(require_current_head(history, &self.job, revision))?;
             }
         }
         Ok(&self.result)
@@ -73,14 +99,9 @@ struct PublishedJob {
 }
 
 impl PublishedJob {
-    /// Submit the bounded published query to the existing process queue.
+    /// Quote kernel work before submitting the bounded published query.
     fn start(request: &wire::SearchRequest, library: &wire::Id) -> Result<Self> {
         KernelAdapter::initialize_runtime()?;
-        let encoded = serde_json::to_vec(request)?;
-        let descriptor = ContentDigest::new(hex::encode(Sha256::digest(&encoded)))?;
-        let id = Uuid::new_v4().to_string();
-        let library = library.as_str().to_owned();
-        let key = Self::job_key(&library, &descriptor, &id);
         let budget = Budget {
             max_files: request.budget.max_files.get().min(MAX_OBJECTS),
             max_bytes: request.budget.max_bytes.get().min(MAX_INPUT),
@@ -91,6 +112,25 @@ impl PublishedJob {
         if budget.max_memory_bytes < kernel.memory_bytes + STORAGE_SCRATCH + 16 * MIB {
             return Err(refused_error(wire::ErrorCode::BudgetExhausted));
         }
+        Self::submit(
+            library,
+            &serde_json::to_vec(request)?,
+            budget,
+            kernel.temporary_bytes,
+        )
+    }
+
+    /// Submit one selected operation with the History envelope and any extra kernel scratch.
+    fn submit(
+        library: &wire::Id,
+        request: &[u8],
+        budget: Budget,
+        temporary_bytes: u64,
+    ) -> Result<Self> {
+        let descriptor = ContentDigest::new(hex::encode(Sha256::digest(request)))?;
+        let id = Uuid::new_v4().to_string();
+        let library = library.as_str().to_owned();
+        let key = Self::job_key(&library, &descriptor, &id);
         let account = Account::current()?;
         let usage = account.queue().usage()?;
         if usage.pending != 0 || usage.unsettled != 0 {
@@ -104,7 +144,7 @@ impl PublishedJob {
             budget,
             reservation: Reservation {
                 memory_bytes: budget.max_memory_bytes,
-                temporary_bytes: proof.temporary_bytes + kernel.temporary_bytes,
+                temporary_bytes: proof.temporary_bytes + temporary_bytes,
             },
             priority: Priority::Normal,
             max_attempts: 1,
@@ -201,6 +241,15 @@ struct Candidate {
     digest: wire::Digest,
     size: u64,
     ungoverned: bool,
+    notebook: Option<PageEvidence>,
+}
+
+/// Extra facts owned by the same admitted notebook projection as this candidate's bytes.
+struct PageEvidence {
+    id: wire::RelativePath,
+    source_refs: Vec<String>,
+    superseded_by: Vec<Arc<str>>,
+    stale_review: Option<bool>,
 }
 
 impl Candidate {
@@ -296,45 +345,54 @@ pub(crate) fn execute(
     library: &wire::Id,
 ) -> Result<PublishedDelivery> {
     let job = PublishedJob::start(request, library)?;
-    let history = LocalHistory::open(kb, &job.claim)?;
-    let projection = project(kb, &permit, request, library, &job, history.as_ref());
-    let (revision, candidates, raw) = match projection {
-        Ok(value) => value,
-        Err(error) => {
-            if let Some(knowledge_history::Error::Unsettled(child)) = error
-                .downcast_ref::<knowledge_history::Error>()
-                .or_else(|| {
-                    if let Some(knowledge_storage::Error::History(error)) =
-                        error.downcast_ref::<knowledge_storage::Error>()
-                    {
-                        Some(error)
-                    } else {
-                        None
-                    }
-                })
-            {
-                while child.collect().is_err() {
-                    std::thread::sleep(std::time::Duration::from_millis(250));
-                }
-            }
-            return Err(error);
-        }
-    };
-    let group = rank(kb, &permit, request, library, revision, candidates, &job)?;
-    let result = wire::SearchResult {
-        applied: request.clone(),
-        groups: vec![group],
-    };
+    let (result, raw, history, revision) = settle_history((|| {
+        let history = LocalHistory::open(kb, &job.claim)?;
+        let (revision, candidates, raw) =
+            project(kb, &permit, request, library, &job, history.as_ref())?;
+        let generation = revision
+            .as_ref()
+            .map(|oid| wire::Id::new(oid.as_str()))
+            .transpose()?;
+        let group = rank(kb, &permit, request, library, generation, candidates, &job)?;
+        Ok((
+            wire::SearchResult {
+                applied: request.clone(),
+                groups: vec![group],
+            },
+            raw,
+            history,
+            revision,
+        ))
+    })())?;
     Ok(PublishedDelivery {
         result,
         raw,
         permit,
         history,
+        revision,
         job,
     })
 }
 
-type Projection = (Option<wire::Id>, Vec<Candidate>, Vec<NativeSource>);
+/// Collect an unsettled Git child before the caller drops its owning claim.
+fn settle_history<T>(result: Result<T>) -> Result<T> {
+    if let Err(error) = &result {
+        let history = error
+            .downcast_ref::<knowledge_history::Error>()
+            .or_else(|| match error.downcast_ref::<knowledge_storage::Error>() {
+                Some(knowledge_storage::Error::History(error)) => Some(error),
+                _ => None,
+            });
+        if let Some(knowledge_history::Error::Unsettled(child)) = history {
+            while child.collect().is_err() {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        }
+    }
+    result
+}
+
+type Projection = (Option<Oid>, Vec<Candidate>, Vec<NativeSource>);
 
 /// Read only admitted snapshot paths. Compute all active conflict edges before selecting candidates.
 fn project(
@@ -352,69 +410,20 @@ fn project(
     if let Some(history) = history
         && let Some(snapshot) = history.accepted_snapshot(&scope)?
     {
-        permit.check_library(library).map_err(refused_error)?;
-        revision = Some(wire::Id::new(snapshot.revision().as_str())?);
-        permit
-            .check_path(library, &wire::RelativePath::new(okf::SCHEMA_PATH)?)
-            .map_err(refused_error)?;
-        let schema = snapshot.scope_schema_bounded(spend.remaining(job))?;
-        spend.add(
+        revision = Some(snapshot.revision().clone());
+        eligible = project_pages(
+            &snapshot,
+            permit,
+            library,
             job,
-            0,
-            schema.as_ref().map_or(0, |schema| schema.len() as u64),
-        )?;
-        let id = Uuid::parse_str(snapshot.library_id())?;
-        let workspace = okf::workspace_id(id);
-        let mut paths = BTreeSet::new();
-        for path in snapshot.page_paths()? {
-            let path = wire::RelativePath::new(path)?;
-            if readable(permit, library, &path)? {
-                paths.insert(path.as_str().to_owned());
-            }
-        }
-        let mut holds =
-            snapshot.hidden_conflict_targets(&paths, spend.remaining(job), |objects, bytes| {
-                spend
-                    .add(job, objects, bytes)
-                    .map_err(|_| knowledge_storage::Error::Budget)
-            })?;
-        let now = time::OffsetDateTime::now_utc();
-        for path in &paths {
-            spend.add(job, 1, 0)?;
-            if let Some(body) = snapshot.page_bounded(path, spend.remaining(job))? {
-                spend.add(job, 0, body.len() as u64)?;
-                let Some(page) = path.as_str().strip_prefix("pages/").and_then(|relative| {
-                    okf::inspect_published_page(id, relative, &body, schema.as_deref(), |target| {
-                        paths.contains(&format!("pages/{target}"))
-                    })
-                }) else {
-                    continue;
-                };
-                for subject in &page.conflict_subjects {
-                    if let Some(target) = okf::local_page_reference(subject, &workspace) {
-                        holds.insert(target);
-                    }
-                }
-                if page.eligible(now, request.include_inactive)
-                    && references_readable(permit, library, &workspace, &paths, &page.source_refs)?
-                    && tags_match(request, &page.tags)
-                {
-                    let digest = wire::Digest::new(hex::encode(Sha256::digest(body.as_bytes())))?;
-                    eligible.push(Candidate {
-                        path: wire::RelativePath::new(path.clone())?,
-                        title: page.title,
-                        description: page.description,
-                        tags: page.tags,
-                        digest,
-                        size: body.len() as u64,
-                        body: Some(body),
-                        ungoverned: false,
-                    });
-                }
-            }
-        }
-        eligible.retain(|page| !holds.contains(page.path.as_str()));
-        snapshot.check()?;
+            &mut spend,
+            PageRules {
+                include_inactive: request.include_inactive,
+                current: None,
+            },
+        )?
+        .pages;
+        eligible.retain(|page| tags_match(request, &page.tags));
     }
     let mut raw = Vec::new();
     if request.include_sources {
@@ -434,6 +443,435 @@ fn project(
     }
     eligible.sort_unstable_by(|a, b| a.path.as_str().cmp(b.path.as_str()));
     Ok((revision, eligible, raw))
+}
+
+/// Readability facts from the current publication needed to gate an older citation.
+struct CurrentFacts {
+    visible_refs: BTreeSet<String>,
+    fired_events: BTreeSet<String>,
+}
+
+/// One selected accepted view, with current facts for an optional historical read.
+struct PageProjection {
+    pages: Vec<Candidate>,
+    facts: CurrentFacts,
+}
+
+/// Lifecycle options for the same admission pass used by read, listing and search.
+#[derive(Default)]
+struct PageRules<'a> {
+    include_inactive: bool,
+    current: Option<&'a CurrentFacts>,
+}
+
+/// Project readable pages at a single accepted revision before applying any search term or tag filter.
+fn project_pages(
+    snapshot: &AcceptedSnapshot<'_, crate::publication::LocalHistoryPolicy>,
+    permit: &Permit,
+    library: &wire::Id,
+    job: &PublishedJob,
+    spend: &mut InputSpend,
+    rules: PageRules<'_>,
+) -> Result<PageProjection> {
+    permit.check_library(library).map_err(refused_error)?;
+    permit
+        .check_path(library, &wire::RelativePath::new(okf::SCHEMA_PATH)?)
+        .map_err(refused_error)?;
+    let schema = snapshot.scope_schema_bounded(spend.remaining(job))?;
+    spend.add(
+        job,
+        0,
+        schema.as_ref().map_or(0, |schema| schema.len() as u64),
+    )?;
+    let id = Uuid::parse_str(snapshot.library_id())?;
+    let fired_events = okf::published_fired_events(id, schema.as_deref()).unwrap_or_default();
+    let workspace = okf::workspace_id(id);
+    let mut paths = BTreeSet::new();
+    for path in snapshot.page_paths()? {
+        let path = wire::RelativePath::new(path)?;
+        if readable(permit, library, &path)? {
+            paths.insert(path.as_str().to_owned());
+        }
+    }
+    let mut holds =
+        snapshot.hidden_conflict_targets(&paths, spend.remaining(job), |objects, bytes| {
+            spend
+                .add(job, objects, bytes)
+                .map_err(|_| knowledge_storage::Error::Budget)
+        })?;
+    let now = time::OffsetDateTime::now_utc();
+    let mut visible_refs = BTreeSet::new();
+    let mut projected = Vec::new();
+    for path in &paths {
+        spend.add(job, 1, 0)?;
+        let Some(body) = snapshot.page_bounded(path, spend.remaining(job))? else {
+            continue;
+        };
+        spend.add(job, 0, body.len() as u64)?;
+        let Some(relative) = path.strip_prefix("pages/") else {
+            continue;
+        };
+        let Some(page) =
+            okf::inspect_published_page(id, relative, &body, schema.as_deref(), |target| {
+                paths.contains(&format!("pages/{target}"))
+            })
+        else {
+            continue;
+        };
+        for subject in &page.conflict_subjects {
+            if let Some(target) = okf::local_page_reference(subject, &workspace) {
+                holds.insert(target);
+            }
+        }
+        let Ok(page_id) = page_id(path) else {
+            continue;
+        };
+        if page.reference_visible() {
+            visible_refs.insert(path.clone());
+        }
+        let fired_after_pin = rules.current.is_some_and(|current| {
+            page.valid_until_event
+                .as_ref()
+                .is_some_and(|event| current.fired_events.contains(event))
+        });
+        if page.eligible(now, rules.include_inactive) && !fired_after_pin {
+            projected.push((path, page_id, body, page));
+        }
+    }
+    visible_refs.retain(|path| !holds.contains(path));
+    if let Some(current) = rules.current {
+        visible_refs.retain(|path| current.visible_refs.contains(path));
+    }
+    let mut eligible = Vec::new();
+    let mut reverse = BTreeMap::<String, Vec<Arc<str>>>::new();
+    for (path, id, body, page) in projected {
+        if holds.contains(path)
+            || !references_readable(
+                permit,
+                library,
+                &workspace,
+                &visible_refs,
+                &page.source_refs,
+            )?
+        {
+            continue;
+        }
+        let successor = Arc::<str>::from(id.as_str());
+        for predecessor in page.supersedes.into_iter().collect::<BTreeSet<_>>() {
+            reverse
+                .entry(predecessor)
+                .or_default()
+                .push(Arc::clone(&successor));
+        }
+        let digest = wire::Digest::new(hex::encode(Sha256::digest(body.as_bytes())))?;
+        eligible.push(Candidate {
+            path: wire::RelativePath::new(path.clone())?,
+            title: page.title,
+            description: page.description,
+            tags: page.tags,
+            digest,
+            size: body.len() as u64,
+            body: Some(body),
+            ungoverned: false,
+            notebook: Some(PageEvidence {
+                id,
+                source_refs: page.source_refs,
+                superseded_by: Vec::new(),
+                stale_review: page.review_by.map(|review| now >= review),
+            }),
+        });
+    }
+    for page in &mut eligible {
+        if let Some(evidence) = &mut page.notebook {
+            evidence.superseded_by = reverse.remove(evidence.id.as_str()).unwrap_or_default();
+        }
+    }
+    snapshot.check()?;
+    Ok(PageProjection {
+        pages: eligible,
+        facts: CurrentFacts {
+            visible_refs,
+            fired_events,
+        },
+    })
+}
+
+/// Convert a canonical file in the notebook bundle to its logical page ID.
+fn page_id(path: &str) -> Result<wire::RelativePath> {
+    let id = path
+        .strip_prefix("pages/")
+        .and_then(|path| path.strip_suffix(".md"))
+        .ok_or_else(|| refused_error(wire::ErrorCode::InvalidRequest))?;
+    Ok(wire::RelativePath::new(id)?)
+}
+
+/// Refuse a view whose current eligibility ceased to be current before delivery.
+fn require_current_head(history: &LocalHistory, job: &PublishedJob, revision: &Oid) -> Result<()> {
+    if !history.check_accepted_head(&job.scope(), revision)? {
+        return Err(refused_error(wire::ErrorCode::Changed));
+    }
+    Ok(())
+}
+
+/// The standalone notebook CLI operations, available only through native library selection.
+#[derive(serde::Serialize)]
+pub enum NotebookCommand<'a> {
+    /// List currently eligible pages at the selected accepted revision.
+    List,
+    /// Return exact published bytes by logical page ID and optional accepted revision.
+    Read {
+        /// Logical page ID relative to the notebook bundle.
+        page_id: &'a str,
+        /// Full lowercase OID in this library's accepted History.
+        revision: Option<&'a str>,
+    },
+}
+
+/// A fully projected CLI response and the local authority to recheck as it is written.
+struct NotebookOutput {
+    bytes: Vec<u8>,
+    paths: Vec<wire::RelativePath>,
+    source_refs: Vec<String>,
+}
+
+/// Deliver the actual notebook view while the selected owner, permit and job are still held.
+pub(crate) fn write_notebook(
+    kb: &KnowledgeBase,
+    permit: &Permit,
+    library: &wire::Id,
+    command: NotebookCommand<'_>,
+    json: bool,
+    output: &mut impl Write,
+) -> Result<()> {
+    let mut job = PublishedJob::submit(
+        library,
+        &serde_json::to_vec(&command)?,
+        Budget {
+            max_files: 2 * MAX_OBJECTS,
+            max_bytes: 2 * MAX_INPUT,
+            max_millis: 180_000,
+            max_memory_bytes: 256 * MIB,
+        },
+        0,
+    )?;
+    settle_history((|| {
+        let scope = job.scope();
+        let history = LocalHistory::open(kb, &job.claim)?
+            .ok_or_else(|| refused_error(wire::ErrorCode::NotFound))?;
+        let current = history
+            .accepted_snapshot(&scope)?
+            .ok_or_else(|| refused_error(wire::ErrorCode::NotFound))?;
+        let mut spend = InputSpend::default();
+        let view = project_pages(
+            &current,
+            permit,
+            library,
+            &job,
+            &mut spend,
+            PageRules::default(),
+        )?;
+        let response = match command {
+            NotebookCommand::List => {
+                notebook_listing(view.pages, library, current.revision(), json)?
+            }
+            NotebookCommand::Read { page_id, revision } => {
+                let id = wire::RelativePath::new(page_id)
+                    .map_err(|_| refused_error(wire::ErrorCode::InvalidRequest))?;
+                let revision = revision
+                    .map(Oid::parse)
+                    .transpose()
+                    .map_err(|_| refused_error(wire::ErrorCode::InvalidRequest))?;
+                let path = wire::RelativePath::new(format!("pages/{}.md", id.as_str()))?;
+                let mut page = select_page(view.pages, &path)?;
+                let revision = revision.as_ref().unwrap_or(current.revision());
+                if revision != current.revision() {
+                    let pinned = history
+                        .accepted_snapshot_at(&scope, revision)?
+                        .ok_or_else(|| refused_error(wire::ErrorCode::NotFound))?;
+                    let pinned_view = project_pages(
+                        &pinned,
+                        permit,
+                        library,
+                        &job,
+                        &mut spend,
+                        PageRules {
+                            include_inactive: false,
+                            current: Some(&view.facts),
+                        },
+                    )?;
+                    page = select_page(pinned_view.pages, &path)?;
+                }
+                let refs = page
+                    .notebook
+                    .ok_or_else(|| refused_error(wire::ErrorCode::Internal))?
+                    .source_refs;
+                let content = page
+                    .body
+                    .ok_or_else(|| refused_error(wire::ErrorCode::Internal))?;
+                let bytes = if json {
+                    notebook_json(
+                        &wire::NotebookPageRead {
+                            library_id: library.clone(),
+                            notebook_revision: wire::Id::new(revision.as_str())?,
+                            page_id: id,
+                            content_digest: page.digest,
+                            content,
+                        },
+                        true,
+                    )?
+                } else {
+                    content.into_bytes()
+                };
+                NotebookOutput {
+                    bytes,
+                    paths: vec![path],
+                    source_refs: refs,
+                }
+            }
+        };
+        let workspace = okf::workspace_id(Uuid::parse_str(library.as_str())?);
+        let check = || {
+            current.check()?;
+            for path in &response.paths {
+                check_page_path(&history, &scope, permit, library, path)?;
+            }
+            for reference in &response.source_refs {
+                check_reference_path(&history, &scope, permit, library, &workspace, reference)?;
+            }
+            require_current_head(&history, &job, current.revision())
+        };
+        check()?;
+        for (index, chunk) in response.bytes.chunks(64 * 1024).enumerate() {
+            if index != 0 {
+                check()?;
+            }
+            output.write_all(chunk)?;
+        }
+        check()?;
+        output.flush()?;
+        Ok(())
+    })())?;
+    job.completed = true;
+    Ok(())
+}
+
+/// Return one currently admitted page, withholding the reason for an undisclosed target.
+fn select_page(pages: Vec<Candidate>, path: &wire::RelativePath) -> Result<Candidate> {
+    pages
+        .into_iter()
+        .find(|page| &page.path == path)
+        .ok_or_else(|| refused_error(wire::ErrorCode::NotExposed))
+}
+
+/// Serialize the CLI notebook listing and keep its native paths for delivery checks.
+fn notebook_listing(
+    pages: Vec<Candidate>,
+    library: &wire::Id,
+    revision: &Oid,
+    compact: bool,
+) -> Result<NotebookOutput> {
+    let mut paths = Vec::new();
+    let mut entries = Vec::new();
+    for page in pages {
+        let evidence = page
+            .notebook
+            .ok_or_else(|| refused_error(wire::ErrorCode::Internal))?;
+        paths.push(page.path);
+        entries.push(wire::NotebookPageEntry {
+            page_id: evidence.id,
+            title: page.title,
+        });
+    }
+    let listing = wire::NotebookPages {
+        library_id: library.clone(),
+        notebook_revision: wire::Id::new(revision.as_str())?,
+        pages: entries,
+    };
+    Ok(NotebookOutput {
+        bytes: notebook_json(&listing, compact)?,
+        paths,
+        source_refs: Vec::new(),
+    })
+}
+
+/// Serialize one bounded CLI view before any bytes can reach stdout.
+fn notebook_json(value: &impl serde::Serialize, compact: bool) -> Result<Vec<u8>> {
+    let mut bytes = if compact {
+        serde_json::to_vec(value)?
+    } else {
+        serde_json::to_vec_pretty(value)?
+    };
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+/// Recheck both native read admission and the Storage owner on a published output path.
+fn check_page_path(
+    history: &LocalHistory,
+    scope: &Scope<'_>,
+    permit: &Permit,
+    library: &wire::Id,
+    path: &wire::RelativePath,
+) -> Result<()> {
+    permit.check_path(library, path).map_err(refused_error)?;
+    history.check_published_path(path.as_str(), scope)
+}
+
+/// Recheck a disclosed local ref's current path without substituting a current body for its pin.
+fn check_reference_path(
+    history: &LocalHistory,
+    scope: &Scope<'_>,
+    permit: &Permit,
+    library: &wire::Id,
+    workspace: &str,
+    reference: &str,
+) -> Result<()> {
+    if let Some(path) = okf::local_page_reference(reference, workspace) {
+        check_page_path(
+            history,
+            scope,
+            permit,
+            library,
+            &wire::RelativePath::new(path)?,
+        )?;
+    } else if let Some(path) = source_reference_path(reference)? {
+        check_page_path(history, scope, permit, library, &path)?;
+        check_source_pointer(permit, library, &path).map_err(refused_error)?;
+    }
+    Ok(())
+}
+
+/// Turn a validated authored source reference into its local pointer path.
+fn source_reference_path(reference: &str) -> Result<Option<wire::RelativePath>> {
+    reference
+        .strip_prefix("source:")
+        .map(|source| {
+            let id = source.split('@').next().unwrap_or_default();
+            wire::RelativePath::new(format!("sources/{id}.md"))
+        })
+        .transpose()
+        .map_err(Into::into)
+}
+
+/// Require a current admitted regular source pointer before using its authored reference.
+fn check_source_pointer(
+    permit: &Permit,
+    library: &wire::Id,
+    path: &wire::RelativePath,
+) -> std::result::Result<(), wire::ErrorCode> {
+    permit.check_path(library, path)?;
+    permit.with_root(library, |root| {
+        let file = LibraryHost::open_root(root, path.as_str())?;
+        if file
+            .metadata()
+            .map_err(|_| wire::ErrorCode::NotExposed)?
+            .is_file()
+        {
+            Ok(())
+        } else {
+            Err(wire::ErrorCode::NotExposed)
+        }
+    })
 }
 
 /// Apply the owner's native current path admission without exposing denied paths.
@@ -459,15 +897,15 @@ fn references_readable(
             if !paths.contains(&target) {
                 return Ok(false);
             }
-        } else if let Some(source) = reference.strip_prefix("source:") {
-            let id = source.split('@').next().unwrap_or_default();
-            let path = wire::RelativePath::new(format!("sources/{id}.md"))?;
-            if !readable(permit, library, &path)?
-                || permit
-                    .with_root(library, |root| LibraryHost::open_root(root, path.as_str()))
-                    .is_err()
-            {
-                return Ok(false);
+        } else if let Some(path) = source_reference_path(reference)? {
+            match check_source_pointer(permit, library, &path) {
+                Ok(()) => {}
+                Err(
+                    wire::ErrorCode::NotFound
+                    | wire::ErrorCode::NotExposed
+                    | wire::ErrorCode::Denied,
+                ) => return Ok(false),
+                Err(error) => return Err(refused_error(error)),
             }
         } else if reference.starts_with("openkit:") {
             return Ok(false);
@@ -665,6 +1103,7 @@ fn add_bucket(
             digest: wire::Digest::new(source.version().as_str())?,
             size,
             ungoverned: true,
+            notebook: None,
         });
         sources.push(source);
     }
@@ -763,6 +1202,7 @@ fn rank(
     let limit = request.limit.get() as usize;
     limited |= order.len() > limit;
     let mut files = Vec::new();
+    let mut evidence_room = wire::MAX_CONTROL_FRAME_BYTES;
     for (index, (path, _)) in order.into_iter().take(limit).enumerate() {
         let row = by_path[path.as_str()];
         let found = matches.remove(&path).expect("ranked evidence");
@@ -771,11 +1211,32 @@ fn rank(
             .iter()
             .filter(|item| !matches!(item.locator, wire::Locator::Unlocated))
             .count();
+        let notebook = row.notebook.as_ref();
+        if let Some(page) = notebook {
+            for reference in page
+                .source_refs
+                .iter()
+                .map(String::as_str)
+                .chain(page.superseded_by.iter().map(AsRef::as_ref))
+            {
+                evidence_room = evidence_room
+                    .checked_sub(reference.len() + 2)
+                    .ok_or_else(|| refused_error(wire::ErrorCode::BudgetExhausted))?;
+            }
+        }
         files.push(wire::FileHit {
             source: row.source(library)?,
             governance: row
                 .ungoverned
                 .then_some(wire::HitGovernance::UngovernedSource),
+            page_id: notebook.map(|page| page.id.clone()),
+            notebook_revision: notebook.and(revision.clone()),
+            content_digest: notebook.map(|_| row.digest.clone()),
+            representation_digest: notebook.map(|_| row.digest.clone()),
+            source_refs: notebook.map(|page| page.source_refs.clone()),
+            superseded_by: notebook
+                .map(|page| page.superseded_by.iter().map(ToString::to_string).collect()),
+            stale_review: notebook.and_then(|page| page.stale_review),
             rank: wire::PositiveInteger::new(index as u64 + 1)?,
             score: found.score.map(wire::FiniteNumber::new).transpose()?,
             retained_evidence_count: wire::U64::new(found.evidence.len() as u64),

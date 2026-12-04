@@ -8,6 +8,7 @@ mod yaml;
 
 use serde::Serialize;
 use serde_yaml::{Mapping, Value};
+use std::collections::BTreeSet;
 use std::sync::LazyLock;
 use uuid::Uuid;
 
@@ -236,6 +237,13 @@ pub fn validate_scope_schema(library_id: Uuid, schema: &str) -> Report {
         report.conformance = Conformance::ScopeSchemaValid;
     }
     report
+}
+
+/// Return the selected schema's fired events if the schema conforms to the accepted profile.
+pub fn published_fired_events(library_id: Uuid, schema: Option<&str>) -> Option<BTreeSet<String>> {
+    let mut report = Report::new(library_id);
+    let schema = ScopeSchema::load(schema, &mut report)?;
+    report.errors.is_empty().then(|| schema.into_fired_events())
 }
 
 /// Checks the canonical Markdown path shape without accessing the library.

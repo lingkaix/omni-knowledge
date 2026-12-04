@@ -332,6 +332,53 @@ impl History {
         self.commit_info(version, scratch.path(), &call)
     }
 
+    /// Identify the actual accepted operation for this immutable revision in the selected History.
+    /// Adopted baselines, proposal merges' candidate commits and unrelated objects supply no operation.
+    /// Storage still has to verify the operation's publication record before delivering bytes.
+    pub fn accepted_operation(
+        &self,
+        version: &Oid,
+        claim: &Claim,
+    ) -> Result<Option<String>, Error> {
+        let call = Call::new(claim)?;
+        self.validate()?;
+        let scratch = self.scratch(&call)?;
+        let Some(head) = self.reference(ACCEPTED, scratch.path(), &call)? else {
+            return Ok(None);
+        };
+        if version != &head {
+            match self.git(
+                &[
+                    "merge-base",
+                    "--is-ancestor",
+                    version.as_str(),
+                    head.as_str(),
+                ],
+                b"",
+                scratch.path(),
+                None,
+                &call,
+            ) {
+                Ok(_) => {}
+                Err(Error::Git) => return Ok(None),
+                Err(error) => return Err(error),
+            }
+        }
+        let commit = self.commit_info(version, scratch.path(), &call)?;
+        let Some(operation) = commit.attribution.operation_id else {
+            return Ok(None);
+        };
+        if validate_id(&operation).is_err() || !self.intent_path(&operation).try_exists()? {
+            return Ok(None);
+        }
+        let intent = match self.read_intent(&operation) {
+            Ok(intent) => intent,
+            Err(Error::ContextMismatch) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        Ok((intent.target == ACCEPTED && intent.adopted.is_none()).then_some(operation))
+    }
+
     /// Read selected text only after qualifying the immutable version against current accepted/proposal history.
     /// M1's unpublished-candidate installer keeps the older trusted read_text seam; public readers use this one.
     pub fn version_text(&self, version: &Oid, path: &str, claim: &Claim) -> Result<String, Error> {

@@ -125,6 +125,8 @@ type Evidence = {
 type FileHit = {
   source: Source; rank: number; score: number | null; evidence: Evidence[];
   retained_evidence_count: U64; useful_location_count: U64; governance?: "ungoverned_source";
+  page_id?: RelativePath; notebook_revision?: Id; content_digest?: Digest;
+  representation_digest?: Digest; source_refs?: string[]; superseded_by?: string[]; stale_review?: boolean;
 };
 type SearchResult = {
   applied: SearchRequest; groups: {
@@ -138,6 +140,11 @@ The desktop normalizes ASCII/Chinese comma-separated input into trimmed, nonempt
 Keywords are alternatives through independently selected methods; `required_tags` is instead an all-required pre-limit filter.
 For local governed Query, `include_sources` and `include_inactive` are optional booleans with default false.
 Source opt-in hits carry `governance: "ungoverned_source"`.
+Local governed page hits bind a logical `page_id` and a verified `notebook_revision`.
+`content_digest` hashes the published bytes and `representation_digest` hashes the representation searched.
+Exact inline Markdown gives both fields the same value.
+`source_refs` preserves authored citations under current access, and `superseded_by` is derived from admitted pages' authored `supersedes` edges at that revision.
+`stale_review` reports whether the optional `review_by` date has been reached and is absent when no date is known.
 The [retrieval contract](search.md#freshness-eligibility-and-completeness) owns eligibility and current access checks.
 An empty keyword list with no image query means browsing, not a failed search.
 A nonempty query with no methods is `invalid_request`; image queries require semantic capability and admitted source bytes.
@@ -425,6 +432,11 @@ The headless binary and service require no display or macOS framework.
 IPC carries one newline-delimited `Request`/`Response` per frame with matching IDs; stdout for protocol processes contains no logs.
 `--json` data commands return the same `Response`; successful/accepted results exit 0, rejected requests exit 2, dependency failures exit 3, and conflict/indeterminate results exit 4.
 CLI cancellation uses the same operation/job IDs; diagnostics go to bounded stderr.
+
+The standalone notebook CLI lists eligible pages with `list --pages` and reads one logical ID with `read PAGE_ID [--revision OID]`.
+The listing labels every result with its selected `library_id` and `notebook_revision`.
+The read emits exact Markdown, or a JSON object containing `library_id`, `page_id`, `notebook_revision`, `content_digest` and `content`.
+Notebook CLI refusals emit a typed `code` with a nonzero exit.
 
 `omni serve --stdio` directly serves MCP; `omni mcp --stdio` proxies the daemon for multiple clients.
 MCP uses JSON-RPC lifecycle and `tools/list`/`tools/call`; tool names equal permitted `Command.op` values and arguments are the command fields excluding `op`.

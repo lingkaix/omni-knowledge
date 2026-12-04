@@ -64,6 +64,11 @@ pub(super) struct ScopeSchema {
 }
 
 impl ScopeSchema {
+    /// Retain validated fired event keys for eligibility checks on older page revisions.
+    pub(super) fn into_fired_events(self) -> BTreeSet<String> {
+        self.fired_events
+    }
+
     /// Loads the optional project policy or uses the pinned OpenKit default.
     /// An unreadable or invalid supplied policy cannot silently fall back to defaults.
     pub(super) fn load(schema: Option<&str>, report: &mut Report) -> Option<Self> {

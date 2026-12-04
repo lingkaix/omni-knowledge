@@ -14,11 +14,18 @@ pub struct PublishedPage {
     pub tags: Vec<String>,
     /// Authored evidence references, whose local access must be rechecked by the reader.
     pub source_refs: Vec<String>,
+    /// Logical page IDs of authored predecessors.
+    pub supersedes: Vec<String>,
+    /// Periodic audit date, which does not withdraw this page from retrieval.
+    pub review_by: Option<OffsetDateTime>,
+    /// Event that withdraws this version when the selected current schema marks it fired.
+    pub valid_until_event: Option<String>,
     /// Targets of an active unresolved Observation, used before ranking any pages.
     pub conflict_subjects: Vec<String>,
     visible_sensitivity: bool,
     reviewed: bool,
     conflict: bool,
+    revoked: bool,
     active: bool,
     stale: bool,
     stale_after: Option<OffsetDateTime>,
@@ -26,12 +33,15 @@ pub struct PublishedPage {
 }
 
 impl PublishedPage {
+    /// Check the sensitivity, review and revocation gates that apply even to inactive pages.
+    pub fn reference_visible(&self) -> bool {
+        self.visible_sensitivity && self.reviewed && !self.conflict && !self.revoked
+    }
+
     /// Evaluate governed visibility at one query instant, with an optional lifecycle inspection.
     /// Scope access, required reference access and holds from other pages are checked separately.
     pub fn eligible(&self, now: OffsetDateTime, include_inactive: bool) -> bool {
-        self.visible_sensitivity
-            && self.reviewed
-            && !self.conflict
+        self.reference_visible()
             && (include_inactive
                 || (self.active
                     && !self.stale
@@ -82,10 +92,14 @@ pub fn inspect_published_page(
         description: get("description").unwrap_or_default().to_owned(),
         tags: list("tags"),
         source_refs: list("source_refs"),
+        supersedes: list("supersedes"),
+        review_by: get("review_by").and_then(timestamp_value),
+        valid_until_event: get("valid_until_event").map(str::to_owned),
         conflict_subjects,
         visible_sensitivity: matches!(get("sensitivity"), Some("public" | "normal" | "internal")),
         reviewed: matches!(get("review_state"), Some("accepted" | "user-authored")),
         conflict,
+        revoked: matches!(get("openkit_status"), Some("deleted" | "invalid")),
         active,
         stale: matches!(get("freshness"), Some("stale" | "expired")),
         stale_after: get("stale_after").and_then(timestamp_value),

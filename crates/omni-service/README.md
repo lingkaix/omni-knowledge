@@ -11,6 +11,7 @@ The existing application does not use this crate yet.
 - `decode_request(&[u8]) -> std::result::Result<Request, CodecError>` checks the supplied byte bound before parsing, UTF-8, one JSON text, version, exact command shape, checked scalars, and explicit command bounds.
 - `encode_response(&Response) -> std::result::Result<Vec<u8>, CodecError>` produces compact JSON with bounded output growth, no transport delimiter, and no partial result on error.
 - `Request`, `Response`, `Command`, `Result`, and the named domain DTOs are public Serde data types with documented fields.
+- `FileHit` can include governed notebook evidence, and `NotebookPages` and `NotebookPageRead` define the native notebook CLI output.
 - `Id`, `Digest`, `Time`, `SignedDecimal`, `RelativePath`, and `RootRelativePath` have checked `new` constructors and `as_str` accessors.
 - `U64::new(u64)` retains the full integer and emits a decimal string; `get` recovers the exact local integer.
 - `UnsignedInteger`, `PositiveInteger`, and `SafeInteger` check numeric integer bounds with `new`; `get` returns the local integer.

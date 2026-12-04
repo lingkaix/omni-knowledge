@@ -267,6 +267,8 @@ The same approval tuple can finish an unstarted or fully installed operation whe
 
 An accepted read snapshot binds the selected library, the immutable accepted revision and its verified Storage publication record.
 Read the page list, page bytes and scope schema from that revision under the current native selection.
+Opening an explicit earlier revision requires its own accepted History operation and matching Storage proof in the same library.
+Read admission evaluates the current publication's eligibility and the requested revision's page and schema before returning historical bytes.
 Unpublished home edits do not change those bytes.
 A Git-only baseline or ref update supplies no published snapshot.
 

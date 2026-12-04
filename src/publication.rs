@@ -116,6 +116,22 @@ impl LocalHistory {
         Ok(self.store.accepted_snapshot(&self.history, scope)?)
     }
 
+    /// Reopen an exact earlier publication under the same selected owner and live claim.
+    pub(crate) fn accepted_snapshot_at<'a>(
+        &'a self,
+        scope: &'a Scope<'a>,
+        revision: &Oid,
+    ) -> Result<Option<AcceptedSnapshot<'a, LocalHistoryPolicy>>> {
+        Ok(self
+            .store
+            .accepted_snapshot_at(&self.history, scope, revision)?)
+    }
+
+    /// Detect an accepted-head advance after checking the current eligibility view.
+    pub(crate) fn check_accepted_head(&self, scope: &Scope<'_>, revision: &Oid) -> Result<bool> {
+        Ok(self.history.head(scope.claim)?.as_ref() == Some(revision))
+    }
+
     /// Compose the same configured Git owner with the held native Storage root.
     fn from_selected(
         kb: &KnowledgeBase,

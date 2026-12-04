@@ -11,6 +11,7 @@
 //! Startup/watch refresh uses `prepare_corpus_refresh` and `activate_corpus`, then settles its
 //! existing job only after the final source/tuple consumer. Foreground adapters below retain those owners.
 
+pub use crate::native_service::governed_query::NotebookCommand;
 pub use crate::native_service::{
     EncodedResponse, NativeAdmitted, NativeAdmittedError, NativeCorpusDraft, NativeCorpusError,
     NativeCorpusRetirement, NativeDerivedRecipe, NativeEpubMember, NativeEpubPlan,
@@ -38,7 +39,7 @@ use omni_service::{
 };
 use serde::Serialize;
 use std::{
-    io::{self, Write},
+    io::{self, BufWriter, Write},
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -123,6 +124,35 @@ pub struct NativeQueryHost {
     governed: Vec<bool>,
 }
 impl NativeQueryHost {
+    /// Admit a standalone notebook CLI operation without activating a live corpus or MCP route.
+    pub fn write_notebook_cli(
+        kb: KnowledgeBase,
+        command: NotebookCommand<'_>,
+        json: bool,
+        output: &mut impl Write,
+    ) -> Result<()> {
+        if !crate::publication::LocalHistory::governs(&kb)? {
+            return Err(refusal(wire::ErrorCode::NotFound));
+        }
+        let host = Self::open(vec![kb], true)?;
+        let _serial = FOREGROUND
+            .lock()
+            .map_err(|_| refusal(wire::ErrorCode::Internal))?;
+        let service = &host.services[0];
+        let library = service.library_id();
+        let browse = wire::Command::Browse {
+            library_id: library.clone(),
+            mount_id: None,
+            path: wire::RootRelativePath::new("pages")?,
+            cursor: None,
+            limit: wire::UnsignedInteger::new(1000)?,
+        };
+        let permit = service
+            .native_scope(&host.session, &browse, None)
+            .map_err(refusal)?;
+        governed_query::write_notebook(&host.libraries[0], &permit, library, command, json, output)
+    }
+
     /// Select the actual local homes, activate their native corpus, then install agent policy.
     pub fn open(libraries: Vec<KnowledgeBase>, read_only: bool) -> Result<Self> {
         anyhow::ensure!(!libraries.is_empty(), "select a local library");
@@ -602,6 +632,22 @@ impl NativeQueryHost {
     }
 }
 
+/// Classify a notebook CLI failure while preserving its actual owning error.
+pub fn notebook_error_code(error: &anyhow::Error) -> wire::ErrorCode {
+    match error.downcast_ref::<knowledge_storage::Error>() {
+        Some(knowledge_storage::Error::Context | knowledge_storage::Error::Unsupported) => {
+            wire::ErrorCode::NotExposed
+        }
+        Some(knowledge_storage::Error::Indeterminate | knowledge_storage::Error::Recovery) => {
+            wire::ErrorCode::Indeterminate
+        }
+        Some(knowledge_storage::Error::History(knowledge_history::Error::Capacity)) => {
+            wire::ErrorCode::BudgetExhausted
+        }
+        _ => code(error),
+    }
+}
+
 /// Owning cleanup refusal stays in the original foreground error; it is never stringified away.
 struct OwnedController(Option<Box<NativeQueryController>>);
 impl std::fmt::Debug for OwnedController {
@@ -985,36 +1031,34 @@ impl<'a> NativeQueryReply<'a> {
                 controller,
                 encoded,
             } => {
-                let mut checked = Checked {
-                    output,
-                    controller: *controller,
-                };
-                checked.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":")?;
-                serde_json::to_writer(&mut checked, id)?;
-                checked.write_all(b",\"result\":{\"content\":[{\"type\":\"text\",\"text\":")?;
-                if legacy {
-                    checked.write_all(b"\"")?;
-                    let result = controller.search_result()?;
-                    serde_json::to_writer(
-                        Escaped {
-                            output: &mut checked,
-                        },
-                        &LegacyHits {
-                            result,
-                            libraries: self.libraries,
-                        },
-                    )?;
-                    checked.write_all(b"\"")?;
-                } else {
-                    serde_json::to_writer(&mut checked, std::str::from_utf8(encoded)?)?;
-                }
-                checked.write_all(b"}]")?;
-                if !legacy {
-                    checked.write_all(b",\"structuredContent\":")?;
-                    checked.write_all(encoded)?;
-                }
-                checked.write_all(b",\"isError\":false}}\n")?;
-                checked.flush()?;
+                with_checked_output(output, *controller, |checked| {
+                    checked.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":")?;
+                    serde_json::to_writer(&mut *checked, id)?;
+                    checked.write_all(b",\"result\":{\"content\":[{\"type\":\"text\",\"text\":")?;
+                    if legacy {
+                        checked.write_all(b"\"")?;
+                        let result = controller.search_result()?;
+                        serde_json::to_writer(
+                            Escaped {
+                                output: &mut *checked,
+                            },
+                            &LegacyHits {
+                                result,
+                                libraries: self.libraries,
+                            },
+                        )?;
+                        checked.write_all(b"\"")?;
+                    } else {
+                        serde_json::to_writer(&mut *checked, std::str::from_utf8(encoded)?)?;
+                    }
+                    checked.write_all(b"}]")?;
+                    if !legacy {
+                        checked.write_all(b",\"structuredContent\":")?;
+                        checked.write_all(encoded)?;
+                    }
+                    checked.write_all(b",\"isError\":false}}\n")?;
+                    Ok(())
+                })?;
             }
             ReplyContent::Error {
                 cause,
@@ -1039,13 +1083,10 @@ impl<'a> NativeQueryReply<'a> {
             return self.write_wire(output);
         };
         let result = controller.search_result()?;
-        let mut checked = Checked {
-            output,
-            controller: *controller,
-        };
-        serde_json::to_writer(&mut checked, result)?;
-        checked.flush()?;
-        Ok(())
+        with_checked_output(output, *controller, |checked| {
+            serde_json::to_writer(checked, result)?;
+            Ok(())
+        })
     }
     /// Print native per-library hits without sorting incomparable scores across groups.
     pub fn write_text(&mut self, output: &mut impl Write) -> Result<()> {
@@ -1053,29 +1094,26 @@ impl<'a> NativeQueryReply<'a> {
             return self.write_wire(output);
         };
         let result = controller.search_result()?;
-        let mut checked = Checked {
-            output,
-            controller: *controller,
-        };
-        for group in &result.groups {
-            for hit in &group.files {
-                writeln!(
-                    checked,
-                    "{}  {}  {}",
-                    group.library_id.as_str(),
-                    hit.source.path.as_str(),
-                    hit.score.map_or(0.0, |score| score.get())
-                )?;
-                if hit.governance == Some(wire::HitGovernance::UngovernedSource) {
-                    writeln!(checked, "  ungoverned_source")?;
-                }
-                if let Some(evidence) = hit.evidence.first() {
-                    writeln!(checked, "  {}", evidence.snippet)?;
+        with_checked_output(output, *controller, |checked| {
+            for group in &result.groups {
+                for hit in &group.files {
+                    writeln!(
+                        checked,
+                        "{}  {}  {}",
+                        group.library_id.as_str(),
+                        hit.source.path.as_str(),
+                        hit.score.map_or(0.0, |score| score.get())
+                    )?;
+                    if hit.governance == Some(wire::HitGovernance::UngovernedSource) {
+                        writeln!(checked, "  ungoverned_source")?;
+                    }
+                    if let Some(evidence) = hit.evidence.first() {
+                        writeln!(checked, "  {}", evidence.snippet)?;
+                    }
                 }
             }
-        }
-        checked.flush()?;
-        Ok(())
+            Ok(())
+        })
     }
     /// Legacy array projection for the original CLI/MCP aliases; groups retain native ordering.
     pub fn write_legacy(&mut self, output: &mut impl Write) -> Result<()> {
@@ -1083,19 +1121,16 @@ impl<'a> NativeQueryReply<'a> {
             return self.write_wire(output);
         };
         let result = controller.search_result()?;
-        let mut checked = Checked {
-            output,
-            controller: *controller,
-        };
-        serde_json::to_writer(
-            &mut checked,
-            &LegacyHits {
-                result,
-                libraries: self.libraries,
-            },
-        )?;
-        checked.flush()?;
-        Ok(())
+        with_checked_output(output, *controller, |checked| {
+            serde_json::to_writer(
+                checked,
+                &LegacyHits {
+                    result,
+                    libraries: self.libraries,
+                },
+            )?;
+            Ok(())
+        })
     }
 }
 /// Translate the original single-string aliases without changing whole tag or keyword values.
@@ -1162,6 +1197,19 @@ pub fn error_response(
 struct Checked<'a, W> {
     output: &'a mut W,
     controller: &'a dyn SearchDelivery,
+}
+
+/// Buffer serialization under the transport reservation and recheck each actual output chunk.
+/// An error drops any pending bytes without letting BufWriter retry an implicit final flush.
+fn with_checked_output<W: Write>(
+    output: &mut W,
+    controller: &dyn SearchDelivery,
+    write: impl FnOnce(&mut BufWriter<Checked<'_, W>>) -> Result<()>,
+) -> Result<()> {
+    let mut buffer = BufWriter::with_capacity(16 * 1024, Checked { output, controller });
+    let result = write(&mut buffer).and_then(|()| buffer.flush().map_err(Into::into));
+    let _ = buffer.into_parts();
+    result
 }
 impl<W: Write> Write for Checked<'_, W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -1265,6 +1313,13 @@ impl Serialize for LegacyHits<'_> {
                     root: root.map(|root| root.as_path()),
                     path: hit.source.path.as_str(),
                     governance: hit.governance,
+                    page_id: hit.page_id.as_ref(),
+                    notebook_revision: hit.notebook_revision.as_ref(),
+                    content_digest: hit.content_digest.as_ref(),
+                    representation_digest: hit.representation_digest.as_ref(),
+                    source_refs: hit.source_refs.as_deref(),
+                    superseded_by: hit.superseded_by.as_deref(),
+                    stale_review: hit.stale_review,
                     title: &hit.source.title,
                     tags: &hit.source.tags,
                     score: hit.score.map_or(0.0, |score| score.get()),
@@ -1286,6 +1341,20 @@ struct LegacyHit<'a> {
     path: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     governance: Option<wire::HitGovernance>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    page_id: Option<&'a wire::RelativePath>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notebook_revision: Option<&'a wire::Id>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content_digest: Option<&'a wire::Digest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    representation_digest: Option<&'a wire::Digest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_refs: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    superseded_by: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stale_review: Option<bool>,
     title: &'a str,
     tags: &'a [String],
     score: f64,

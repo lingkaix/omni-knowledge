@@ -44,6 +44,8 @@ A bounded native namespace-glob union implements the exclusive ASCII cursor with
 `proposal_diff(proposal_id, &Claim) -> Result<ProposalDiff, Error>` returns the actual proposal, current expected accepted base, complete patch/digest/affected paths, and refuses observed tuple drift.
 `commits(start: Option<&Oid>, limit, &Claim) -> Result<CommitPage, Error>` pages actual accepted first-parent history and requalifies a supplied continuation against accepted ancestry.
 `version(&Oid, &Claim) -> Result<CommitInfo, Error>` and `version_text(&Oid, path, &Claim) -> Result<String, Error>` require actual accepted/proposal ancestry; an unrelated branch or orphan hash is not public read authority.
+`accepted_operation(&Oid, &Claim)` resolves a revision's operation in accepted History for the Storage publication proof.
+The lookup requires an owned intent directed to the accepted ref, including when the proposed commit is a parent of an integration.
 M1 keeps the older trusted `read_text` method for its unpublished installable candidate.
 Storage uses `read_optional_text` to distinguish selected immutable text from absence and `read_page_paths` to enumerate the authored Markdown in a pinned accepted revision.
 Governed Query uses `read_optional_text_bounded` to check the Git blob length against its remaining body allowance before reading the body.
