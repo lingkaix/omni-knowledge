@@ -2,7 +2,8 @@
 
 `Store::apply_confirmation` routes an exact History approval through the existing no-clobber installer and journal using its original operation ID.
 `Store::accepted_snapshot` verifies the current accepted publication and pins its page and scope schema reads under the selected native scope and claim.
-The snapshot exposes bounded body reads and projects conflict holds only onto admitted targets.
+The snapshot exposes bounded body reads and projects hidden unresolved Observation holds only onto admitted targets.
+A subject pin uses the exact accepted target bytes, even if the live page has changed.
 
 This crate owns home bytes, visible writer observations and inspectable same-filesystem recovery under the [storage owner](../../docs/specs/storage.md).
 It consumes the existing process admission account and [local Git seam](../knowledge-history/README.md); it is neither authority nor another annotation/Git/resource engine.

@@ -2,7 +2,11 @@
 
 mod governed;
 mod references;
-pub use governed::{PublishedPage, inspect_published_page, local_page_reference};
+pub use governed::{
+    LocalSourcePointer, PageReference, PublishedPage, inspect_published_page, local_page_reference,
+    local_source_pointer, observation_conflict_subjects, page_reference,
+};
+pub use references::registered_source_reference;
 mod schema;
 mod yaml;
 

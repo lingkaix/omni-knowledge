@@ -415,6 +415,45 @@ fn finite_zero_score_does_not_encode_as_null() {
     assert_ne!(file["score"], serde_json::Value::Null);
 }
 
+/// A governed Search result retains the explicit ungoverned-source label across the wire.
+#[test]
+fn ungoverned_source_label_round_trips() {
+    let hit = FileHit {
+        governance: Some(omni_service::HitGovernance::UngovernedSource),
+        source: source(),
+        rank: pos(1),
+        score: None,
+        evidence: vec![],
+        retained_evidence_count: U64::new(0),
+        useful_location_count: U64::new(0),
+    };
+    let result = WireResult::Search {
+        search: Box::new(SearchResult {
+            applied: search_request(),
+            groups: vec![SearchGroup {
+                library_id: syn_id("syn-library"),
+                generation_id: None,
+                partitioning_id: None,
+                files: vec![hit],
+                coverage: coverage(),
+                returned_files: uns(1),
+                limit_reached: false,
+            }],
+        }),
+    };
+    let response = response("syn-res", result);
+    let bytes = encode_response(&response).unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        parsed["result"]["search"]["groups"][0]["files"][0]["governance"],
+        "ungoverned_source"
+    );
+    assert_eq!(
+        serde_json::from_slice::<omni_service::Response>(&bytes).unwrap(),
+        response
+    );
+}
+
 #[test]
 fn snippet_bound_counts_unicode_scalars() {
     let short = "中".repeat(500);

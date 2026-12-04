@@ -193,3 +193,11 @@ Retain that same live Claim until the last archive/range/result is destroyed, th
 `prepare_corpus_refresh` initializes the existing kernel runtime before queue admission and returns the existing owned refresh job.
 Its `activate_corpus` builds, seals, selects and retires through the existing tuple owner; the caller still settles the same real job after all consumers.
 These ports do not assert automatic CLI/MCP routing, installed artifact acceptance, external host publication or native macOS execution.
+
+
+## Governed read dependencies
+
+`governed_query` requires an accepted Storage snapshot before ranking.
+It resolves page evidence against admitted, conforming bytes from that revision.
+Registered Source evidence uses the current local pointer digest and the native permit for the raw original.
+The permit retains the source descriptors through delivery.

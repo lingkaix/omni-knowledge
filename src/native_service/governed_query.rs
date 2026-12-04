@@ -34,7 +34,8 @@ pub(crate) struct PublishedDelivery {
     pub(crate) result: wire::SearchResult,
     raw: Vec<NativeSource>,
     permit: Permit,
-    history: Option<LocalHistory>,
+    history: LocalHistory,
+    reference_paths: BTreeSet<String>,
     job: PublishedJob,
 }
 
@@ -46,12 +47,16 @@ impl PublishedDelivery {
         for original in &self.raw {
             original.check()?;
         }
-        if let Some(history) = &self.history {
-            let scope = self.job.scope();
-            for hit in self.result.groups.iter().flat_map(|group| &group.files) {
-                if hit.governance.is_none() {
-                    history.check_published_path(hit.source.path.as_str(), &scope)?;
-                }
+        let scope = self.job.scope();
+        self.history
+            .check_published_path(okf::SCHEMA_PATH, &scope)?;
+        for path in &self.reference_paths {
+            self.history.check_published_path(path, &scope)?;
+        }
+        for hit in self.result.groups.iter().flat_map(|group| &group.files) {
+            if hit.governance.is_none() {
+                self.history
+                    .check_published_path(hit.source.path.as_str(), &scope)?;
             }
         }
         Ok(&self.result)
@@ -296,126 +301,175 @@ pub(crate) fn execute(
     library: &wire::Id,
 ) -> Result<PublishedDelivery> {
     let job = PublishedJob::start(request, library)?;
-    let history = LocalHistory::open(kb, &job.claim)?;
-    let projection = project(kb, &permit, request, library, &job, history.as_ref());
-    let (revision, candidates, raw) = match projection {
-        Ok(value) => value,
-        Err(error) => {
-            if let Some(knowledge_history::Error::Unsettled(child)) = error
-                .downcast_ref::<knowledge_history::Error>()
-                .or_else(|| {
-                    if let Some(knowledge_storage::Error::History(error)) =
-                        error.downcast_ref::<knowledge_storage::Error>()
-                    {
-                        Some(error)
-                    } else {
-                        None
-                    }
-                })
-            {
-                while child.collect().is_err() {
-                    std::thread::sleep(std::time::Duration::from_millis(250));
-                }
-            }
-            return Err(error);
-        }
-    };
-    let group = rank(kb, &permit, request, library, revision, candidates, &job)?;
+    let history = LocalHistory::open(kb, &job.claim)
+        .inspect_err(collect_history_error)
+        .map_err(|_| refused_error(wire::ErrorCode::Offline))?
+        .ok_or_else(|| refused_error(wire::ErrorCode::Offline))?;
+    let projection = project(kb, &permit, request, library, &job, &history)
+        .inspect_err(collect_history_error)?;
+    let group = rank(
+        kb,
+        &permit,
+        request,
+        library,
+        Some(projection.revision),
+        projection.candidates,
+        &job,
+    )?;
     let result = wire::SearchResult {
         applied: request.clone(),
         groups: vec![group],
     };
     Ok(PublishedDelivery {
         result,
-        raw,
+        raw: projection.raw,
         permit,
         history,
+        reference_paths: projection.reference_paths,
         job,
     })
 }
 
-type Projection = (Option<wire::Id>, Vec<Candidate>, Vec<NativeSource>);
+/// Keep an admitted History child through controlled collection before releasing its claim.
+fn collect_history_error(error: &anyhow::Error) {
+    let history = error
+        .downcast_ref::<knowledge_history::Error>()
+        .or_else(|| match error.downcast_ref::<knowledge_storage::Error>() {
+            Some(knowledge_storage::Error::History(error)) => Some(error),
+            _ => None,
+        });
+    if let Some(knowledge_history::Error::Unsettled(child)) = history {
+        while child.collect().is_err() {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    }
+}
 
-/// Read only admitted snapshot paths. Compute all active conflict edges before selecting candidates.
+/// Selected revision and candidates, plus dependencies held until the result is delivered.
+struct Projection {
+    revision: wire::Id,
+    candidates: Vec<Candidate>,
+    raw: Vec<NativeSource>,
+    reference_paths: BTreeSet<String>,
+}
+
+/// Read one proven accepted snapshot and resolve conflicts and references before ranking.
 fn project(
     kb: &KnowledgeBase,
     permit: &Permit,
     request: &wire::SearchRequest,
     library: &wire::Id,
     job: &PublishedJob,
-    history: Option<&LocalHistory>,
+    history: &LocalHistory,
 ) -> Result<Projection> {
     let mut spend = InputSpend::default();
-    let mut revision = None;
-    let mut eligible = Vec::new();
     let scope = job.scope();
-    if let Some(history) = history
-        && let Some(snapshot) = history.accepted_snapshot(&scope)?
-    {
-        permit.check_library(library).map_err(refused_error)?;
-        revision = Some(wire::Id::new(snapshot.revision().as_str())?);
-        permit
-            .check_path(library, &wire::RelativePath::new(okf::SCHEMA_PATH)?)
-            .map_err(refused_error)?;
-        let schema = snapshot.scope_schema_bounded(spend.remaining(job))?;
-        spend.add(
-            job,
-            0,
-            schema.as_ref().map_or(0, |schema| schema.len() as u64),
-        )?;
-        let id = Uuid::parse_str(snapshot.library_id())?;
-        let workspace = okf::workspace_id(id);
-        let mut paths = BTreeSet::new();
-        for path in snapshot.page_paths()? {
-            let path = wire::RelativePath::new(path)?;
-            if readable(permit, library, &path)? {
-                paths.insert(path.as_str().to_owned());
-            }
+    let snapshot = history
+        .accepted_snapshot(&scope)?
+        .ok_or_else(|| refused_error(wire::ErrorCode::Offline))?;
+    permit.check_library(library).map_err(refused_error)?;
+    let revision = wire::Id::new(snapshot.revision().as_str())?;
+    permit
+        .check_path(library, &wire::RelativePath::new(okf::SCHEMA_PATH)?)
+        .map_err(refused_error)?;
+    let schema = snapshot.scope_schema_bounded(spend.remaining(job))?;
+    spend.add(
+        job,
+        0,
+        schema.as_ref().map_or(0, |schema| schema.len() as u64),
+    )?;
+    let id = Uuid::parse_str(snapshot.library_id())?;
+    let workspace = okf::workspace_id(id);
+    let mut paths = BTreeSet::new();
+    for path in snapshot.page_paths()? {
+        if readable(permit, library, &wire::RelativePath::new(path.as_str())?)? {
+            paths.insert(path);
         }
-        let mut holds =
-            snapshot.hidden_conflict_targets(&paths, spend.remaining(job), |objects, bytes| {
-                spend
-                    .add(job, objects, bytes)
-                    .map_err(|_| knowledge_storage::Error::Budget)
-            })?;
-        let now = time::OffsetDateTime::now_utc();
-        for path in &paths {
-            spend.add(job, 1, 0)?;
-            if let Some(body) = snapshot.page_bounded(path, spend.remaining(job))? {
-                spend.add(job, 0, body.len() as u64)?;
-                let Some(page) = path.as_str().strip_prefix("pages/").and_then(|relative| {
-                    okf::inspect_published_page(id, relative, &body, schema.as_deref(), |target| {
-                        paths.contains(&format!("pages/{target}"))
-                    })
-                }) else {
-                    continue;
-                };
-                for subject in &page.conflict_subjects {
-                    if let Some(target) = okf::local_page_reference(subject, &workspace) {
-                        holds.insert(target);
-                    }
-                }
-                if page.eligible(now, request.include_inactive)
-                    && references_readable(permit, library, &workspace, &paths, &page.source_refs)?
-                    && tags_match(request, &page.tags)
-                {
-                    let digest = wire::Digest::new(hex::encode(Sha256::digest(body.as_bytes())))?;
-                    eligible.push(Candidate {
-                        path: wire::RelativePath::new(path.clone())?,
-                        title: page.title,
-                        description: page.description,
-                        tags: page.tags,
-                        digest,
-                        size: body.len() as u64,
-                        body: Some(body),
-                        ungoverned: false,
-                    });
-                }
-            }
-        }
-        eligible.retain(|page| !holds.contains(page.path.as_str()));
-        snapshot.check()?;
     }
+    let mut holds =
+        snapshot.hidden_conflict_targets(&paths, spend.remaining(job), |objects, bytes| {
+            spend
+                .add(job, objects, bytes)
+                .map_err(|_| knowledge_storage::Error::Budget)
+        })?;
+    let now = time::OffsetDateTime::now_utc();
+    let mut conforming = BTreeMap::new();
+    let mut visible_subjects = Vec::new();
+    let mut candidates = Vec::new();
+    for path in &paths {
+        spend.add(job, 1, 0)?;
+        let body = snapshot
+            .page_bounded(path, spend.remaining(job))?
+            .context("accepted page is missing")?;
+        spend.add(job, 0, body.len() as u64)?;
+        let Some(relative) = path.strip_prefix("pages/") else {
+            continue;
+        };
+        let Some(page) =
+            okf::inspect_published_page(id, relative, &body, schema.as_deref(), |target| {
+                paths.contains(&format!("pages/{target}"))
+            })
+        else {
+            visible_subjects.extend(okf::observation_conflict_subjects(relative, &body));
+            continue;
+        };
+        let eligible =
+            page.eligible(now, request.include_inactive) && tags_match(request, &page.tags);
+        let visible = page.visible_sensitivity();
+        visible_subjects.extend(page.conflict_subjects);
+        if !visible {
+            continue;
+        }
+        let digest = wire::Digest::new(hex::encode(Sha256::digest(body.as_bytes())))?;
+        conforming.insert(path.clone(), digest.clone());
+        if eligible {
+            candidates.push((
+                Candidate {
+                    path: wire::RelativePath::new(path.clone())?,
+                    title: page.title,
+                    description: page.description,
+                    tags: page.tags,
+                    digest,
+                    size: body.len() as u64,
+                    body: Some(body),
+                    ungoverned: false,
+                },
+                page.source_refs,
+            ));
+        }
+    }
+    for subject in visible_subjects {
+        if let Some(target) = okf::page_reference(&subject, &workspace)
+            && conforming
+                .get(&target.path)
+                .is_some_and(|digest| target.matches_digest(digest.as_str()))
+        {
+            holds.insert(target.path);
+        }
+    }
+    let mut eligible = Vec::new();
+    let reference_paths;
+    {
+        let mut resolver = ReferenceResolver {
+            permit,
+            library,
+            workspace: &workspace,
+            pages: &conforming,
+            registered: BTreeMap::new(),
+            reference_paths: BTreeSet::new(),
+            job,
+            spend: &mut spend,
+        };
+        for (candidate, references) in candidates {
+            if !holds.contains(candidate.path.as_str())
+                && resolver.references_readable(&references)?
+            {
+                eligible.push(candidate);
+            }
+        }
+        reference_paths = resolver.reference_paths;
+    }
+    snapshot.check()?;
     let mut raw = Vec::new();
     if request.include_sources {
         for bucket in ["raw", "sources"] {
@@ -433,7 +487,12 @@ fn project(
         }
     }
     eligible.sort_unstable_by(|a, b| a.path.as_str().cmp(b.path.as_str()));
-    Ok((revision, eligible, raw))
+    Ok(Projection {
+        revision,
+        candidates: eligible,
+        raw,
+        reference_paths,
+    })
 }
 
 /// Apply the owner's native current path admission without exposing denied paths.
@@ -445,35 +504,117 @@ fn readable(permit: &Permit, library: &wire::Id, path: &wire::RelativePath) -> R
     }
 }
 
-/// Require local page references to resolve in the admitted published scope.
-/// A local source pointer must be currently accessible. External web citations grant no local access.
-fn references_readable(
-    permit: &Permit,
-    library: &wire::Id,
-    workspace: &str,
-    paths: &BTreeSet<String>,
-    references: &[String],
-) -> Result<bool> {
-    for reference in references {
-        if let Some(target) = okf::local_page_reference(reference, workspace) {
-            if !paths.contains(&target) {
+/// Resolve citations against conforming admitted pages and the native registered originals.
+struct ReferenceResolver<'a> {
+    permit: &'a Permit,
+    library: &'a wire::Id,
+    workspace: &'a str,
+    pages: &'a BTreeMap<String, wire::Digest>,
+    registered: BTreeMap<String, Option<okf::LocalSourcePointer>>,
+    reference_paths: BTreeSet<String>,
+    job: &'a PublishedJob,
+    spend: &'a mut InputSpend,
+}
+
+impl ReferenceResolver<'_> {
+    /// Resolve every authored evidence reference or withhold its citing page.
+    /// Only page dependencies belonging to an admitted citing page survive through delivery.
+    fn references_readable(&mut self, references: &[String]) -> Result<bool> {
+        let mut dependencies = Vec::new();
+        for reference in references {
+            if let Some(target) = okf::page_reference(reference, self.workspace) {
+                if !self
+                    .pages
+                    .get(&target.path)
+                    .is_some_and(|digest| target.matches_digest(digest.as_str()))
+                {
+                    return Ok(false);
+                }
+                dependencies.push(target.path);
+            } else if let Some((id, pin)) = okf::registered_source_reference(reference) {
+                if !self.registered.contains_key(id) {
+                    let verified = self.read_registration(id)?;
+                    self.registered.insert(id.into(), verified);
+                }
+                if !self.registered[id].as_ref().is_some_and(|pointer| {
+                    pin.is_none_or(|pin| pointer.digest.as_deref() == Some(pin))
+                }) {
+                    return Ok(false);
+                }
+            } else if reference.starts_with("openkit:") || reference.starts_with("source:") {
                 return Ok(false);
             }
-        } else if let Some(source) = reference.strip_prefix("source:") {
-            let id = source.split('@').next().unwrap_or_default();
-            let path = wire::RelativePath::new(format!("sources/{id}.md"))?;
-            if !readable(permit, library, &path)?
-                || permit
-                    .with_root(library, |root| LibraryHost::open_root(root, path.as_str()))
-                    .is_err()
-            {
-                return Ok(false);
-            }
-        } else if reference.starts_with("openkit:") {
-            return Ok(false);
+        }
+        self.reference_paths.extend(dependencies);
+        Ok(true)
+    }
+
+    /// Read bounded pointer metadata and admit the actual raw original without reading its body.
+    /// Pin both current descriptors for the lifetime of the disclosure permit.
+    fn read_registration(&mut self, id: &str) -> Result<Option<okf::LocalSourcePointer>> {
+        let path = wire::RelativePath::new(format!("sources/{id}.md"))?;
+        let Some(pointer) = self.open_file(&path)? else {
+            return Ok(None);
+        };
+        let stat = pointer.metadata()?;
+        if !stat.is_file() || stat.len() > okf::MAX_YAML_BYTES as u64 {
+            return Ok(None);
+        }
+        self.spend.add(self.job, 1, stat.len())?;
+        let mut bytes = Vec::new();
+        (&pointer).take(stat.len() + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != stat.len() {
+            return Err(refused_error(wire::ErrorCode::Changed));
+        }
+        let Some(parsed) = std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(okf::local_source_pointer)
+        else {
+            return Ok(None);
+        };
+        let Ok(raw) = wire::RelativePath::new(parsed.path.as_str()) else {
+            return Ok(None);
+        };
+        let Some(original) = self.open_file(&raw)? else {
+            return Ok(None);
+        };
+        let original_stat = original.metadata()?;
+        if !original_stat.is_file() {
+            return Ok(None);
+        }
+        self.spend.add(self.job, 1, 0)?;
+        LibraryHost::track_version(self.library, path.as_str(), &pointer, &stat, self.permit)
+            .map_err(refused_error)?;
+        LibraryHost::track_version(
+            self.library,
+            raw.as_str(),
+            &original,
+            &original_stat,
+            self.permit,
+        )
+        .map_err(refused_error)?;
+        Ok(Some(parsed))
+    }
+
+    /// Check native path access and open through the selected descriptor with child-root confinement.
+    fn open_file(&self, path: &wire::RelativePath) -> Result<Option<File>> {
+        if !readable(self.permit, self.library, path)? {
+            return Ok(None);
+        }
+        match self
+            .permit
+            .with_root(self.library, |root| {
+                Ok(LibraryHost::open_root(root, path.as_str()))
+            })
+            .map_err(refused_error)?
+        {
+            Ok(file) => Ok(Some(file)),
+            Err(
+                wire::ErrorCode::NotExposed | wire::ErrorCode::NotFound | wire::ErrorCode::Denied,
+            ) => Ok(None),
+            Err(error) => Err(refused_error(error)),
         }
     }
-    Ok(true)
 }
 
 /// Retain the exact required tags under the request's case rule.

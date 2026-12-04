@@ -69,9 +69,6 @@ impl LocalHistory {
             .library_id
             .as_deref()
             .context("selected library identity")?;
-        if repository(kb, library)?.is_some() {
-            return Ok(true);
-        }
         for marker in [okf::SCHEMA_PATH, "journal/history.jsonl"] {
             match kb.root.join(marker).symlink_metadata() {
                 Ok(_) => return Ok(true),
@@ -79,7 +76,7 @@ impl LocalHistory {
                 Err(error) => return Err(error.into()),
             }
         }
-        Ok(false)
+        Ok(repository(kb, library)?.is_some())
     }
 
     /// Reuse the selected manifest's current exclusions as a restriction on local query access.
