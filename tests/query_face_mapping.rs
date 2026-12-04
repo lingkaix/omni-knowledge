@@ -487,6 +487,11 @@ fn canonical_mcp_catalog_selection_and_readonly_are_real() {
         let unavailable = session.canonical(name, json!({}));
         assert_eq!(unavailable["error"]["code"], "unsupported", "{name}");
     }
+    // Independently pinned digests for the reviewed bundled KM Skill (not derived from include_bytes!).
+    const EXPECTED_KM_SKILL_DIGEST: &str =
+        "sha256:8c6a17fb801f40f20987f09ad1f1230f12c0bbe4446461aff7713e5b124a8efa";
+    const EXPECTED_KM_SKILL_SHA256: &str =
+        "1682775157a0cb3b2f5f9eb08ed126d9403083dea316a170d82630bc5a428591";
     let skill_list = session.tool("catalog_skill-list", json!({}));
     assert_eq!(skill_list["result"]["isError"], false, "{skill_list}");
     let skills = skill_list["result"]["structuredContent"]["skills"]
@@ -497,10 +502,10 @@ fn canonical_mcp_catalog_selection_and_readonly_are_real() {
         .find(|entry| entry["skillId"] == "km")
         .unwrap();
     assert_eq!(km["digestFormat"], "openkit-tree-v1");
-    let km_digest = km["digest"].as_str().unwrap();
+    assert_eq!(km["digest"].as_str().unwrap(), EXPECTED_KM_SKILL_DIGEST);
     let km_read = session.tool(
         "catalog_skill-content-read",
-        json!({"skillId": "km", "digest": km_digest, "path": "SKILL.md"}),
+        json!({"skillId": "km", "digest": EXPECTED_KM_SKILL_DIGEST, "path": "SKILL.md"}),
     );
     assert_eq!(km_read["result"]["isError"], false, "{km_read}");
     let km_bytes = base64::Engine::decode(
@@ -510,8 +515,11 @@ fn canonical_mcp_catalog_selection_and_readonly_are_real() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(km_bytes.as_slice(), include_bytes!("../skills/km/SKILL.md"));
     assert!(km_bytes.len() <= 6 * 1024);
+    assert_eq!(
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&km_bytes)),
+        EXPECTED_KM_SKILL_SHA256
+    );
     let km_text = std::str::from_utf8(&km_bytes).unwrap();
     for heading in [
         "## When To Use",
