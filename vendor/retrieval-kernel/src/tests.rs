@@ -223,7 +223,7 @@ fn regression_222_segmentation() {
 use crate::store::*;
 use crate::text::*;
 use crate::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::Path;
@@ -1588,6 +1588,173 @@ fn bounded_lexical_enumeration_reports_all_matches() {
     assert!(!top.coverage.enumeration_complete);
     let all = f.search(Mode::Lexical, "term", vec![view], 20);
     assert!(all.complete && all.coverage.enumeration_complete);
+}
+
+/// A source with multiple high-scoring chunks occupies one ranked slot.
+#[test]
+fn rev_probes_multichunk_doc_must_not_eclipse_second_doc_at_limit_2() {
+    let f = Fixture::new();
+    let multi = format!("{}\n{}\n", "needle ".repeat(2400), "needle ".repeat(2400));
+    let second = format!("needle {}", "filler ".repeat(100));
+    let view = f.view(
+        "scope",
+        vec![f.text("multi", &multi), f.text("second", &second)],
+    );
+    f.kernel.publish(view.clone(), None).unwrap();
+    let result = f.search(Mode::Lexical, "needle", vec![view], 2);
+    let ids: Vec<_> = result.hits.iter().map(|hit| hit.key.id.as_str()).collect();
+    assert_eq!(ids, ["multi", "second"]);
+    assert_eq!(result.coverage.matching_documents, 2);
+    assert!(result.complete && result.coverage.enumeration_complete);
+}
+
+/// A gram nomination without literal adjacency cannot take the final ranked slot.
+#[test]
+fn rev_probes_scattered_cjk_gram_false_positive_must_not_eclipse_real_hit() {
+    let f = Fixture::new();
+    let view = f.view(
+        "scope",
+        vec![
+            f.text("scattered", "한 ASCII 글"),
+            f.text(
+                "real",
+                "온라인한글도구 가나다라마바사아자차카타파하 가나다라마바사아자차카타파하",
+            ),
+        ],
+    );
+    f.kernel.publish(view.clone(), None).unwrap();
+    let result = f.search(Mode::Lexical, "한글", vec![view], 1);
+    let ids: Vec<_> = result.hits.iter().map(|hit| hit.key.id.as_str()).collect();
+    assert_eq!(ids, ["real"]);
+    assert_eq!(result.coverage.matching_documents, 1);
+    assert!(result.complete && result.coverage.enumeration_complete);
+}
+
+/// A single source with more chunks than RESULT_LIMIT still takes one place.
+#[test]
+fn rev_probes_more_chunks_than_result_limit_do_not_hide_other_sources() {
+    let f = Fixture::new();
+    let chunk = format!("{}{}\n", "needle ".repeat(7), " ".repeat(CHUNK_BYTES - 50));
+    assert_eq!(chunk.len(), CHUNK_BYTES);
+    let multi = chunk.repeat(RESULT_LIMIT + 2);
+    let second = format!("needle {}", "filler ".repeat(100));
+    let view = f.view(
+        "scope",
+        vec![f.text("multi", &multi), f.text("second", &second)],
+    );
+    f.kernel.publish(view.clone(), None).unwrap();
+    let pin = f.kernel.pin("scope").unwrap();
+    let index = tantivy::Index::open_in_dir(pin.path.join("index")).unwrap();
+    let reader = index.reader().unwrap();
+    assert_eq!(reader.searcher().num_docs(), (RESULT_LIMIT + 3) as u64);
+    let result = f.search(Mode::Lexical, "needle", vec![view], RESULT_LIMIT);
+    let ids = result
+        .hits
+        .iter()
+        .map(|hit| hit.key.id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(ids, ["multi", "second"]);
+    assert_eq!(result.coverage.matching_documents, 2);
+    assert!(result.complete && result.coverage.enumeration_complete);
+}
+
+/// Top-one opens one canonical body across all selected scopes.
+#[test]
+fn lexical_top_one_opens_one_of_two_hundred_canonical_bodies() {
+    let f = Fixture::new();
+    let docs: Vec<_> = (0..200)
+        .map(|n| f.text(&format!("source-{n:03}"), "common needle"))
+        .collect();
+    let all = f.view("all", docs.clone());
+    let first = f.view("first", docs[..100].to_vec());
+    let second = f.view("second", docs[100..].to_vec());
+    for view in [&all, &first, &second] {
+        f.kernel.publish(view.clone(), None).unwrap();
+    }
+    for views in [vec![all], vec![first, second]] {
+        let scope_count = views.len();
+        take_access();
+        let result = f.search(Mode::Lexical, "needle", views, 1);
+        let opens = take_access()
+            .into_iter()
+            .filter(|(kind, _)| kind == "canonical-open")
+            .collect::<Vec<_>>();
+        eprintln!(
+            "scopes={scope_count} matching={} canonical-open={}",
+            result.coverage.matching_documents,
+            opens.len()
+        );
+        assert!(result.complete && !result.coverage.enumeration_complete);
+        assert_eq!(result.coverage.matching_documents, 200);
+        assert_eq!(result.hits.len(), 1);
+        assert_eq!(
+            opens,
+            [("canonical-open".into(), result.hits[0].key.id.clone())]
+        );
+    }
+}
+
+/// Count eligible sources across repeated chunks and gram matches without reading discarded bodies.
+#[test]
+fn lexical_count_uses_distinct_admitted_sources_and_literal_cjk_runs() {
+    let f = Fixture::new();
+    let repeated = "needle 한글 ".repeat(CHUNK_BYTES);
+    let view = f.view(
+        "scope",
+        vec![
+            f.text("repeated", &repeated),
+            f.text("literal", "needle 온라인 한글 도구"),
+            f.text("scattered", "한 ASCII 글"),
+            f.text("omitted", "한글"),
+        ],
+    );
+    f.kernel.publish(view.clone(), None).unwrap();
+    let mut admitted = view;
+    admitted.documents.retain(|doc| doc.key.id != "omitted");
+    take_access();
+    let result = f.search(Mode::Lexical, "needle", vec![admitted.clone()], 1);
+    assert!(result.complete);
+    assert_eq!(result.coverage.matching_documents, 2);
+    assert!(!result.coverage.enumeration_complete);
+    assert_eq!(result.hits.len(), 1);
+    let hit = &result.hits[0].key.id;
+    let opened = take_access()
+        .into_iter()
+        .filter(|(kind, _)| kind == "canonical-open")
+        .map(|(_, path)| path)
+        .collect::<BTreeSet<_>>();
+    assert_eq!(opened, BTreeSet::from([hit.clone()]));
+
+    let adjacent = f.search(Mode::Lexical, "한글", vec![admitted.clone()], 1);
+    assert_eq!(adjacent.coverage.matching_documents, 2);
+
+    // The longer words in the first two bodies need the single-character gram fallback.
+    let fallback = f.search(Mode::Lexical, "한", vec![admitted], 1);
+    assert!(fallback.complete);
+    assert_eq!(fallback.coverage.matching_documents, 3);
+}
+
+/// Detect a mutated native source even when it has no query candidates and preserves its mtime.
+#[test]
+fn native_revision_change_is_stale_even_without_postings() {
+    let f = Fixture::new();
+    let view = f.view("scope", vec![f.text("changed", "before")]);
+    f.kernel.publish(view.clone(), None).unwrap();
+    let path = f.root.path().join("changed");
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    // Replace the file at the same path, keeping the old interval and modification time.
+    let replacement = f.root.path().join("replacement");
+    fs::write(&replacement, b"after!").unwrap();
+    File::open(&replacement)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    fs::rename(replacement, path).unwrap();
+    for mode in [Mode::Lexical, Mode::Exact, Mode::Regex] {
+        let result = f.search(mode, "absent", vec![view.clone()], 1);
+        assert!(!result.complete && result.hits.is_empty());
+        assert_eq!(result.coverage.stale_revisions, 1);
+    }
 }
 
 /// Byte-range source units support canonical Item logs without copies or cross-Item false matches.
