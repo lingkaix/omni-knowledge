@@ -32,7 +32,6 @@ await new Promise((resolve) => socket.addEventListener("open", resolve));
 await send("Page.enable");
 await send("Runtime.enable");
 await send("Page.navigate", { url });
-await new Promise((resolve) => setTimeout(resolve, 400));
 
 async function evaluate(expression) {
   const result = await send("Runtime.evaluate", { expression, returnByValue: true });
@@ -42,8 +41,71 @@ async function evaluate(expression) {
   return result.result ? result.result.value : null;
 }
 
-const posts = await evaluate("window.__posts || []");
-process.stdout.write(`${JSON.stringify({ posts })}\n`);
+const readNodes = `({
+  ready: document.getElementById('omni-shell-ready') ? document.getElementById('omni-shell-ready').textContent : '',
+  hits: document.getElementById('omni-hits') ? document.getElementById('omni-hits').textContent : '',
+  reader: document.getElementById('knowledge-ui') ? document.getElementById('knowledge-ui').textContent : ''
+})`;
+
+async function snapshot() {
+  const posts = await evaluate("window.__posts || []");
+  const nodes = await evaluate(readNodes);
+  return { posts, nodes };
+}
+
+let posts = [];
+const deadline = Date.now() + 2000;
+do {
+  const snap = await snapshot();
+  posts = snap.posts;
+  if (posts.some((item) => String(item).includes('"op":"browse"'))) break;
+  await new Promise((resolve) => setTimeout(resolve, 50));
+} while (Date.now() < deadline);
+const first = await snapshot();
+process.stdout.write(`${JSON.stringify(first)}\n`);
+
+async function typeInto(selector, text, enter) {
+  const encoded = JSON.stringify(selector);
+  const box = await evaluate(`(() => {
+    const el = document.querySelector(${encoded});
+    if (!el) return null;
+    el.scrollIntoView({ block: "center", inline: "center" });
+    el.focus();
+    const rect = el.getBoundingClientRect();
+    return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+  })()`);
+  if (!box) throw new Error(`focus ${selector}`);
+  await send("Input.dispatchMouseEvent", {
+    type: "mousePressed",
+    x: box.x,
+    y: box.y,
+    button: "left",
+    clickCount: 1,
+  });
+  await send("Input.dispatchMouseEvent", {
+    type: "mouseReleased",
+    x: box.x,
+    y: box.y,
+    button: "left",
+    clickCount: 1,
+  });
+  if (text) await send("Input.insertText", { text });
+  const value = await evaluate(`document.querySelector(${encoded}).value`);
+  if (value !== text) throw new Error(`typed ${JSON.stringify(value)} into ${selector}`);
+  if (enter) {
+    const key = {
+      key: "Enter",
+      code: "Enter",
+      text: "\r",
+      unmodifiedText: "\r",
+      windowsVirtualKeyCode: 13,
+      nativeVirtualKeyCode: 13,
+    };
+    await send("Input.dispatchKeyEvent", { type: "keyDown", ...key });
+    await send("Input.dispatchKeyEvent", { type: "char", ...key });
+    await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });
+  }
+}
 
 process.stdin.setEncoding("utf8");
 let buffer = "";
@@ -58,35 +120,24 @@ for await (const chunk of process.stdin) {
     const command = JSON.parse(line);
     if (command.deliver) {
       const encoded = JSON.stringify(command.deliver);
-      await evaluate(
-        `window.dispatchEvent(new MessageEvent('message', { data: ${encoded} }))`,
-      );
-    } else if (command.filter) {
-      const grep = JSON.stringify(command.filter.grep);
-      const tags = JSON.stringify(command.filter.tags);
-      await evaluate(`
-        document.getElementById('omni-grep').value = ${grep};
-        document.getElementById('omni-tags').value = ${tags};
-        document.getElementById('omni-filters').requestSubmit();
-      `);
-      const posted = await evaluate("window.__posts || []");
-      process.stdout.write(`${JSON.stringify({ posts: posted })}\n`);
-    } else if (command.nodes) {
-      const readNodes = `({
-        ready: document.getElementById('omni-shell-ready') ? document.getElementById('omni-shell-ready').textContent : '',
-        hits: document.getElementById('omni-hits') ? document.getElementById('omni-hits').textContent : '',
-        reader: document.getElementById('knowledge-ui') ? document.getElementById('knowledge-ui').textContent : ''
-      })`;
-      let nodes = await evaluate(readNodes);
-      const deadline = Date.now() + 2000;
-      while (!(nodes && nodes.reader && nodes.reader.includes("Search pages")) && Date.now() < deadline) {
-        await new Promise((resolve) => setTimeout(resolve, 50));
-        nodes = await evaluate(readNodes);
-      }
-      const posted = await evaluate("window.__posts || []");
-      process.stdout.write(`${JSON.stringify({ nodes, posts: posted })}\n`);
+      await evaluate(`window.dispatchEvent(new MessageEvent('message', { data: ${encoded} }))`);
+    } else if (command.key) {
+      await typeInto(command.key.selector, command.key.text, Boolean(command.key.enter));
+    } else if (command.click) {
+      const wanted = JSON.stringify(command.click);
+      const clicked = await evaluate(`(() => {
+        const buttons = [...document.querySelectorAll('#knowledge-ui button')];
+        const button = buttons.find((item) => item.textContent.trim() === ${wanted});
+        if (!button) return false;
+        button.click();
+        return true;
+      })()`);
+      if (!clicked) throw new Error(`click ${command.click}`);
+    } else if (command.exit) {
       socket.close();
       process.exit(0);
     }
+    const snap = await snapshot();
+    process.stdout.write(`${JSON.stringify(snap)}\n`);
   }
 }

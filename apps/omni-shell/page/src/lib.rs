@@ -15,6 +15,24 @@ pub fn document() -> String {
     )
 }
 
+/// Copy the request `id` onto a JSON object reply so the reader can match it.
+pub fn with_request_id(request: &str, reply: String) -> String {
+    let Ok(request) = serde_json::from_str::<serde_json::Value>(request) else {
+        return reply;
+    };
+    let Some(id) = request.get("id").cloned() else {
+        return reply;
+    };
+    let Ok(mut reply_value) = serde_json::from_str::<serde_json::Value>(&reply) else {
+        return reply;
+    };
+    let Some(object) = reply_value.as_object_mut() else {
+        return reply;
+    };
+    object.insert("id".to_owned(), id);
+    reply_value.to_string()
+}
+
 /// Answer a page message. `None` means the shell posts nothing.
 pub fn reply(message: &str) -> Option<&'static str> {
     let value: serde_json::Value = serde_json::from_str(message).ok()?;
@@ -32,32 +50,49 @@ const DOCUMENT: &str = "<!DOCTYPE html>\n\
 <p id=\"omni-shell-ready\">Omni Knowledge</p>\n\
 <div id=\"knowledge-ui\"></div>\n\
 <link rel=\"stylesheet\" href=\"reader.css\">\n\
+<script>\n\
+window.__pending = {};\n\
+window.__formSeq = 0;\n\
+window.omniAwait = function (id, done) { window.__pending[id] = done; };\n\
+window.addEventListener('message', function (event) {\n\
+  if (typeof event.data !== 'string') return;\n\
+  var value = null;\n\
+  try { value = JSON.parse(event.data); } catch (error) { value = null; }\n\
+  if (value && typeof value.id === 'string' && window.__pending[value.id]) {\n\
+    var done = window.__pending[value.id];\n\
+    delete window.__pending[value.id];\n\
+    done(event.data);\n\
+    return;\n\
+  }\n\
+  if (value && value.id === window.__formId && event.data.indexOf('\"op\":\"filter\"') >= 0) {\n\
+    var hits = document.getElementById('omni-hits');\n\
+    if (hits) hits.textContent = event.data;\n\
+    return;\n\
+  }\n\
+  if (!value || !value.id) {\n\
+    if (event.data.indexOf('ungoverned_source') >= 0) {\n\
+      var node = document.getElementById('omni-shell-ready');\n\
+      if (node) node.textContent = event.data;\n\
+      if (window.nsh) window.nsh.postMessage(JSON.stringify({op:'seen', text: event.data}));\n\
+      return;\n\
+    }\n\
+    if (event.data.indexOf('\"op\":\"refresh\"') >= 0) {\n\
+      var status = document.getElementById('omni-refresh-status');\n\
+      if (status) status.textContent = event.data;\n\
+    }\n\
+  }\n\
+});\n\
+</script>\n\
 <script src=\"reader.js\"></script>\n\
 <form id=\"omni-filters\">\n\
 <label>Grep <input id=\"omni-grep\" name=\"grep\"></label>\n\
 <label>Tags <input id=\"omni-tags\" name=\"tags\"></label>\n\
+<button id=\"omni-filter-submit\" type=\"submit\">Filter</button>\n\
 </form>\n\
 <ul id=\"omni-hits\"></ul>\n\
 <p><button id=\"omni-refresh\" type=\"button\">Refresh</button> <span id=\"omni-refresh-status\"></span></p>\n\
 <!--lifecycle-->\n\
 <script>\n\
-window.addEventListener('message', function (event) {\n\
-  if (typeof event.data !== 'string') return;\n\
-  if (event.data.indexOf('ungoverned_source') >= 0) {\n\
-    var node = document.getElementById('omni-shell-ready');\n\
-    if (node) node.textContent = event.data;\n\
-    if (window.nsh) window.nsh.postMessage(JSON.stringify({op:'seen', text: event.data}));\n\
-    return;\n\
-  }\n\
-  if (event.data.indexOf('\"op\":\"refresh\"') >= 0) {\n\
-    var status = document.getElementById('omni-refresh-status');\n\
-    if (status) status.textContent = event.data;\n\
-    return;\n\
-  }\n\
-  if (event.data.indexOf('\"op\":\"filter\"') < 0) return;\n\
-  var hits = document.getElementById('omni-hits');\n\
-  if (hits) hits.textContent = event.data;\n\
-});\n\
 var refresh = document.getElementById('omni-refresh');\n\
 if (refresh) refresh.addEventListener('click', function () {\n\
   if (window.nsh) window.nsh.postMessage(JSON.stringify({op:'refresh'}));\n\
@@ -74,7 +109,8 @@ if (form) form.addEventListener('submit', function (event) {\n\
       if (text) list.push(text);\n\
     });\n\
   }\n\
-  if (window.nsh) window.nsh.postMessage(JSON.stringify({op:'filter', grep: grep ? grep.value : '', tags: list}));\n\
+  window.__formId = 'f' + (++window.__formSeq);\n\
+  if (window.nsh) window.nsh.postMessage(JSON.stringify({op:'filter', id: window.__formId, grep: grep ? grep.value : '', tags: list}));\n\
 });\n\
 if (window.nsh) window.nsh.postMessage(JSON.stringify({op:'read', path:'raw/hello.md'}));\n\
 </script>\n\
@@ -100,11 +136,16 @@ mod tests {
         assert!(html.contains("ungoverned_source"));
         assert!(html.contains("omni-grep"));
         assert!(html.contains("omni-tags"));
+        assert!(html.contains("omni-filter-submit"));
+        assert!(html.contains("type=\"submit\""));
         assert!(html.contains("omni-refresh"));
         assert!(html.contains("knowledge-ui"));
         assert!(html.contains("reader.js"));
         assert!(html.contains("127eff70e5a3c937c77fc5034098febe3491ec48"));
         assert!(html.contains("op:'filter'"));
+        assert!(html.contains("omniAwait"));
+        assert!(html.contains("__formId"));
+        assert_eq!(html.matches("addEventListener('message'").count(), 1);
         assert!(!html.contains("embedding"));
         assert!(!html.contains("omni-lifecycle"));
         assert!(!html.contains("openkit_status"));
@@ -118,5 +159,14 @@ mod tests {
         assert_eq!(reply(r#"{"op":"ping"}"#), Some(r#"{"op":"pong"}"#));
         assert_eq!(reply(r#"{"op":"saveText"}"#), None);
         assert_eq!(reply("not json"), None);
+        let stamped = with_request_id(
+            r#"{"op":"read","id":"r1"}"#,
+            r#"{"op":"read","text":"body"}"#.to_owned(),
+        );
+        assert!(stamped.contains("\"id\":\"r1\""), "{stamped}");
+        assert_eq!(
+            with_request_id(r#"{"op":"read"}"#, r#"{"op":"read"}"#.to_owned()),
+            r#"{"op":"read"}"#
+        );
     }
 }

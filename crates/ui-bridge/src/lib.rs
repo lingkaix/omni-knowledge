@@ -426,6 +426,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn native_initializer_reads_raw_and_a_hand_written_marker_does_not() {
+        let handwritten = tempfile_dir();
+        std::fs::create_dir_all(handwritten.join("raw")).unwrap();
+        std::fs::write(
+            handwritten.join("omni-knowledge.json"),
+            "{\"version\":2,\"name\":\"Bridge\",\"text_root\":\"pages\"}\n",
+        )
+        .unwrap();
+        std::fs::write(handwritten.join("raw/hello.md"), "bridge raw hello\n").unwrap();
+        let opened = open(&handwritten).unwrap();
+        let refused = answer(&opened, r#"{"op":"read","path":"raw/hello.md"}"#).unwrap();
+        assert!(refused.contains("not_found"), "{refused}");
+        assert!(!refused.contains("bridge raw hello"), "{refused}");
+
+        let dir = tempfile_dir();
+        omni_knowledge::KnowledgeBase::init(&dir, "Bridge").unwrap();
+        std::fs::write(dir.join("raw/hello.md"), "bridge raw hello\n").unwrap();
+        let library = open(&dir).unwrap();
+        let reply = answer(&library, r#"{"op":"read","path":"raw/hello.md"}"#).unwrap();
+        assert!(reply.contains("bridge raw hello"), "{reply}");
+        assert!(reply.contains("ungoverned_source"), "{reply}");
+        assert!(!reply.contains("published"), "{reply}");
+        let _ = std::fs::remove_dir_all(&handwritten);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn tempfile_dir() -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "ui-bridge-{}-{}",

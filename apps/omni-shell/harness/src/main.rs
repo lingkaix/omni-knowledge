@@ -11,6 +11,12 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 fn main() {
+    let mut args = env::args().skip(1);
+    if args.next().as_deref() == Some("--init-fixture") {
+        let dir = PathBuf::from(args.next().expect("fixture path"));
+        omni_knowledge::KnowledgeBase::init(&dir, "Bridge").expect("init");
+        return;
+    }
     let work = env::temp_dir().join(format!("omni-shell-harness-{}", std::process::id()));
     let _ = fs::remove_dir_all(&work);
     let dir = work.join("library");
@@ -48,6 +54,8 @@ fn main() {
     }
     println!("chromium harness showed the raw original");
     println!("chromium harness showed the positive filter hits");
+    println!("chromium harness showed the ungoverned pages");
+    println!("chromium harness showed the search hit");
     let _ = fs::remove_dir_all(&work);
 }
 
@@ -56,6 +64,14 @@ struct Shown {
     ready: String,
     hits: String,
     reader: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    List,
+    Body,
+    Hits,
+    Search,
 }
 
 fn drive(dir: &Path, library: &ui_bridge::Library, disconnect: bool) -> Shown {
@@ -125,58 +141,80 @@ fn drive(dir: &Path, library: &ui_bridge::Library, disconnect: bool) -> Shown {
     let mut input = drive.stdin.take().expect("stdin");
     let output = drive.stdout.take().expect("stdout");
     let mut lines = BufReader::new(output).lines();
-    let first = lines.next().transpose().expect("line").expect("posts");
-    let posts = posts_of(&first);
-    let read = posts
-        .iter()
-        .find(|post| post.contains("\"op\":\"read\""))
-        .cloned()
-        .unwrap_or_default();
-    if let Some(reply) = ui_bridge::answer(library, &read) {
-        writeln!(input, "{}", serde_json::json!({"deliver": reply})).expect("deliver");
+    let mut snap = read_snap(&mut lines);
+    let mut seen = 0usize;
+    let mut stage = Stage::List;
+    let deadline = Instant::now();
+    loop {
+        if deadline.elapsed() > Duration::from_secs(40) {
+            let _ = browser.kill();
+            eprintln!("harness timed out before the reader finished\n{snap:?}");
+            std::process::exit(1);
+        }
+        while seen < snap.posts.len() {
+            let post = snap.posts[seen].clone();
+            seen += 1;
+            if let Some(reply) = reply_for(library, &post) {
+                writeln!(input, "{}", serde_json::json!({"deliver": reply})).expect("deliver");
+                snap = read_snap(&mut lines);
+            }
+        }
+        if disconnect
+            && seen >= snap.posts.len()
+            && snap
+                .posts
+                .iter()
+                .any(|post| post.contains("\"op\":\"read\""))
+            && !snap.shown.ready.contains("bridge raw hello")
+            && !snap.shown.hits.contains("raw/yes.md")
+        {
+            break;
+        }
+        match stage {
+            Stage::List if listed(&snap.shown) => {
+                writeln!(input, "{}", serde_json::json!({"click": "raw/hello.md"})).expect("click");
+                snap = read_snap(&mut lines);
+                stage = Stage::Body;
+            }
+            Stage::Body if snap.shown.reader.contains("bridge raw hello") => {
+                writeln!(
+                    input,
+                    "{}",
+                    serde_json::json!({"key": {"selector": "#omni-grep", "text": "positive needle", "enter": false}})
+                )
+                .expect("grep");
+                let _ = read_snap(&mut lines);
+                writeln!(
+                    input,
+                    "{}",
+                    serde_json::json!({"key": {"selector": "#omni-tags", "text": "alpha, beta", "enter": true}})
+                )
+                .expect("tags");
+                snap = read_snap(&mut lines);
+                stage = Stage::Hits;
+            }
+            Stage::Hits if form_hits(&snap.shown) => {
+                writeln!(
+                    input,
+                    "{}",
+                    serde_json::json!({"key": {"selector": "#knowledge-ui input", "text": "positive needle", "enter": true}})
+                )
+                .expect("search");
+                snap = read_snap(&mut lines);
+                stage = Stage::Search;
+            }
+            Stage::Search if search_hit(&snap.shown) && form_hits(&snap.shown) => break,
+            _ => {
+                std::thread::sleep(Duration::from_millis(50));
+                writeln!(input, "{}", serde_json::json!({"snap": true})).expect("snap");
+                snap = read_snap(&mut lines);
+            }
+        }
     }
-    writeln!(
-        input,
-        "{}",
-        serde_json::json!({"filter": {"grep": "positive needle", "tags": "alpha, beta"}})
-    )
-    .expect("filter");
-    let second = lines
-        .next()
-        .transpose()
-        .expect("line")
-        .expect("filter posts");
-    let filter_posts = posts_of(&second);
-    let filter = filter_posts
-        .iter()
-        .find(|post| post.contains("\"op\":\"filter\""))
-        .cloned()
-        .unwrap_or_default();
-    if let Some(reply) = ui_filters::answer(library, &filter) {
-        writeln!(input, "{}", serde_json::json!({"deliver": reply})).expect("deliver hits");
-    }
-    writeln!(input, "{}", serde_json::json!({"nodes": true})).expect("nodes");
-    let third = lines.next().transpose().expect("line").expect("nodes");
+    writeln!(input, "{}", serde_json::json!({"exit": true})).expect("exit");
     let _ = drive.wait();
     let _ = browser.kill();
-    let value: serde_json::Value = serde_json::from_str(&third).unwrap_or(serde_json::Value::Null);
-    Shown {
-        ready: value
-            .pointer("/nodes/ready")
-            .and_then(|item| item.as_str())
-            .unwrap_or("")
-            .to_owned(),
-        hits: value
-            .pointer("/nodes/hits")
-            .and_then(|item| item.as_str())
-            .unwrap_or("")
-            .to_owned(),
-        reader: value
-            .pointer("/nodes/reader")
-            .and_then(|item| item.as_str())
-            .unwrap_or("")
-            .to_owned(),
-    }
+    snap.shown
 }
 
 fn assert_shown(shown: &Shown) {
@@ -184,18 +222,77 @@ fn assert_shown(shown: &Shown) {
         || !shown.ready.contains("ungoverned_source")
         || shown.ready.contains("GOVERNED-BODY-B")
         || shown.ready.contains("published")
-        || !shown.hits.contains("raw/yes.md")
-        || shown.hits.contains("missing-tag")
-        || shown.hits.contains("missing-needle")
-        || shown.hits.contains("GOVERNED-BODY-B")
-        || shown.hits.contains("GOVERNED-SNIPPET-B")
-        || shown.hits.contains("published")
         || !shown.reader.contains("Search pages")
+        || !shown.reader.contains("raw/yes.md")
+        || !shown.reader.contains("positive needle")
+        || !shown.reader.contains("missing-tag")
+        || !form_hits(shown)
+        || shown.reader.contains("GOVERNED-SNIPPET-B")
+        || shown.reader.contains("GOVERNED-BODY-B")
         || shown.reader.contains("Import file")
+        || shown.reader.contains("published")
     {
         eprintln!("rendered nodes did not show the reader\n{shown:?}");
         std::process::exit(1);
     }
+}
+
+#[derive(Debug)]
+struct Snap {
+    posts: Vec<String>,
+    shown: Shown,
+}
+
+fn read_snap(lines: &mut impl Iterator<Item = std::io::Result<String>>) -> Snap {
+    let line = lines.next().transpose().expect("line").expect("snapshot");
+    let value: serde_json::Value = serde_json::from_str(&line).unwrap_or(serde_json::Value::Null);
+    Snap {
+        posts: posts_of(&line),
+        shown: Shown {
+            ready: text_at(&value, "/nodes/ready"),
+            hits: text_at(&value, "/nodes/hits"),
+            reader: text_at(&value, "/nodes/reader"),
+        },
+    }
+}
+
+fn text_at(value: &serde_json::Value, pointer: &str) -> String {
+    value
+        .pointer(pointer)
+        .and_then(|item| item.as_str())
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn reply_for(library: &ui_bridge::Library, post: &str) -> Option<String> {
+    let reply = ui_filters::answer(library, post).or_else(|| ui_bridge::answer(library, post))?;
+    Some(omni_shell_page::with_request_id(post, reply))
+}
+
+fn listed(shown: &Shown) -> bool {
+    shown.reader.contains("raw/hello.md")
+        && shown.reader.contains("raw/yes.md")
+        && !shown.reader.contains("GOVERNED-BODY-B")
+        && !shown.reader.contains("pages/home.md")
+}
+
+fn form_hits(shown: &Shown) -> bool {
+    shown.hits.contains("raw/yes.md")
+        && shown.hits.contains("positive needle")
+        && !shown.hits.contains("missing-tag")
+        && !shown.hits.contains("missing-needle")
+        && !shown.hits.contains("GOVERNED-BODY-B")
+        && !shown.hits.contains("GOVERNED-SNIPPET-B")
+        && !shown.hits.contains("published")
+}
+
+fn search_hit(shown: &Shown) -> bool {
+    shown.reader.contains("raw/yes.md")
+        && shown.reader.contains("missing-tag")
+        && shown.reader.contains("positive needle")
+        && shown.reader.contains("Search pages")
+        && !shown.reader.contains("GOVERNED-SNIPPET-B")
+        && !shown.reader.contains("Import file")
 }
 
 fn posts_of(line: &str) -> Vec<String> {

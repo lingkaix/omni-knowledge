@@ -214,7 +214,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y \
-            xvfb libwebkitgtk-6.0-0 libgtk-4-1 ca-certificates file
+            xvfb libwebkitgtk-6.0-4 libgtk-4-1 ca-certificates file
           if ! sudo apt-get install --no-install-recommends -y chromium; then
             sudo apt-get install --no-install-recommends -y chromium-browser
           fi
@@ -241,8 +241,7 @@ jobs:
           done < <(find "$RUNNER_TEMP" -type f)
           test -n "$bin"
           lib="$RUNNER_TEMP/library"
-          mkdir -p "$lib/raw" "$lib/pages" "$lib/sources"
-          printf '%s\n' '{"version":2,"name":"Bridge","text_root":"pages"}' > "$lib/omni-knowledge.json"
+          cargo run --quiet --manifest-path apps/omni-shell/Cargo.toml -p omni-shell-harness -- --init-fixture "$lib"
           printf '%s\n' 'bridge raw hello' > "$lib/raw/hello.md"
           printf '%s\n' 'GOVERNED-BODY-B' > "$lib/pages/home.md"
           printf '%s\n' 'pointer body' > "$lib/sources/ks_1.md"
