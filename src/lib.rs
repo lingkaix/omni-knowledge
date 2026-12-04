@@ -3283,8 +3283,6 @@ impl KnowledgeBase {
 /// Native selected-library composition for the existing service runtime.
 /// Transport adapters must retain `Delivery` until their bounded write has actually settled.
 pub mod native_service {
-    pub mod scoped_read;
-    pub mod reader_filters;
     mod activation;
     #[cfg(test)]
     mod activation_tests;
@@ -3293,6 +3291,9 @@ pub mod native_service {
     #[cfg(test)]
     mod embedding_tests;
     mod extraction;
+    pub mod reader_filters;
+    pub mod reader_settings;
+    pub mod scoped_read;
     pub use activation::{
         NativeFrozenReadPlan, NativeSnapshotError, NativeSnapshotPolicy, NativeSnapshotRequest,
         NativeTrustedArchive,

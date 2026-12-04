@@ -29,7 +29,10 @@ fn window_content() -> impl IntoElement {
                 if std::env::var_os("OMNI_BRIDGE_DISCONNECT").is_some() {
                     return;
                 }
-                if let Some(reply) = filter_reply(data).or_else(|| bridge_reply(data)) {
+                if let Some(reply) = settings_reply(data)
+                    .or_else(|| filter_reply(data))
+                    .or_else(|| bridge_reply(data))
+                {
                     web.post_message(reply);
                 } else if let Some(reply) = omni_shell_page::reply(data) {
                     web.post_message(reply);
@@ -43,6 +46,12 @@ fn window_content() -> impl IntoElement {
                 }
             }),
     )
+}
+
+fn settings_reply(data: &str) -> Option<String> {
+    let root = std::env::var_os("OMNI_LIBRARY")?;
+    let library = ui_bridge::open(std::path::Path::new(&root)).ok()?;
+    ui_settings::answer(&library, data)
 }
 
 fn filter_reply(data: &str) -> Option<String> {

@@ -28,10 +28,20 @@ const SEARCH_LIMIT: usize = 30;
 
 /// Grep one library through the native query host.
 pub fn grep(root: &Path, needle: &str, tags: &[String]) -> anyhow::Result<NativeReply> {
+    query(root, needle, "grep", tags)
+}
+
+/// Same native query host as [`grep`], with the caller's method (`grep` or `bm25`).
+pub fn query(
+    root: &Path,
+    needle: &str,
+    mode: &str,
+    tags: &[String],
+) -> anyhow::Result<NativeReply> {
     let library = crate::KnowledgeBase::open(root)?;
     let host = crate::mcp_native::NativeQueryHost::open(vec![library], true)?;
     let request =
-        crate::mcp_native::legacy_request(&host, needle, "grep", tags, SEARCH_LIMIT, false, false)?;
+        crate::mcp_native::legacy_request(&host, needle, mode, tags, SEARCH_LIMIT, false, false)?;
     host.with_query(&request, |reply| {
         if let Some(cause) = reply.error_cause() {
             anyhow::bail!("native query refused: {cause:#}");
