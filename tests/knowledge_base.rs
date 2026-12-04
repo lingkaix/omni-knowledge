@@ -563,6 +563,18 @@ fn untagged_import_writes_a_source_pointer_and_search_finds_it() {
     assert!(hits.iter().any(|hit| hit.path == "raw/plain-note.md"));
 }
 
+/// A metadata write can start the process account before any index. Status must still read the
+/// directory that index publishes, including when this test is the first account user in the process.
+#[test]
+fn status_reads_the_cache_a_metadata_write_started() {
+    let (_dir, kb) = library();
+    fs::write(kb.root.join("raw/note.txt"), "account boundary token\n").unwrap();
+    kb.set_metadata("raw/note.txt", &["boundary".into()], Some("kept"))
+        .unwrap();
+    kb.index(&IndexOptions::default()).unwrap();
+    assert_index_current(&StatusProbe::default().inspect(&kb.root));
+}
+
 /// A current native index stays current when a worktree git file appears, and the detail is visible.
 fn assert_index_current(report: &StatusReport) {
     assert_eq!(

@@ -262,27 +262,8 @@ mod admitted {
         }
         Ok(())
     }
-    /// Legacy publication/read placement retains its target-volume qualification.
-    fn native_for_build(root: Option<&Path>) -> Result<&'static Native> {
-        native_selected(root, root)
-    }
-    /// Select one generated namespace while independently excluding a known source home.
-    /// Native sources may be on another volume; only legacy publication requires target equality.
-    fn native_selected(
-        root: Option<&Path>,
-        excluded_home: Option<&Path>,
-    ) -> Result<&'static Native> {
-        if let Some(native) = NATIVE.get() {
-            cache_outside_home(&native.cache, excluded_home)?;
-            return Ok(native);
-        }
-        let _start = START
-            .lock()
-            .map_err(|_| anyhow::anyhow!("native startup unavailable"))?;
-        if let Some(native) = NATIVE.get() {
-            cache_outside_home(&native.cache, excluded_home)?;
-            return Ok(native);
-        }
+    /// Create or reuse the private configured cache. This does not start the process account.
+    fn prepared_cache(root: Option<&Path>, excluded_home: Option<&Path>) -> Result<PathBuf> {
         let uid = rustix::process::geteuid().as_raw();
         let cache = configured_cache(root, uid)?;
         cache_outside_home(&cache, excluded_home)?;
@@ -311,6 +292,58 @@ mod admitted {
                 "legacy publication cache differs from its actual target volume"
             );
         }
+        Ok(cache)
+    }
+    /// Start the process account on the configured cache when retained storage runs first.
+    /// The next publication still qualifies the library volume and records the namespace.
+    pub(crate) fn start_configured_account() -> Result<()> {
+        if Account::current().is_ok() {
+            return Ok(());
+        }
+        let _start = START
+            .lock()
+            .map_err(|_| anyhow::anyhow!("native startup unavailable"))?;
+        if Account::current().is_ok() {
+            return Ok(());
+        }
+        let cache = prepared_cache(None, None)?;
+        Account::start(
+            File::open(&cache)?,
+            Configuration {
+                memory_bytes: None,
+                storage_bytes: None,
+            },
+            Scheduling {
+                max_pending: 1024,
+                max_records: 8192,
+                max_descriptor_bytes: 8 * 1024 * 1024,
+                per_mount: 2,
+            },
+        )?;
+        Ok(())
+    }
+    /// Legacy publication/read placement retains its target-volume qualification.
+    fn native_for_build(root: Option<&Path>) -> Result<&'static Native> {
+        native_selected(root, root)
+    }
+    /// Select one generated namespace while independently excluding a known source home.
+    /// Native sources may be on another volume; only legacy publication requires target equality.
+    fn native_selected(
+        root: Option<&Path>,
+        excluded_home: Option<&Path>,
+    ) -> Result<&'static Native> {
+        if let Some(native) = NATIVE.get() {
+            cache_outside_home(&native.cache, excluded_home)?;
+            return Ok(native);
+        }
+        let _start = START
+            .lock()
+            .map_err(|_| anyhow::anyhow!("native startup unavailable"))?;
+        if let Some(native) = NATIVE.get() {
+            cache_outside_home(&native.cache, excluded_home)?;
+            return Ok(native);
+        }
+        let cache = prepared_cache(root, excluded_home)?;
         let account = match Account::current() {
             Ok(account) => account,
             Err(knowledge_core::admission::Error::NotStarted) => Account::start(

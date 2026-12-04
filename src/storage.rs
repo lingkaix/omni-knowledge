@@ -150,17 +150,8 @@ fn native_account() -> Result<&'static knowledge_core::admission::Account> {
     match Account::current() {
         Ok(a) => Ok(a),
         Err(Error::NotStarted) => {
-            let parent = std::env::temp_dir().canonicalize()?;
-            let mut ancestor = Some(parent.as_path());
-            while let Some(directory) = ancestor {
-                if fs::symlink_metadata(directory.join(CONFIG_FILE)).is_ok() {
-                    bail!(
-                        "native cache parent is inside a library; explicit external startup required"
-                    )
-                }
-                ancestor = directory.parent();
-            }
-            Ok(knowledge_storage::start_resources(&parent)?)
+            crate::admitted::start_configured_account()?;
+            Account::current().map_err(Into::into)
         }
         Err(e) => Err(e.into()),
     }
