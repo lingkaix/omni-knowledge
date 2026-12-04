@@ -214,7 +214,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y \
-            xvfb libwebkitgtk-6.0-0 libgtk-4-1 ca-certificates file
+            xvfb libwebkitgtk-6.0-4 libgtk-4-1 ca-certificates file
           if ! sudo apt-get install --no-install-recommends -y chromium; then
             sudo apt-get install --no-install-recommends -y chromium-browser
           fi
