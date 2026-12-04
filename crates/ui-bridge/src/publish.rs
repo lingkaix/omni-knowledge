@@ -85,11 +85,20 @@ pub(super) fn save(library: &Library, value: &Value) -> String {
 }
 
 impl<'a> SaveText<'a> {
-    /// Require all five fields of a save; message flags never supply native permission.
+    /// Require the five save fields. The page's transport `id` is ignored and adds no permission.
     fn parse(value: &'a Value) -> Option<Self> {
         let fields = value.as_object()?;
-        if fields.len() != 5 || fields.get("op")?.as_str()? != "saveText" {
+        if fields.get("op")?.as_str()? != "saveText" {
             return None;
+        }
+        let mut keys: Vec<&str> = fields.keys().map(String::as_str).collect();
+        keys.retain(|key| *key != "id");
+        keys.sort_unstable();
+        if keys != ["body", "expected_version", "library_id", "op", "page_id"] {
+            return None;
+        }
+        if let Some(id) = fields.get("id") {
+            id.as_str()?;
         }
         Some(Self {
             library: fields.get("library_id")?.as_str()?,

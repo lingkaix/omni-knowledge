@@ -44,7 +44,8 @@ async function evaluate(expression) {
 const readNodes = `({
   ready: document.getElementById('omni-shell-ready') ? document.getElementById('omni-shell-ready').textContent : '',
   hits: document.getElementById('omni-hits') ? document.getElementById('omni-hits').textContent : '',
-  reader: document.getElementById('knowledge-ui') ? document.getElementById('knowledge-ui').textContent : ''
+  reader: document.getElementById('knowledge-ui') ? document.getElementById('knowledge-ui').textContent : '',
+  draft: (() => { const el = document.querySelector('textarea[aria-label="Page body"]'); return el ? el.value : ''; })()
 })`;
 
 async function snapshot() {
@@ -133,6 +134,61 @@ for await (const chunk of process.stdin) {
         return true;
       })()`);
       if (!clicked) throw new Error(`click ${command.click}`);
+    } else if (command.viewport) {
+      await send("Emulation.setDeviceMetricsOverride", {
+        width: command.viewport.width,
+        height: command.viewport.height,
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
+    } else if (command.append) {
+      const selector = command.append.selector;
+      const extra = command.append.text;
+      const encoded = JSON.stringify(selector);
+      const box = await evaluate(`(() => {
+        const el = document.querySelector(${encoded});
+        if (!el) return null;
+        el.scrollIntoView({ block: "center", inline: "center" });
+        el.focus();
+        const rect = el.getBoundingClientRect();
+        return { x: rect.x + Math.min(rect.width / 2, 24), y: rect.y + Math.min(rect.height / 2, 16) };
+      })()`);
+      if (!box) throw new Error(`focus ${selector}`);
+      await send("Input.dispatchMouseEvent", {
+        type: "mousePressed",
+        x: box.x,
+        y: box.y,
+        button: "left",
+        clickCount: 1,
+      });
+      await send("Input.dispatchMouseEvent", {
+        type: "mouseReleased",
+        x: box.x,
+        y: box.y,
+        button: "left",
+        clickCount: 1,
+      });
+      const endKey = {
+        key: "End",
+        code: "End",
+        windowsVirtualKeyCode: 35,
+        nativeVirtualKeyCode: 35,
+        modifiers: 2,
+      };
+      await send("Input.dispatchKeyEvent", { type: "rawKeyDown", ...endKey });
+      await send("Input.dispatchKeyEvent", { type: "keyUp", ...endKey });
+      const before = await evaluate(`(() => {
+        const el = document.querySelector(${encoded});
+        el.focus();
+        const end = el.value.length;
+        el.setSelectionRange(end, end);
+        return el.value;
+      })()`);
+      await send("Input.insertText", { text: extra });
+      const value = await evaluate(`document.querySelector(${encoded}).value`);
+      if (value !== `${before}${extra}`) {
+        throw new Error(`append ${JSON.stringify(value)}`);
+      }
     } else if (command.exit) {
       socket.close();
       process.exit(0);

@@ -46,7 +46,7 @@ pub fn reply(message: &str) -> Option<&'static str> {
 const DOCUMENT: &str = "<!DOCTYPE html>\n\
 <html lang=\"en\">\n\
 <head><meta charset=\"utf-8\"><title>Omni Knowledge</title></head>\n\
-<body><meta name=\"omni-reader-pin\" content=\"127eff70e5a3c937c77fc5034098febe3491ec48 ce9a5e1f993bfe800326285b634db116f5ae0f826fbc025c8fd2417b3928c89b 7c177a6b0dbaf7685c7db6a9a6aa6f2b54cd1f000f4f7cca475fd5d1665ed21f\">\n\
+<body><meta name=\"omni-reader-pin\" content=\"127eff70e5a3c937c77fc5034098febe3491ec48 ce9a5e1f993bfe800326285b634db116f5ae0f826fbc025c8fd2417b3928c89b 659652e25a26682c1d64d5ba35d4ddb32dab4565ef248b7dc7f9d4e1a91ff6d0\">\n\
 <p id=\"omni-shell-ready\">Omni Knowledge</p>\n\
 <div id=\"knowledge-ui\"></div>\n\
 <link rel=\"stylesheet\" href=\"reader.css\">\n\
