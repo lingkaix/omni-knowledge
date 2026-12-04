@@ -28,7 +28,11 @@ pub fn reply(message: &str) -> Option<&'static str> {
 const DOCUMENT: &str = "<!DOCTYPE html>\n\
 <html lang=\"en\">\n\
 <head><meta charset=\"utf-8\"><title>Omni Knowledge</title></head>\n\
-<body><p id=\"omni-shell-ready\">Omni Knowledge</p>\n\
+<body><meta name=\"omni-reader-pin\" content=\"127eff70e5a3c937c77fc5034098febe3491ec48 ce9a5e1f993bfe800326285b634db116f5ae0f826fbc025c8fd2417b3928c89b 7c177a6b0dbaf7685c7db6a9a6aa6f2b54cd1f000f4f7cca475fd5d1665ed21f\">\n\
+<p id=\"omni-shell-ready\">Omni Knowledge</p>\n\
+<div id=\"knowledge-ui\"></div>\n\
+<link rel=\"stylesheet\" href=\"reader.css\">\n\
+<script src=\"reader.js\"></script>\n\
 <form id=\"omni-filters\">\n\
 <label>Grep <input id=\"omni-grep\" name=\"grep\"></label>\n\
 <label>Tags <input id=\"omni-tags\" name=\"tags\"></label>\n\
@@ -58,6 +62,20 @@ var refresh = document.getElementById('omni-refresh');\n\
 if (refresh) refresh.addEventListener('click', function () {\n\
   if (window.nsh) window.nsh.postMessage(JSON.stringify({op:'refresh'}));\n\
 });\n\
+var form = document.getElementById('omni-filters');\n\
+if (form) form.addEventListener('submit', function (event) {\n\
+  event.preventDefault();\n\
+  var grep = document.getElementById('omni-grep');\n\
+  var tags = document.getElementById('omni-tags');\n\
+  var list = [];\n\
+  if (tags && tags.value) {\n\
+    tags.value.split(',').forEach(function (item) {\n\
+      var text = item.trim();\n\
+      if (text) list.push(text);\n\
+    });\n\
+  }\n\
+  if (window.nsh) window.nsh.postMessage(JSON.stringify({op:'filter', grep: grep ? grep.value : '', tags: list}));\n\
+});\n\
 if (window.nsh) window.nsh.postMessage(JSON.stringify({op:'read', path:'raw/hello.md'}));\n\
 </script>\n\
 </body>\n\
@@ -83,6 +101,10 @@ mod tests {
         assert!(html.contains("omni-grep"));
         assert!(html.contains("omni-tags"));
         assert!(html.contains("omni-refresh"));
+        assert!(html.contains("knowledge-ui"));
+        assert!(html.contains("reader.js"));
+        assert!(html.contains("127eff70e5a3c937c77fc5034098febe3491ec48"));
+        assert!(html.contains("op:'filter'"));
         assert!(!html.contains("embedding"));
         assert!(!html.contains("omni-lifecycle"));
         assert!(!html.contains("openkit_status"));

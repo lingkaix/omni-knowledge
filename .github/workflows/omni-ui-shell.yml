@@ -248,9 +248,8 @@ jobs:
           printf '%s\n' 'pointer body' > "$lib/sources/ks_1.md"
           proof="$RUNNER_TEMP/bridge-proof.txt"
           xvfb-run -a timeout 60s env \
-            OMNI_LIBRARY="$lib" \
             OMNI_BRIDGE_PROOF="$proof" \
-            "$bin"
+            "$bin" --root "$lib"
           test -s "$proof"
           grep -F 'bridge raw hello' "$proof"
           if grep -F 'GOVERNED-BODY-B' "$proof"; then exit 1; fi
@@ -258,10 +257,9 @@ jobs:
           disconnected="$RUNNER_TEMP/bridge-disconnected.txt"
           set +e
           xvfb-run -a timeout 20s env \
-            OMNI_LIBRARY="$lib" \
             OMNI_BRIDGE_PROOF="$disconnected" \
             OMNI_BRIDGE_DISCONNECT=1 \
-            "$bin"
+            "$bin" --root "$lib"
           code=$?
           set -e
           test "$code" -ne 0

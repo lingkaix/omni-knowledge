@@ -64,6 +64,9 @@ class DownloadTest(unittest.TestCase):
                 (dest / "LAUNCH.txt").read_text(encoding="utf-8"),
                 "OmniKnowledge --root /absolute/path/to/library\n",
             )
+            pin = (dest / "READER_PIN.txt").read_text(encoding="utf-8")
+            self.assertIn("127eff70e5a3c937c77fc5034098febe3491ec48", pin)
+            self.assertIn("7c177a6b0dbaf7685c7db6a9a6aa6f2b54cd1f000f4f7cca475fd5d1665ed21f", pin)
             self.assertEqual(
                 (dest / "LICENSE").read_bytes(),
                 (Path(__file__).resolve().parents[2] / "LICENSE").read_bytes(),
