@@ -1590,6 +1590,110 @@ fn bounded_lexical_enumeration_reports_all_matches() {
     assert!(all.complete && all.coverage.enumeration_complete);
 }
 
+/// A source with multiple high-scoring chunks occupies one ranked slot.
+#[test]
+fn rev_probes_multichunk_doc_must_not_eclipse_second_doc_at_limit_2() {
+    let f = Fixture::new();
+    let multi = format!("{}\n{}\n", "needle ".repeat(2400), "needle ".repeat(2400));
+    let second = format!("needle {}", "filler ".repeat(100));
+    let view = f.view(
+        "scope",
+        vec![f.text("multi", &multi), f.text("second", &second)],
+    );
+    f.kernel.publish(view.clone(), None).unwrap();
+    let result = f.search(Mode::Lexical, "needle", vec![view], 2);
+    let ids: Vec<_> = result.hits.iter().map(|hit| hit.key.id.as_str()).collect();
+    assert_eq!(ids, ["multi", "second"]);
+    assert_eq!(result.coverage.matching_documents, 2);
+    assert!(result.complete && result.coverage.enumeration_complete);
+}
+
+/// A gram nomination without literal adjacency cannot take the final ranked slot.
+#[test]
+fn rev_probes_scattered_cjk_gram_false_positive_must_not_eclipse_real_hit() {
+    let f = Fixture::new();
+    let view = f.view(
+        "scope",
+        vec![
+            f.text("scattered", "한 ASCII 글"),
+            f.text(
+                "real",
+                "온라인한글도구 가나다라마바사아자차카타파하 가나다라마바사아자차카타파하",
+            ),
+        ],
+    );
+    f.kernel.publish(view.clone(), None).unwrap();
+    let result = f.search(Mode::Lexical, "한글", vec![view], 1);
+    let ids: Vec<_> = result.hits.iter().map(|hit| hit.key.id.as_str()).collect();
+    assert_eq!(ids, ["real"]);
+    assert_eq!(result.coverage.matching_documents, 1);
+    assert!(result.complete && result.coverage.enumeration_complete);
+}
+
+/// A single source with more chunks than RESULT_LIMIT still takes one place.
+#[test]
+fn rev_probes_more_chunks_than_result_limit_do_not_hide_other_sources() {
+    let f = Fixture::new();
+    let chunk = format!("{}{}\n", "needle ".repeat(7), " ".repeat(CHUNK_BYTES - 50));
+    assert_eq!(chunk.len(), CHUNK_BYTES);
+    let multi = chunk.repeat(RESULT_LIMIT + 2);
+    let second = format!("needle {}", "filler ".repeat(100));
+    let view = f.view(
+        "scope",
+        vec![f.text("multi", &multi), f.text("second", &second)],
+    );
+    f.kernel.publish(view.clone(), None).unwrap();
+    let pin = f.kernel.pin("scope").unwrap();
+    let index = tantivy::Index::open_in_dir(pin.path.join("index")).unwrap();
+    let reader = index.reader().unwrap();
+    assert_eq!(reader.searcher().num_docs(), (RESULT_LIMIT + 3) as u64);
+    let result = f.search(Mode::Lexical, "needle", vec![view], RESULT_LIMIT);
+    let ids = result
+        .hits
+        .iter()
+        .map(|hit| hit.key.id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(ids, ["multi", "second"]);
+    assert_eq!(result.coverage.matching_documents, 2);
+    assert!(result.complete && result.coverage.enumeration_complete);
+}
+
+/// Top-one opens one canonical body across all selected scopes.
+#[test]
+fn lexical_top_one_opens_one_of_two_hundred_canonical_bodies() {
+    let f = Fixture::new();
+    let docs: Vec<_> = (0..200)
+        .map(|n| f.text(&format!("source-{n:03}"), "common needle"))
+        .collect();
+    let all = f.view("all", docs.clone());
+    let first = f.view("first", docs[..100].to_vec());
+    let second = f.view("second", docs[100..].to_vec());
+    for view in [&all, &first, &second] {
+        f.kernel.publish(view.clone(), None).unwrap();
+    }
+    for views in [vec![all], vec![first, second]] {
+        let scope_count = views.len();
+        take_access();
+        let result = f.search(Mode::Lexical, "needle", views, 1);
+        let opens = take_access()
+            .into_iter()
+            .filter(|(kind, _)| kind == "canonical-open")
+            .collect::<Vec<_>>();
+        eprintln!(
+            "scopes={scope_count} matching={} canonical-open={}",
+            result.coverage.matching_documents,
+            opens.len()
+        );
+        assert!(result.complete && !result.coverage.enumeration_complete);
+        assert_eq!(result.coverage.matching_documents, 200);
+        assert_eq!(result.hits.len(), 1);
+        assert_eq!(
+            opens,
+            [("canonical-open".into(), result.hits[0].key.id.clone())]
+        );
+    }
+}
+
 /// Count eligible sources across repeated chunks and gram matches without reading discarded bodies.
 #[test]
 fn lexical_count_uses_distinct_admitted_sources_and_literal_cjk_runs() {

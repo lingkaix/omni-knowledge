@@ -20,7 +20,7 @@
     {
       "path": "README.md",
       "upstream_sha256": "efb74107f7d92fd939400ad85f5698abe399b03b660262d198d4a4a0d7f109ec",
-      "vendored_sha256": "11e12babdae995e7aef3e256a67e393311aff44a6606a82eb8b26e512b36b39d"
+      "vendored_sha256": "352d5550f901b6cb673e0eb73a3b9506ed87256183ff2c97d562e81c332bbe79"
     },
     {
       "path": "mise.toml",
@@ -210,7 +210,7 @@
     {
       "path": "src/query.rs",
       "upstream_sha256": "d5cf0f0bedc7483f66708d52ebdc6430d0fc723dc181d623d6e2f0536c83754c",
-      "vendored_sha256": "ad855a9b13ed1d07a2e09c2219e7f196d342d644d1a2bc1d890cbedba1fc02b4"
+      "vendored_sha256": "8b9bd82c536e8a709e68a6a484a2a90825beaa28d0ab30082fba032e195fe30b"
     },
     {
       "path": "src/store.rs",
@@ -220,7 +220,7 @@
     {
       "path": "src/tests.rs",
       "upstream_sha256": "874aa9b42ad6b6d0fd6b4b733e9c2278dcf9cce8a717912fcb175e6e5ca1f88a",
-      "vendored_sha256": "19e0a12453dfc35810881c7a36662c74d7aa16ac1eb73d65a153e85a75beafcf"
+      "vendored_sha256": "f4e4830d51e86b56f56ed2aa6e2eb02e69d90c75b6e3bb9139948de599373bbc"
     },
     {
       "path": "src/text.rs",

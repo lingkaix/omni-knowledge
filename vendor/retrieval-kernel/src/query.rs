@@ -7,12 +7,12 @@ use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{Searcher, SearcherBuilder, Sink, SinkMatch};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-use tantivy::collector::TopDocs;
+use std::rc::Rc;
 use tantivy::query::{
     BooleanQuery, BoostQuery, EnableScoring, Occur, Query as TantivyQuery, TermQuery,
 };
-use tantivy::schema::{IndexRecordOption, Value};
-use tantivy::{DocAddress, DocSet, Index, Searcher as IndexSearcher, TantivyDocument, Term};
+use tantivy::schema::{Field, IndexRecordOption, Value};
+use tantivy::{DocAddress, DocSet, Index, TantivyDocument, Term};
 
 impl Kernel {
     /// Search only caller-named scopes. No global inventory or authorization state is consulted.
@@ -83,6 +83,7 @@ impl QueryContext<'_> {
         };
         let mut scan_occurrences = 0;
         let mut pins = Vec::new();
+        let mut ranked = Vec::new();
         for view in &query.scopes {
             if let Err(e) = budget.check() {
                 result.coverage.inventory_complete = false;
@@ -171,22 +172,46 @@ impl QueryContext<'_> {
                 }
             }
             if query.mode == Mode::Lexical {
-                if let Err(e) = lexical(self, &pin, &query, &usable, &live, &mut result, budget) {
-                    if ![
-                        "partial",
-                        "resource-limited",
-                        "unavailable",
-                        "failed",
-                        "stale",
-                        "io",
-                    ]
-                    .contains(&e.code.as_str())
-                    {
-                        return Err(e);
+                match lexical(&pin, &query, &usable, budget) {
+                    Ok(matches) => {
+                        result.coverage.matching_documents += matches.len();
+                        ranked.extend(matches.into_iter().map(|(number, chunk)| RankedSource {
+                            scope: pins.len(),
+                            number,
+                            current: live[&pin.manifest.documents[number].document.key],
+                            chunk,
+                        }));
+                        ranked.sort_unstable_by(|a, b| {
+                            b.chunk
+                                .score
+                                .total_cmp(&a.chunk.score)
+                                .then(a.current.key.cmp(&b.current.key))
+                                .then(a.chunk.ordinal.cmp(&b.chunk.ordinal))
+                                .then(
+                                    query.scopes[a.scope]
+                                        .scope
+                                        .cmp(&query.scopes[b.scope].scope),
+                                )
+                        });
+                        ranked.truncate(query.limit);
                     }
-                    result.coverage.representations_complete = false;
-                    result.coverage.stopped_work += 1;
-                    reason(&mut result.coverage, &e.code);
+                    Err(e) => {
+                        if ![
+                            "partial",
+                            "resource-limited",
+                            "unavailable",
+                            "failed",
+                            "stale",
+                            "io",
+                        ]
+                        .contains(&e.code.as_str())
+                        {
+                            return Err(e);
+                        }
+                        result.coverage.representations_complete = false;
+                        result.coverage.stopped_work += 1;
+                        reason(&mut result.coverage, &e.code);
+                    }
                 }
             } else {
                 for number in usable {
@@ -267,34 +292,24 @@ impl QueryContext<'_> {
                     }
                 }
             }
-            if query.mode == Mode::Lexical {
-                result.hits.sort_by(|a, b| {
-                    b.score
-                        .unwrap()
-                        .total_cmp(&a.score.unwrap())
-                        .then(a.key.cmp(&b.key))
-                        .then(a.chunk.cmp(&b.chunk))
-                        .then(a.scope.cmp(&b.scope))
-                });
-                result.hits.truncate(query.limit);
-            }
             pins.push(pin);
+        }
+        for source in ranked {
+            match self.lexical_hit(&pins[source.scope], source, &query.query, budget) {
+                Ok(hit) => result.hits.push(hit),
+                Err(e) => {
+                    if e.code == "stale" {
+                        result.coverage.matching_documents -= 1;
+                    }
+                    incomplete_representation(&mut result.coverage, &e.code);
+                }
+            }
         }
         result.coverage.inventory_complete &= result.coverage.stale_revisions == 0;
         if result.coverage.stale_revisions > 0 {
             reason(&mut result.coverage, "stale");
         }
-        if query.mode == Mode::Lexical {
-            result.hits.sort_by(|a, b| {
-                b.score
-                    .unwrap()
-                    .total_cmp(&a.score.unwrap())
-                    .then(a.key.cmp(&b.key))
-                    .then(a.chunk.cmp(&b.chunk))
-                    .then(a.scope.cmp(&b.scope))
-            });
-            result.hits.truncate(query.limit);
-        } else {
+        if query.mode != Mode::Lexical {
             result.hits.sort_by(scan_order);
             result.coverage.omitted_matches = scan_occurrences - result.hits.len();
             result.coverage.matches_complete = result.coverage.omitted_matches == 0
@@ -416,10 +431,20 @@ impl QueryContext<'_> {
     ) -> Result<()> {
         self.check_source_stamp(record)?;
         let mut file = self.representation(pin, record, current)?;
+        self.verify_open_representation(record, &mut file, budget)
+    }
+
+    /// Check the digest and native stamp using the descriptor that supplied the evidence.
+    fn verify_open_representation(
+        &self,
+        record: &Record,
+        file: &mut (impl Read + Seek),
+        budget: &Budget,
+    ) -> Result<()> {
         let (hash, size) = if record.sidecar.is_some() {
-            digest_reader(&mut file, budget)?
+            digest_reader(file, budget)?
         } else {
-            let (hash, size, _) = inspect(&mut file, budget)?;
+            let (hash, size, _) = inspect(file, budget)?;
             (hash, size)
         };
         let expected_size = match &record.document.content {
@@ -435,6 +460,67 @@ impl QueryContext<'_> {
             return Err(error("unavailable", "committed sidecar exceeds budget"));
         }
         self.check_source_stamp(record)
+    }
+
+    /// Materialize and verify one selected lexical hit using a single canonical handle.
+    fn lexical_hit(
+        &self,
+        pin: &Pin,
+        source: RankedSource<'_>,
+        query_text: &str,
+        budget: &Budget,
+    ) -> Result<Hit> {
+        budget.check()?;
+        let record = &pin.manifest.documents[source.number];
+        let chunk = source.chunk;
+        self.check_source_stamp(record)?;
+        let mut file = self.representation(pin, record, source.current)?;
+        file.seek(SeekFrom::Start(chunk.start)).map_err(io_error)?;
+        let mut bytes = vec![0; (chunk.end - chunk.start) as usize];
+        file.read_exact(&mut bytes).map_err(io_error)?;
+        let text =
+            std::str::from_utf8(&bytes).map_err(|_| error("failed", "canonical UTF-8 changed"))?;
+        let title_only = if let Some((term, title)) = chunk.literal {
+            if !title && !text.contains(term.as_ref()) {
+                return Err(error(
+                    "stale",
+                    "canonical text disagrees with lexical index",
+                ));
+            }
+            title
+        } else {
+            let wanted = tokens(&record.language, query_text)?;
+            let body_terms = tokens(&record.language, text)?;
+            let title_terms = tokens(&record.language, &record.document.title)?;
+            let body_match = wanted.iter().any(|term| body_terms.contains(term));
+            if !body_match && !wanted.iter().any(|term| title_terms.contains(term)) {
+                return Err(error(
+                    "stale",
+                    "canonical text disagrees with lexical index",
+                ));
+            }
+            !body_match
+        };
+        file.seek(SeekFrom::Start(0)).map_err(io_error)?;
+        self.verify_open_representation(record, &mut file, budget)?;
+        let mut candidate = hit(
+            pin,
+            record,
+            chunk.unit,
+            chunk.start..chunk.end,
+            chunk.ordinal,
+            Some(chunk.score),
+            bounded_preview(text),
+        );
+        if title_only {
+            candidate.locator = Locator::Title {
+                start: 0,
+                end: record.document.title.len() as u64,
+                original: record.document.locator.clone(),
+            };
+            candidate.snippet = bounded_preview(&record.document.title);
+        }
+        Ok(candidate)
     }
 }
 /// Validate every request field and regex before opening a generation or canonical text.
@@ -638,41 +724,30 @@ impl tantivy::query::Bm25StatisticsProvider for EligibleStatistics<'_> {
     }
 }
 
-/// Mark distinct admitted source ordinals using postings without scoring or reading source bodies.
-fn count_lexical_matches(
-    searcher: &IndexSearcher,
-    query: &dyn TantivyQuery,
-    source_field: &str,
-    matched: &mut [Option<bool>],
-    budget: &Budget,
-    confirm: impl Fn(usize, DocAddress) -> Result<bool>,
-) -> Result<()> {
-    let weight = query
-        .weight(EnableScoring::disabled_from_searcher(searcher))
-        .map_err(io_error)?;
-    for (ordinal, segment) in searcher.segment_readers().iter().enumerate() {
-        budget.check()?;
-        let source = segment.fast_fields().u64(source_field).map_err(io_error)?;
-        let mut hits = weight.scorer(segment, 1.0).map_err(io_error)?;
-        while hits.doc() != tantivy::TERMINATED {
-            budget.check()?;
-            let doc = hits.doc();
-            if !segment.is_deleted(doc) {
-                let number = source.first(doc).ok_or_else(|| {
-                    error("unavailable", "committed chunk has no source identity")
-                })?;
-                let number = usize::try_from(number).map_err(io_error)?;
-                let entry = matched.get_mut(number).ok_or_else(|| {
-                    error("unavailable", "committed inventory disagrees with postings")
-                })?;
-                if *entry == Some(false) && confirm(number, DocAddress::new(ordinal as u32, doc))? {
-                    *entry = Some(true);
-                }
-            }
-            hits.advance();
-        }
-    }
-    Ok(())
+/// The best admitted chunk of a source, with enough index data to verify it later.
+struct RankedChunk {
+    score: f32,
+    ordinal: u64,
+    unit: usize,
+    start: u64,
+    end: u64,
+    literal: Option<(Rc<str>, bool)>,
+}
+
+/// A ranked source and the position of its held generation pin.
+struct RankedSource<'a> {
+    scope: usize,
+    number: usize,
+    current: &'a Document,
+    chunk: RankedChunk,
+}
+
+/// Read a required coordinate from the committed chunk.
+fn chunk_value(chunk: &TantivyDocument, field: Field) -> Result<u64> {
+    chunk
+        .get_first(field)
+        .and_then(|value| value.as_u64())
+        .ok_or_else(|| error("unavailable", "committed chunk identity invalid"))
 }
 
 /// Gram queries only contain CJK characters. The stored runs retain all gaps between them.
@@ -695,18 +770,15 @@ fn gram_match(
         }
 }
 
-/// Build an ordinary any-term query; source language fields use their own matching analyzer.
+/// Run each scored query once and retain one valid, best-scoring chunk per admitted source.
 fn lexical(
-    kernel: &QueryContext<'_>,
     pin: &Pin,
     query: &Query,
     usable: &BTreeSet<usize>,
-    live: &BTreeMap<&SourceKey, &Document>,
-    result: &mut SearchResult,
     budget: &Budget,
-) -> Result<()> {
+) -> Result<Vec<(usize, RankedChunk)>> {
     if usable.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let index = match &pin.provider {
         Some(provider) => Index::open(crate::directory::IndexDirectory(
@@ -780,9 +852,10 @@ fn lexical(
         }
         language_terms.insert(language, wanted);
     }
-    let mut queries: Vec<ScoredQuery<'_>> = vec![(None, Box::new(BooleanQuery::new(clauses)))];
+    let mut queries: Vec<ScoredQuery> = vec![(None, Box::new(BooleanQuery::new(clauses)))];
     // Gram postings nominate candidates only. The stored CJK runs retain literal adjacency.
     for term in &literal_terms {
+        let literal: Rc<str> = Rc::from(term.as_str());
         let chars: Vec<_> = term.chars().collect();
         let width = chars.len().min(3);
         for (field, title, boost) in [(fields.grams, false, 0.1), (fields.title_grams, true, 0.2)] {
@@ -799,7 +872,7 @@ fn lexical(
                 })
                 .collect();
             queries.push((
-                Some((term, title)),
+                Some((literal.clone(), title)),
                 Box::new(BoostQuery::new(Box::new(BooleanQuery::new(grams)), boost)),
             ));
         }
@@ -821,167 +894,90 @@ fn lexical(
     } else {
         None
     };
-    let count = usize::try_from(
-        statistics
-            .as_ref()
-            .map_or_else(|| searcher.num_docs(), |stats| stats.documents),
-    )
-    .map_err(io_error)?;
-    if count == 0 {
-        return Ok(());
-    }
-    let limit = query.limit.min(count);
-    let mut matched: Vec<_> = (0..pin.manifest.documents.len())
-        .map(|number| usable.contains(&number).then_some(false))
-        .collect();
-    let mut best: BTreeMap<usize, Hit> = BTreeMap::new();
-    for (literal_term, search_query) in queries {
+    let scoring = match &statistics {
+        Some(stats) => EnableScoring::enabled_from_statistics_provider(stats, &searcher),
+        None => EnableScoring::enabled_from_searcher(&searcher),
+    };
+    let mut best: Vec<Option<RankedChunk>> =
+        (0..pin.manifest.documents.len()).map(|_| None).collect();
+    let source_field = expected_schema.get_field_name(fields.document);
+    for (literal, search_query) in queries {
         budget.check()?;
-        count_lexical_matches(
-            &searcher,
-            search_query.as_ref(),
-            expected_schema.get_field_name(fields.document),
-            &mut matched,
-            budget,
-            |number, address| {
-                let Some((term, title)) = literal_term else {
-                    return Ok(true);
-                };
-                let record = &pin.manifest.documents[number];
-                let chunk = searcher.doc(address).map_err(io_error)?;
-                Ok(gram_match(
-                    term,
-                    title,
-                    record,
-                    &language_terms[record.language.as_str()],
-                    &chunk,
-                    fields.cjk_literal,
-                ))
-            },
-        )?;
-        let candidates = if let Some(statistics) = &statistics {
-            let source_filter = tantivy::query::TermSetQuery::new(
-                usable
-                    .iter()
-                    .map(|number| Term::from_field_u64(fields.document, *number as u64)),
-            );
-            let source_filter = tantivy::query::ConstScoreQuery::new(Box::new(source_filter), 0.0);
-            let admitted = BooleanQuery::new(vec![
-                (Occur::Must, search_query),
-                (Occur::Must, Box::new(source_filter)),
-            ]);
-            searcher.search_with_statistics_provider(
-                &admitted,
-                &TopDocs::with_limit(limit).order_by_score(),
-                statistics,
-            )
-        } else {
-            searcher.search(
-                search_query.as_ref(),
-                &TopDocs::with_limit(limit).order_by_score(),
-            )
-        }
-        .map_err(|e| budget.check().err().unwrap_or_else(|| io_error(e)))?;
-        for (score, address) in candidates {
+        let weight = search_query
+            .weight(scoring)
+            .map_err(|e| budget.check().err().unwrap_or_else(|| io_error(e)))?;
+        for (ordinal, segment) in searcher.segment_readers().iter().enumerate() {
             budget.check()?;
-            let chunk: TantivyDocument = searcher.doc(address).map_err(io_error)?;
-            let read = |field| {
-                chunk
-                    .get_first(field)
-                    .and_then(|v| v.as_u64())
-                    .ok_or_else(|| error("unavailable", "committed chunk identity invalid"))
-            };
-            let number = read(fields.document)? as usize;
-            if !usable.contains(&number) || matched[number].is_none() {
-                continue;
-            }
-            let record = pin.manifest.documents.get(number).ok_or_else(|| {
-                error("unavailable", "committed inventory disagrees with postings")
-            })?;
-            let wanted = &language_terms[record.language.as_str()];
-            if let Some((term, title)) = literal_term
-                && !gram_match(term, title, record, wanted, &chunk, fields.cjk_literal)
-            {
-                continue;
-            }
-            let start = read(fields.start)?;
-            let end = read(fields.end)?;
-            if end < start || end - start > CHUNK_BYTES as u64 {
-                return Err(error("unavailable", "committed chunk range invalid"));
-            }
-            let mut file = kernel.representation(pin, record, live[&record.document.key])?;
-            file.seek(SeekFrom::Start(start)).map_err(io_error)?;
-            let mut bytes = vec![0; (end - start) as usize];
-            file.read_exact(&mut bytes).map_err(io_error)?;
-            let text = std::str::from_utf8(&bytes)
-                .map_err(|_| error("failed", "canonical UTF-8 changed"))?;
-            let title_only;
-            if let Some((term, title)) = literal_term {
-                title_only = title;
-                if !title && !text.contains(term) {
-                    matched[number] = None;
-                    incomplete_representation(&mut result.coverage, "stale");
+            let sources = segment.fast_fields().u64(source_field).map_err(io_error)?;
+            let mut scorer = weight.scorer(segment, 1.0).map_err(io_error)?;
+            while scorer.doc() != tantivy::TERMINATED {
+                budget.check()?;
+                let doc = scorer.doc();
+                if segment.is_deleted(doc) {
+                    scorer.advance();
                     continue;
                 }
-            } else {
-                let body_terms = tokens(&record.language, text)?;
-                let title_terms = tokens(&record.language, &record.document.title)?;
-                title_only = !wanted.iter().any(|t| body_terms.contains(t));
-                if !wanted
-                    .iter()
-                    .any(|t| body_terms.contains(t) || title_terms.contains(t))
+                let number = sources.first(doc).ok_or_else(|| {
+                    error("unavailable", "committed chunk has no source identity")
+                })?;
+                let number = usize::try_from(number).map_err(io_error)?;
+                let slot = best.get_mut(number).ok_or_else(|| {
+                    error("unavailable", "committed inventory disagrees with postings")
+                })?;
+                if !usable.contains(&number) {
+                    scorer.advance();
+                    continue;
+                }
+                let score = scorer.score();
+                scorer.advance();
+                if slot
+                    .as_ref()
+                    .is_some_and(|prior| prior.score.total_cmp(&score).is_gt())
                 {
-                    matched[number] = None;
-                    incomplete_representation(&mut result.coverage, "stale");
                     continue;
                 }
-            }
-            let mut candidate = hit(
-                pin,
-                record,
-                read(fields.unit)? as usize,
-                start..end,
-                read(fields.ordinal)?,
-                Some(score),
-                bounded_preview(text),
-            );
-            if title_only {
-                candidate.locator = Locator::Title {
-                    start: 0,
-                    end: record.document.title.len() as u64,
-                    original: record.document.locator.clone(),
-                };
-                candidate.snippet = bounded_preview(&record.document.title);
-            }
-            if best.get(&number).is_none_or(|prior| {
-                score > prior.score.unwrap()
-                    || (score == prior.score.unwrap() && candidate.chunk < prior.chunk)
-            }) {
-                best.insert(number, candidate);
-            }
-        }
-    }
-    for (number, candidate) in best {
-        if matched[number].is_none() {
-            continue;
-        }
-        match kernel.verify(
-            pin,
-            &pin.manifest.documents[number],
-            live[&pin.manifest.documents[number].document.key],
-            budget,
-        ) {
-            Ok(()) => result.hits.push(candidate),
-            Err(e) => {
-                if e.code == "stale" {
-                    matched[number] = None;
+                let address = DocAddress::new(ordinal as u32, doc);
+                let chunk: TantivyDocument = searcher.doc(address).map_err(io_error)?;
+                let record = &pin.manifest.documents[number];
+                if let Some((term, title)) = &literal
+                    && !gram_match(
+                        term,
+                        *title,
+                        record,
+                        &language_terms[record.language.as_str()],
+                        &chunk,
+                        fields.cjk_literal,
+                    )
+                {
+                    continue;
                 }
-                incomplete_representation(&mut result.coverage, &e.code);
+                let ordinal = chunk_value(&chunk, fields.ordinal)?;
+                if slot.as_ref().is_some_and(|prior| {
+                    prior.score.total_cmp(&score).is_eq() && prior.ordinal <= ordinal
+                }) {
+                    continue;
+                }
+                let start = chunk_value(&chunk, fields.start)?;
+                let end = chunk_value(&chunk, fields.end)?;
+                if end < start || end - start > CHUNK_BYTES as u64 {
+                    return Err(error("unavailable", "committed chunk range invalid"));
+                }
+                *slot = Some(RankedChunk {
+                    score,
+                    ordinal,
+                    unit: usize::try_from(chunk_value(&chunk, fields.unit)?).map_err(io_error)?,
+                    start,
+                    end,
+                    literal: literal.clone(),
+                });
             }
         }
     }
-    result.coverage.matching_documents += matched.into_iter().filter(|m| *m == Some(true)).count();
-    Ok(())
+    Ok(best
+        .into_iter()
+        .enumerate()
+        .filter_map(|(number, chunk)| chunk.map(|chunk| (number, chunk)))
+        .collect())
 }
 /// Construct provenance without exposing offsets as binary coordinates.
 fn hit(
@@ -1230,4 +1226,4 @@ impl regex_syntax::ast::Visitor for RejectLf {
 }
 
 /// A primary query or one field-specific gram query awaiting canonical verification.
-type ScoredQuery<'a> = (Option<(&'a str, bool)>, Box<dyn TantivyQuery>);
+type ScoredQuery = (Option<(Rc<str>, bool)>, Box<dyn TantivyQuery>);
