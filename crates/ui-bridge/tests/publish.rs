@@ -112,7 +112,7 @@ impl Fixture {
         let account = Account::start(
             File::open(root.join("cache")).unwrap(),
             Configuration {
-                memory_bytes: Some(512 * MIB),
+                memory_bytes: Some(2048 * MIB),
                 storage_bytes: None,
             },
             Scheduling {
@@ -769,4 +769,90 @@ fn writer_refuses_originals_pointers_reserved_pages_and_proposals() {
             });
         },
     );
+}
+
+/// Published bytes stay the accepted revision after the working file changes.
+#[test]
+fn accepted_page_ignores_later_home_bytes() {
+    isolated("accepted_page_ignores_later_home_bytes", |fixture| {
+        fs::write(fixture.home.join(PAGE_PATH), "WORKING-BODY-B\n").unwrap();
+        fs::write(fixture.home.join("raw/note.md"), "bridge raw hello\n").unwrap();
+        fs::write(fixture.home.join("pages/only-home.md"), "ONLY-HOME-B\n").unwrap();
+        let inactive = fixture
+            .base_text
+            .replace("openkit_status: active", "openkit_status: archived");
+        fixture.check("archive-page", |history, store, scope| {
+            let result = store
+                .apply(
+                    history,
+                    &Request {
+                        operation_id: "archive-page".into(),
+                        base: history.head(scope.claim).unwrap(),
+                        destination: Destination::Accepted,
+                        changes: vec![Change {
+                            path: "pages/inactive.md".into(),
+                            text: Some(inactive.replace("Original café", "INACTIVE-BODY")),
+                        }],
+                    },
+                    &[Expected {
+                        path: "pages/inactive.md".into(),
+                        version: store.observe("pages/inactive.md", scope).unwrap(),
+                    }],
+                    scope,
+                )
+                .unwrap();
+            assert_eq!(result.phase, Phase::SavedLocal);
+        });
+        let bridge = fixture.bridge();
+        let read = answer(
+            &bridge,
+            &json!({"op":"read","path":PAGE_PATH,"length":524288}),
+        );
+        let text = read["text"].as_str().unwrap_or("");
+        assert_eq!(read["label"], "accepted", "{read}");
+        assert!(text.contains("Original café"), "{read}");
+        assert!(!text.contains("WORKING-BODY-B"), "{read}");
+        let raw = answer(&bridge, &json!({"op":"read","path":"raw/note.md"}));
+        assert_eq!(raw["label"], "ungoverned_source", "{raw}");
+        assert_eq!(raw["text"], "bridge raw hello\n", "{raw}");
+        let hidden = answer(&bridge, &json!({"op":"read","path":"pages/only-home.md"}));
+        assert_eq!(hidden["code"], "not_landed", "{hidden}");
+        assert!(!hidden.to_string().contains("ONLY-HOME-B"), "{hidden}");
+        let listed = answer(&bridge, &json!({"op":"browse","path":"","limit":1000}));
+        let entries = listed["entries"].as_array().expect("browse entries");
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry["path"] == PAGE_PATH && entry["kind"] == "governed"),
+            "{listed}"
+        );
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry["path"] != "pages/only-home.md"
+                    && entry["path"] != "pages/inactive.md"),
+            "{listed}"
+        );
+        let inactive_read = answer(&bridge, &json!({"op":"read","path":"pages/inactive.md"}));
+        assert_eq!(inactive_read["code"], "not_landed", "{inactive_read}");
+        assert!(
+            !inactive_read.to_string().contains("INACTIVE-BODY"),
+            "{inactive_read}"
+        );
+        let found = answer(&bridge, &json!({"op":"search","query":"Original"}));
+        let hits = found["hits"]
+            .as_array()
+            .unwrap_or_else(|| panic!("search hits: {found}"));
+        assert!(
+            hits.iter().any(|hit| hit["path"] == PAGE_PATH
+                && hit["text"].as_str().unwrap_or("").contains("Original")),
+            "{found}"
+        );
+        assert!(!found.to_string().contains("WORKING-BODY-B"), "{found}");
+        fs::remove_dir_all(&fixture.repo).unwrap();
+        let offline = answer(&bridge, &json!({"op":"browse","path":"","limit":1000}));
+        assert_eq!(offline["op"], "error", "{offline}");
+        assert_eq!(offline["code"], "offline", "{offline}");
+        assert!(!offline.to_string().contains("Original"), "{offline}");
+    });
 }

@@ -66,7 +66,7 @@ pub struct LocalHistory {
 impl LocalHistory {
     /// Detect a native history selection or an explicit project schema before starting live search.
     /// The marker is only an opt-in signal. Governed bytes still require accepted History and Storage proof.
-    pub(crate) fn governs(kb: &KnowledgeBase) -> Result<bool> {
+    pub fn governs(kb: &KnowledgeBase) -> Result<bool> {
         let library = kb
             .config
             .library_id

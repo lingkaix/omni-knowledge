@@ -3080,9 +3080,13 @@ dependencies = [
 name = "omni-shell-harness"
 version = "0.1.0"
 dependencies = [
+ "knowledge-core",
+ "knowledge-history",
+ "knowledge-storage",
  "omni-knowledge",
  "omni-shell-page",
  "serde_json",
+ "sha2 0.10.9",
  "ui-bridge",
  "ui-filters",
 ]
