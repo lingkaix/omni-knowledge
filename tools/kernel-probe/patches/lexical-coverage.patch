@@ -1,0 +1,789 @@
+diff --git c/README.md w/README.md
+index 7a0c466..59cd63a 100644
+--- c/README.md
++++ w/README.md
+@@ -88,7 +88,7 @@ A search result is `{generations:{scope:generation},mode,hits:[Hit],coverage,com
+
+ Coverage has `admitted_objects`, `searched_representations`, `stale_revisions`, `stopped_work`, `unsupported_bodies`, `inventory_complete`, `representations_complete`, `matches_complete`, `reasons`, `omitted_matches`, `matching_documents`, and `enumeration_complete`. Counts come only from named scopes. `admitted_objects` sums the greater of each current and committed total inventory count, including unavailable entries; unavailable reason counts use the greater current or committed gap rather than adding it twice. Reasons aggregate stopped work without private identities. `complete` is the conjunction of the three completeness flags. Binary bodies remain explicitly unsearched while valid sidecar search can be complete. Changed canonical identities are withheld. A complete empty sidecar result says nothing about the binary body.
+
+-Lexical `matches_complete` certifies the requested top-k, not all matching Documents. `matching_documents` reports verified matches before the response limit; `enumeration_complete` is true only for a fresh lexical result that returns every match. **R2's governed adapter must require both `complete` and `enumeration_complete` before dispositioning a full selection.** It can request up to 1000 matches and must use its owning typed failure if enumeration exceeds that bound. R1 adds no durable cursor or second selection engine.
++Lexical `matching_documents` counts distinct admitted sources that match the committed lexical index, independently of the ranked top-k. The count confirms gram nominations against indexed CJK runs or the committed title and does not read canonical bodies. Returned evidence still requires canonical verification. `enumeration_complete` is true only for a fresh lexical result that returns every match. **R2's governed adapter must require both `complete` and `enumeration_complete` before dispositioning a full selection.** It can request up to 1000 matches and must use its owning typed failure if enumeration exceeds that bound. R1 adds no durable cursor or second selection engine.
+
+ `analyze` returns distinct terms using the same selected Document analyzer and bounded chunk stream as indexing. Without a hint, title and body select the language by the same kana/Han rule. Query and title remain bounded to 4096 bytes; body stays within the frame ceiling; the returned body term set is capped at 10,000 entries. Knowledge Manager consumes this evidence for its existing two-term page or one-term title sufficiency rule; there is no TypeScript tokenizer replacement inside NanoCore.
+
+@@ -98,7 +98,7 @@ The additive `digest-windows` operation compares generic SHA-256 windows through
+
+ ## Publication, sidecars, and bounds
+
+-A scope uses `STORE/SHA256(scope)/CURRENT`, immutable generation directories named by manifest digest, and private scope/reader locks. The Tantivy commit payload pins the manifest generation hash, so foreign valid engine files cannot be mixed with that tuple. The manifest binds canonical inventory, statuses, selected languages, source and representation identities, and sidecar references. Canonical text is indexed but is not stored as another scan-text body. Adapter text is stripped from the stored Document identity; it must be supplied again from current canonical truth for search. Sidecar files live inside the same immutable generation tuple. Their cache identity binds source key, source digest, metadata revision, processor, and exact Markdown digest. Fields have sorted escaped headings and fenced JSON string values; each value is a separate searchable unit. Optional canonical titles and supplied metadata are retained.
++A scope uses `STORE/SHA256(scope)/CURRENT`, immutable generation directories named by manifest digest, and private scope/reader locks. The Tantivy commit payload pins the manifest generation hash, so foreign valid engine files cannot be mixed with that tuple. The manifest binds canonical inventory, statuses, selected languages, source and representation identities, and sidecar references. For native file-backed text it also binds the verified file's device, inode, length, modification time, and change time. A changed stamp makes a query incomplete even when the source has no hits. Held directories supply currentness through their existing guard and admitted view. Schema 7 retains CJK runs for lexical counting, with a separator where intervening characters break adjacency. Literal and regex scans still use canonical bytes. Adapter text is stripped from the stored Document identity; it must be supplied again from current canonical truth for search. Sidecar files live inside the same immutable generation tuple. Their cache identity binds source key, source digest, metadata revision, processor, and exact Markdown digest. Fields have sorted escaped headings and fenced JSON string values; each value is a separate searchable unit. Optional canonical titles and supplied metadata are retained.
+
+ Scope and reader locks explicitly unlock on every exit path before their descriptors close; a child that inherits a descriptor cannot prolong a completed or failed operation. Publication builds a fresh index, disables merges to avoid duplicate temporary segment growth, flushes all tuple members, then atomically replaces and synchronizes CURRENT. It acknowledges only after pointer durability. It creates no tombstones. Queries pin a generation with a reader lock; writer cleanup cannot remove a pinned generation. Valid sidecars are hard-linked into a new generation without processing again. Metadata or digest changes create replacement identities. Missing or corrupt sidecars are rebuilt or reported incomplete; wrong machinery requires a rebuild. Query completion and publication remove unreferenced retired generations. Stopped work retains an unchanged verified identity sidecar with incomplete coverage.
+
+diff --git c/src/query.rs w/src/query.rs
+index a89acd0..64b238a 100644
+--- c/src/query.rs
++++ w/src/query.rs
+@@ -8,9 +8,11 @@ use grep_searcher::{Searcher, SearcherBuilder, Sink, SinkMatch};
+ use std::collections::{BTreeMap, BTreeSet};
+ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+ use tantivy::collector::TopDocs;
+-use tantivy::query::{BooleanQuery, BoostQuery, Occur, Query as TantivyQuery, TermQuery};
++use tantivy::query::{
++    BooleanQuery, BoostQuery, EnableScoring, Occur, Query as TantivyQuery, TermQuery,
++};
+ use tantivy::schema::{IndexRecordOption, Value};
+-use tantivy::{Index, TantivyDocument, Term};
++use tantivy::{DocAddress, DocSet, Index, Searcher as IndexSearcher, TantivyDocument, Term};
+
+ impl Kernel {
+     /// Search only caller-named scopes. No global inventory or authorization state is consulted.
+@@ -152,16 +154,20 @@ impl QueryContext<'_> {
+                         continue;
+                     }
+                 }
+-                match self.verify(&pin, record, live[&record.document.key], budget) {
++                let verified = (|| {
++                    budget.check()?;
++                    if query.mode == Mode::Lexical {
++                        self.check_source_stamp(record)
++                    } else {
++                        self.verify(&pin, record, current, budget)
++                    }
++                })();
++                match verified {
+                     Ok(()) => {
+                         usable.insert(number);
+                         result.coverage.searched_representations += 1;
+                     }
+-                    Err(e) => {
+-                        result.coverage.representations_complete = false;
+-                        result.coverage.stopped_work += 1;
+-                        reason(&mut result.coverage, &e.code);
+-                    }
++                    Err(e) => incomplete_representation(&mut result.coverage, &e.code),
+                 }
+             }
+             if query.mode == Mode::Lexical {
+@@ -256,9 +262,7 @@ impl QueryContext<'_> {
+                     match outcome {
+                         Ok(()) => {}
+                         Err(e) => {
+-                            result.coverage.representations_complete = false;
+-                            result.coverage.stopped_work += 1;
+-                            reason(&mut result.coverage, &e.code);
++                            incomplete_representation(&mut result.coverage, &e.code);
+                         }
+                     }
+                 }
+@@ -327,6 +331,13 @@ impl QueryContext<'_> {
+         }
+         Ok(result)
+     }
++    /// Check mutable native paths using metadata. Held directories supply their own currentness guard.
++    fn check_source_stamp(&self, record: &Record) -> Result<()> {
++        match self {
++            Self::Native(kernel) => kernel.check_source_stamp(record),
++            Self::Provided(_) => Ok(()),
++        }
++    }
+     /// Open direct canonical text or the exact immutable sidecar bound by this reader pin.
+     fn representation(
+         &self,
+@@ -403,6 +414,7 @@ impl QueryContext<'_> {
+         current: &Document,
+         budget: &Budget,
+     ) -> Result<()> {
++        self.check_source_stamp(record)?;
+         let mut file = self.representation(pin, record, current)?;
+         let (hash, size) = if record.sidecar.is_some() {
+             digest_reader(&mut file, budget)?
+@@ -422,7 +434,7 @@ impl QueryContext<'_> {
+         if record.sidecar.is_some() && size > SIDECAR_BYTES as u64 {
+             return Err(error("unavailable", "committed sidecar exceeds budget"));
+         }
+-        Ok(())
++        self.check_source_stamp(record)
+     }
+ }
+ /// Validate every request field and regex before opening a generation or canonical text.
+@@ -626,6 +638,63 @@ impl tantivy::query::Bm25StatisticsProvider for EligibleStatistics<'_> {
+     }
+ }
+
++/// Mark distinct admitted source ordinals using postings without scoring or reading source bodies.
++fn count_lexical_matches(
++    searcher: &IndexSearcher,
++    query: &dyn TantivyQuery,
++    source_field: &str,
++    matched: &mut [Option<bool>],
++    budget: &Budget,
++    confirm: impl Fn(usize, DocAddress) -> Result<bool>,
++) -> Result<()> {
++    let weight = query
++        .weight(EnableScoring::disabled_from_searcher(searcher))
++        .map_err(io_error)?;
++    for (ordinal, segment) in searcher.segment_readers().iter().enumerate() {
++        budget.check()?;
++        let source = segment.fast_fields().u64(source_field).map_err(io_error)?;
++        let mut hits = weight.scorer(segment, 1.0).map_err(io_error)?;
++        while hits.doc() != tantivy::TERMINATED {
++            budget.check()?;
++            let doc = hits.doc();
++            if !segment.is_deleted(doc) {
++                let number = source.first(doc).ok_or_else(|| {
++                    error("unavailable", "committed chunk has no source identity")
++                })?;
++                let number = usize::try_from(number).map_err(io_error)?;
++                let entry = matched.get_mut(number).ok_or_else(|| {
++                    error("unavailable", "committed inventory disagrees with postings")
++                })?;
++                if *entry == Some(false) && confirm(number, DocAddress::new(ordinal as u32, doc))? {
++                    *entry = Some(true);
++                }
++            }
++            hits.advance();
++        }
++    }
++    Ok(())
++}
++
++/// Gram queries only contain CJK characters. The stored runs retain all gaps between them.
++fn gram_match(
++    term: &str,
++    title: bool,
++    record: &Record,
++    wanted: &[String],
++    chunk: &TantivyDocument,
++    cjk_literal: tantivy::schema::Field,
++) -> bool {
++    wanted.iter().any(|token| token == term)
++        && if title {
++            record.document.title.contains(term)
++        } else {
++            chunk
++                .get_first(cjk_literal)
++                .and_then(|value| value.as_str())
++                .is_some_and(|literal| literal.contains(term))
++        }
++}
++
+ /// Build an ordinary any-term query; source language fields use their own matching analyzer.
+ fn lexical(
+     kernel: &QueryContext<'_>,
+@@ -675,6 +744,7 @@ fn lexical(
+     }
+     let mut clauses: Vec<(Occur, Box<dyn TantivyQuery>)> = vec![];
+     let mut literal_terms = BTreeSet::new();
++    let mut language_terms = BTreeMap::new();
+     let languages: BTreeSet<_> = pin
+         .manifest
+         .documents
+@@ -685,11 +755,12 @@ fn lexical(
+         .collect();
+     for language in languages {
+         let (body, title) = fields.language(language);
+-        for term in tokens(language, &query.query)? {
++        let wanted = tokens(language, &query.query)?;
++        for term in &wanted {
+             clauses.push((
+                 Occur::Should,
+                 Box::new(TermQuery::new(
+-                    Term::from_field_text(body, &term),
++                    Term::from_field_text(body, term),
+                     IndexRecordOption::WithFreqs,
+                 )),
+             ));
+@@ -697,19 +768,20 @@ fn lexical(
+                 Occur::Should,
+                 Box::new(BoostQuery::new(
+                     Box::new(TermQuery::new(
+-                        Term::from_field_text(title, &term),
++                        Term::from_field_text(title, term),
+                         IndexRecordOption::WithFreqs,
+                     )),
+                     2.0,
+                 )),
+             ));
+-            if term.chars().any(is_cjk) {
+-                literal_terms.insert(term);
++            if !term.is_empty() && term.chars().all(is_cjk) {
++                literal_terms.insert(term.clone());
+             }
+         }
++        language_terms.insert(language, wanted);
+     }
+     let mut queries: Vec<ScoredQuery<'_>> = vec![(None, Box::new(BooleanQuery::new(clauses)))];
+-    // Gram postings nominate candidates only. Canonical chunk verification prevents false literals.
++    // Gram postings nominate candidates only. The stored CJK runs retain literal adjacency.
+     for term in &literal_terms {
+         let chars: Vec<_> = term.chars().collect();
+         let width = chars.len().min(3);
+@@ -758,9 +830,35 @@ fn lexical(
+     if count == 0 {
+         return Ok(());
+     }
++    let limit = query.limit.min(count);
++    let mut matched: Vec<_> = (0..pin.manifest.documents.len())
++        .map(|number| usable.contains(&number).then_some(false))
++        .collect();
+     let mut best: BTreeMap<usize, Hit> = BTreeMap::new();
+     for (literal_term, search_query) in queries {
+         budget.check()?;
++        count_lexical_matches(
++            &searcher,
++            search_query.as_ref(),
++            expected_schema.get_field_name(fields.document),
++            &mut matched,
++            budget,
++            |number, address| {
++                let Some((term, title)) = literal_term else {
++                    return Ok(true);
++                };
++                let record = &pin.manifest.documents[number];
++                let chunk = searcher.doc(address).map_err(io_error)?;
++                Ok(gram_match(
++                    term,
++                    title,
++                    record,
++                    &language_terms[record.language.as_str()],
++                    &chunk,
++                    fields.cjk_literal,
++                ))
++            },
++        )?;
+         let candidates = if let Some(statistics) = &statistics {
+             let source_filter = tantivy::query::TermSetQuery::new(
+                 usable
+@@ -774,13 +872,13 @@ fn lexical(
+             ]);
+             searcher.search_with_statistics_provider(
+                 &admitted,
+-                &TopDocs::with_limit(count).order_by_score(),
++                &TopDocs::with_limit(limit).order_by_score(),
+                 statistics,
+             )
+         } else {
+             searcher.search(
+                 search_query.as_ref(),
+-                &TopDocs::with_limit(count).order_by_score(),
++                &TopDocs::with_limit(limit).order_by_score(),
+             )
+         }
+         .map_err(|e| budget.check().err().unwrap_or_else(|| io_error(e)))?;
+@@ -794,12 +892,18 @@ fn lexical(
+                     .ok_or_else(|| error("unavailable", "committed chunk identity invalid"))
+             };
+             let number = read(fields.document)? as usize;
+-            if !usable.contains(&number) {
++            if !usable.contains(&number) || matched[number].is_none() {
+                 continue;
+             }
+             let record = pin.manifest.documents.get(number).ok_or_else(|| {
+                 error("unavailable", "committed inventory disagrees with postings")
+             })?;
++            let wanted = &language_terms[record.language.as_str()];
++            if let Some((term, title)) = literal_term
++                && !gram_match(term, title, record, wanted, &chunk, fields.cjk_literal)
++            {
++                continue;
++            }
+             let start = read(fields.start)?;
+             let end = read(fields.end)?;
+             if end < start || end - start > CHUNK_BYTES as u64 {
+@@ -814,17 +918,12 @@ fn lexical(
+             let title_only;
+             if let Some((term, title)) = literal_term {
+                 title_only = title;
+-                if !tokens(&record.language, &query.query)?
+-                    .iter()
+-                    .any(|t| t == term)
+-                    || !(if title { &record.document.title } else { text })
+-                        .to_lowercase()
+-                        .contains(term)
+-                {
++                if !title && !text.contains(term) {
++                    matched[number] = None;
++                    incomplete_representation(&mut result.coverage, "stale");
+                     continue;
+                 }
+             } else {
+-                let wanted = tokens(&record.language, &query.query)?;
+                 let body_terms = tokens(&record.language, text)?;
+                 let title_terms = tokens(&record.language, &record.document.title)?;
+                 title_only = !wanted.iter().any(|t| body_terms.contains(t));
+@@ -832,6 +931,8 @@ fn lexical(
+                     .iter()
+                     .any(|t| body_terms.contains(t) || title_terms.contains(t))
+                 {
++                    matched[number] = None;
++                    incomplete_representation(&mut result.coverage, "stale");
+                     continue;
+                 }
+             }
+@@ -861,23 +962,25 @@ fn lexical(
+         }
+     }
+     for (number, candidate) in best {
+-        if kernel
+-            .verify(
+-                pin,
+-                &pin.manifest.documents[number],
+-                live[&pin.manifest.documents[number].document.key],
+-                budget,
+-            )
+-            .is_ok()
+-        {
+-            result.coverage.matching_documents += 1;
+-            result.hits.push(candidate);
+-        } else {
+-            result.coverage.representations_complete = false;
+-            result.coverage.stopped_work += 1;
+-            reason(&mut result.coverage, "stale");
++        if matched[number].is_none() {
++            continue;
++        }
++        match kernel.verify(
++            pin,
++            &pin.manifest.documents[number],
++            live[&pin.manifest.documents[number].document.key],
++            budget,
++        ) {
++            Ok(()) => result.hits.push(candidate),
++            Err(e) => {
++                if e.code == "stale" {
++                    matched[number] = None;
++                }
++                incomplete_representation(&mut result.coverage, &e.code);
++            }
+         }
+     }
++    result.coverage.matching_documents += matched.into_iter().filter(|m| *m == Some(true)).count();
+     Ok(())
+ }
+ /// Construct provenance without exposing offsets as binary coordinates.
+@@ -951,6 +1054,16 @@ fn locator_order(locator: &Locator) -> (String, u64) {
+ fn reason(coverage: &mut Coverage, reason: &str) {
+     *coverage.reasons.entry(reason.into()).or_default() += 1;
+ }
++/// Record a stopped representation and count an observed stale source exactly once.
++fn incomplete_representation(coverage: &mut Coverage, code: &str) {
++    coverage.representations_complete = false;
++    coverage.stopped_work += 1;
++    if code == "stale" {
++        coverage.stale_revisions += 1;
++    } else {
++        reason(coverage, code);
++    }
++}
+ /// Preserve the closed text-status vocabulary in coverage reasons.
+ fn status_reason(status: TextStatus) -> &'static str {
+     match status {
+diff --git c/src/store.rs w/src/store.rs
+index 2c771e4..b019b89 100644
+--- c/src/store.rs
++++ w/src/store.rs
+@@ -16,7 +16,7 @@ use tantivy::{Index, TantivyDocument};
+ /// The retained upstream lock is provenance, not the downstream dependency lock.
+ /// See VENDOR.md for the required consuming-generation identity binding.
+ pub(crate) fn machinery() -> String {
+-    digest(format!("schema=6;eligible-source-statistics=v1;text-ranges=disjoint-v1;source-representation=v1;word-filter=any-alnum;token-bytes=49152;sidecar=identity-markdown-v1;chunks={CHUNK_BYTES};score=max-bm25-title2-gram0.1;normalization=lowercase;grams=1-3;dictionary={DICTIONARY_SHA256};lock={}", digest(include_bytes!("../../upstream/openkit-b67cd0f2.Cargo.lock"))).as_bytes())
++    digest(format!("schema=7;eligible-source-statistics=v1;text-ranges=disjoint-v1;source-representation=v1;word-filter=any-alnum;token-bytes=49152;sidecar=identity-markdown-v1;chunks={CHUNK_BYTES};score=max-bm25-title2-gram0.1;normalization=lowercase;grams=1-3;dictionary={DICTIONARY_SHA256};lock={}", digest(include_bytes!("../../upstream/openkit-b67cd0f2.Cargo.lock"))).as_bytes())
+ }
+ /// Identity-only phase-1 processor; changes require fresh representations.
+ pub(crate) const PROCESSOR: &str = "identity-markdown-v1";
+@@ -40,7 +40,7 @@ pub struct GenerationFormat {
+ pub fn generation_format(identity: &str) -> Result<GenerationFormat> {
+     Ok(GenerationFormat {
+         kernel_build: consumer_machinery(identity)?,
+-        lexical_format: "tantivy-0.26.2-schema5",
++        lexical_format: "tantivy-0.26.2-schema7",
+         segment_format: "exact-f32le-v1",
+         processor: PROCESSOR,
+         dictionary: DICTIONARY_SHA256,
+@@ -124,9 +124,36 @@ pub(crate) struct Record {
+     pub status: TextStatus,
+     pub language: String,
+     pub representation_digest: String,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub source_stamp: Option<SourceStamp>,
+     pub sidecar: Option<String>,
+     pub units: Vec<Unit>,
+ }
++impl Record {
++    /// Return the backing path only for caller-declared file representations.
++    pub fn source_path(&self) -> Option<&str> {
++        match &self.document.content {
++            Content::Text { path, .. } | Content::Representation { path, .. } => Some(path),
++            _ => None,
++        }
++    }
++
++    /// Reject a changed native file without rereading its content.
++    pub fn check_source_stamp(&self, root: &File) -> Result<()> {
++        if let Some(path) = self.source_path() {
++            let expected = self.source_stamp.as_ref().ok_or_else(|| {
++                error(
++                    "unavailable",
++                    "committed native source identity missing; rebuild scope",
++                )
++            })?;
++            if SourceStamp::current(root, path)? != *expected {
++                return Err(error("stale", "native source changed since publication"));
++            }
++        }
++        Ok(())
++    }
++}
+ /// A searchable unit preserves admitted text or identity metadata boundaries.
+ #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+ pub(crate) struct Unit {
+@@ -176,6 +203,14 @@ pub struct Kernel {
+     pub(crate) build_identity: Option<String>,
+ }
+ impl Kernel {
++    /// Check metadata for filesystem-backed publications. Held providers supply their own guard.
++    pub(crate) fn check_source_stamp(&self, record: &Record) -> Result<()> {
++        if self.source_bytes.is_none() {
++            record.check_source_stamp(&self.source)?;
++        }
++        Ok(())
++    }
++
+     /// Bind the admitted source root and caller-owned derived storage root.
+     pub fn new(source: &Path, store: &Path) -> Result<Self> {
+         let source = File::open(source).map_err(io_error)?;
+@@ -380,10 +415,11 @@ impl Kernel {
+                 matches!(
+                     r.status,
+                     TextStatus::TextExtracted | TextStatus::Unsupported
+-                ) && r.sidecar.as_ref().is_none_or(|p| {
+-                    bounded_read(&scope_path.join(id).join(p), SIDECAR_BYTES)
+-                        .is_ok_and(|b| digest(&b) == r.representation_digest)
+-                })
++                ) && r.check_source_stamp(&self.source).is_ok()
++                    && r.sidecar.as_ref().is_none_or(|p| {
++                        bounded_read(&scope_path.join(id).join(p), SIDECAR_BYTES)
++                            .is_ok_and(|b| digest(&b) == r.representation_digest)
++                    })
+             });
+             // Prior identity labels cannot certify a NEW native IO owner. Verify its bytes again.
+             if same
+@@ -453,6 +489,7 @@ impl Kernel {
+                 status: TextStatus::Failed,
+                 language: "unicode".into(),
+                 representation_digest,
++                source_stamp: None,
+                 sidecar: None,
+                 units,
+             };
+@@ -461,6 +498,7 @@ impl Kernel {
+                 let (mut input, detected) = match &record.document.content {
+                     Content::Text { path, range } => {
+                         let mut source = self.source_text(path, range.as_ref())?;
++                        let stamp = source.native_stamp()?;
+                         let (hash, size, _) = inspect(&mut source, budget)?;
+                         if hash != record.document.digest || size != record.document.size {
+                             return Err(error(
+@@ -469,6 +507,7 @@ impl Kernel {
+                             ));
+                         }
+                         record.representation_digest = hash;
++                        record.source_stamp = stamp;
+                         record.units = text_units(&record.document);
+                         record.status = TextStatus::TextExtracted;
+                         let detected = detected_language(&mut source, &record.units, budget)?;
+@@ -493,6 +532,7 @@ impl Kernel {
+                         path, digest, size, ..
+                     } => {
+                         let mut source = self.source_text(path, None)?;
++                        let stamp = source.native_stamp()?;
+                         let (actual_digest, actual_size, _) = inspect(&mut source, budget)?;
+                         if actual_digest != *digest || actual_size != *size {
+                             return Err(error(
+@@ -501,6 +541,7 @@ impl Kernel {
+                             ));
+                         }
+                         record.representation_digest = actual_digest;
++                        record.source_stamp = stamp;
+                         record.units = text_units(&record.document);
+                         record.status = TextStatus::TextExtracted;
+                         let detected = detected_language(&mut source, &record.units, budget)?;
+@@ -573,8 +614,11 @@ impl Kernel {
+                         let (body, title) = fields.language(&record.language);
+                         chunk.add_text(body, &text);
+                         chunk.add_text(title, &record.document.title);
+-                        let gram_text: String = text.chars().filter(|&c| is_cjk(c)).collect();
++                        let (gram_text, literal) = cjk_text(&text);
+                         chunk.add_text(fields.grams, &gram_text);
++                        if !literal.is_empty() {
++                            chunk.add_text(fields.cjk_literal, literal);
++                        }
+                         chunk.add_text(
+                             fields.title_grams,
+                             record
+@@ -607,32 +651,27 @@ impl Kernel {
+                     }
+                     self.check_source_directory()?;
+                 }
+-                if self.source_bytes.is_none()
+-                    && let Content::Text { path, range } = &record.document.content
+-                {
+-                    let mut now = TextFile::new(open_source(&self.source, path)?, range.as_ref())?;
++                if let Some(stamp) = &record.source_stamp {
++                    let (range, expected_size) = match &record.document.content {
++                        Content::Text { range, .. } => (range.as_ref(), record.document.size),
++                        Content::Representation { size, .. } => (None, *size),
++                        _ => unreachable!("only declared file representations have stamps"),
++                    };
++                    let path = record.source_path().expect("a stamped source has a path");
++                    let mut now = TextFile::new(open_source(&self.source, path)?, range)?;
++                    let before = now.native_stamp()?;
+                     let (hash, size) = digest_reader(&mut now, budget)?;
+-                    if hash != record.document.digest || size != record.document.size {
++                    if before.as_ref() != Some(stamp)
++                        || now.native_stamp()?.as_ref() != Some(stamp)
++                        || hash != record.representation_digest
++                        || size != expected_size
++                    {
+                         return Err(error(
+                             "conflict",
+                             "canonical source changed during indexing",
+                         ));
+                     }
+                 }
+-                if self.source_bytes.is_none()
+-                    && let Content::Representation {
+-                        path, digest, size, ..
+-                    } = &record.document.content
+-                {
+-                    let mut now = TextFile::new(open_source(&self.source, path)?, None)?;
+-                    let (actual_digest, actual_size) = digest_reader(&mut now, budget)?;
+-                    if actual_digest != *digest || actual_size != *size {
+-                        return Err(error(
+-                            "conflict",
+-                            "source representation changed during indexing",
+-                        ));
+-                    }
+-                }
+                 Ok(())
+             })();
+             if let Err(e) = process {
+@@ -754,7 +793,7 @@ impl Kernel {
+     }
+ }
+
+-/// Persisted field addresses; text is indexed but never stored as a second scan-text body.
++/// Persisted field addresses. The stored CJK runs only disambiguate gram postings.
+ pub(crate) struct Fields {
+     pub document: Field,
+     pub ordinal: Field,
+@@ -765,6 +804,7 @@ pub(crate) struct Fields {
+     pub titles: [Field; 3],
+     pub grams: Field,
+     pub title_grams: Field,
++    pub cjk_literal: Field,
+ }
+ impl Fields {
+     /// Resolve one Document's selected language fields.
+@@ -812,6 +852,7 @@ pub(crate) fn schema() -> (Schema, Fields) {
+                 .set_index_option(IndexRecordOption::WithFreqs),
+         ),
+     );
++    let cjk_literal = b.add_text_field("cjk_literal", STORED);
+     (
+         b.build(),
+         Fields {
+@@ -824,9 +865,30 @@ pub(crate) fn schema() -> (Schema, Fields) {
+             titles: titles.try_into().unwrap(),
+             grams,
+             title_grams,
++            cjk_literal,
+         },
+     )
+ }
++
++/// Build the existing gram input and preserve gaps for exact CJK substring checks.
++fn cjk_text(text: &str) -> (String, String) {
++    let mut grams = String::new();
++    let mut literal = String::new();
++    let mut gap = false;
++    for c in text.chars() {
++        if is_cjk(c) {
++            grams.push(c);
++            if gap {
++                literal.push(' ');
++                gap = false;
++            }
++            literal.push(c);
++        } else {
++            gap = !literal.is_empty();
++        }
++    }
++    (grams, literal)
++}
+ /// Register the exact analyzer identities used by indexing and queries.
+ pub(crate) fn register(index: &Index) -> Result<()> {
+     for language in ["zh", "ja", "unicode"] {
+diff --git c/src/tests.rs w/src/tests.rs
+index 955f375..c205e11 100644
+--- c/src/tests.rs
++++ w/src/tests.rs
+@@ -223,7 +223,7 @@ fn regression_222_segmentation() {
+ use crate::store::*;
+ use crate::text::*;
+ use crate::*;
+-use std::collections::BTreeMap;
++use std::collections::{BTreeMap, BTreeSet};
+ use std::fs::{self, File};
+ use std::io::{Read, Write};
+ use std::path::Path;
+@@ -1590,6 +1590,69 @@ fn bounded_lexical_enumeration_reports_all_matches() {
+     assert!(all.complete && all.coverage.enumeration_complete);
+ }
+
++/// Count eligible sources across repeated chunks and gram matches without reading discarded bodies.
++#[test]
++fn lexical_count_uses_distinct_admitted_sources_and_literal_cjk_runs() {
++    let f = Fixture::new();
++    let repeated = "needle 한글 ".repeat(CHUNK_BYTES);
++    let view = f.view(
++        "scope",
++        vec![
++            f.text("repeated", &repeated),
++            f.text("literal", "needle 온라인 한글 도구"),
++            f.text("scattered", "한 ASCII 글"),
++            f.text("omitted", "한글"),
++        ],
++    );
++    f.kernel.publish(view.clone(), None).unwrap();
++    let mut admitted = view;
++    admitted.documents.retain(|doc| doc.key.id != "omitted");
++    take_access();
++    let result = f.search(Mode::Lexical, "needle", vec![admitted.clone()], 1);
++    assert!(result.complete);
++    assert_eq!(result.coverage.matching_documents, 2);
++    assert!(!result.coverage.enumeration_complete);
++    assert_eq!(result.hits.len(), 1);
++    let hit = &result.hits[0].key.id;
++    let opened = take_access()
++        .into_iter()
++        .filter(|(kind, _)| kind == "canonical-open")
++        .map(|(_, path)| path)
++        .collect::<BTreeSet<_>>();
++    assert_eq!(opened, BTreeSet::from([hit.clone()]));
++
++    let adjacent = f.search(Mode::Lexical, "한글", vec![admitted.clone()], 1);
++    assert_eq!(adjacent.coverage.matching_documents, 2);
++
++    // The longer words in the first two bodies need the single-character gram fallback.
++    let fallback = f.search(Mode::Lexical, "한", vec![admitted], 1);
++    assert!(fallback.complete);
++    assert_eq!(fallback.coverage.matching_documents, 3);
++}
++
++/// Detect a mutated native source even when it has no query candidates and preserves its mtime.
++#[test]
++fn native_revision_change_is_stale_even_without_postings() {
++    let f = Fixture::new();
++    let view = f.view("scope", vec![f.text("changed", "before")]);
++    f.kernel.publish(view.clone(), None).unwrap();
++    let path = f.root.path().join("changed");
++    let modified = fs::metadata(&path).unwrap().modified().unwrap();
++    // Replace the file at the same path, keeping the old interval and modification time.
++    let replacement = f.root.path().join("replacement");
++    fs::write(&replacement, b"after!").unwrap();
++    File::open(&replacement)
++        .unwrap()
++        .set_modified(modified)
++        .unwrap();
++    fs::rename(replacement, path).unwrap();
++    for mode in [Mode::Lexical, Mode::Exact, Mode::Regex] {
++        let result = f.search(mode, "absent", vec![view.clone()], 1);
++        assert!(!result.complete && result.hits.is_empty());
++        assert_eq!(result.coverage.stale_revisions, 1);
++    }
++}
++
+ /// Byte-range source units support canonical Item logs without copies or cross-Item false matches.
+ #[test]
+ fn canonical_source_units_do_not_join_items_or_copy_scan_text() {
+diff --git c/src/text.rs w/src/text.rs
+index f7c12a9..c17cacf 100644
+--- c/src/text.rs
++++ w/src/text.rs
+@@ -1,9 +1,11 @@
+ //! Bounded canonical reads and the one selected tokenizer for each Document.
+ use crate::model::{Result, error, io_error};
++use serde::{Deserialize, Serialize};
+ use sha2::{Digest, Sha256};
+ use std::borrow::Cow;
+ use std::fs::File;
+ use std::io::{Read, Seek, SeekFrom};
++use std::os::unix::fs::MetadataExt;
+ use std::path::{Component, Path};
+ use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::{Arc, OnceLock};
+@@ -182,6 +184,11 @@ pub(crate) fn digest(bytes: &[u8]) -> String {
+ pub(crate) fn open_source(root: &File, relative: &str) -> Result<File> {
+     #[cfg(test)]
+     crate::tests::access("canonical-open", relative);
++    confined_source(root, relative)
++}
++
++/// Resolve a regular file through held descriptors without following links.
++fn confined_source(root: &File, relative: &str) -> Result<File> {
+     use std::os::fd::{AsRawFd, FromRawFd};
+     let path = Path::new(relative);
+     let parts: Vec<_> = path.components().collect();
+@@ -229,6 +236,35 @@ pub(crate) fn open_source(root: &File, relative: &str) -> Result<File> {
+     Ok(directory)
+ }
+
++/// Identity of a native backing file captured alongside verified publication bytes.
++#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
++pub(crate) struct SourceStamp {
++    device: u64,
++    inode: u64,
++    size: u64,
++    modified: (i64, i64),
++    changed: (i64, i64),
++}
++
++impl SourceStamp {
++    /// Check a declared path through the same confinement as canonical reads, using metadata only.
++    pub fn current(root: &File, path: &str) -> Result<Self> {
++        Self::read(&confined_source(root, path)?)
++    }
++
++    /// Read native identity from the exact descriptor supplying the indexed bytes.
++    fn read(file: &File) -> Result<Self> {
++        let metadata = file.metadata().map_err(io_error)?;
++        Ok(Self {
++            device: metadata.dev(),
++            inode: metadata.ino(),
++            size: metadata.size(),
++            modified: (metadata.mtime(), metadata.mtime_nsec()),
++            changed: (metadata.ctime(), metadata.ctime_nsec()),
++        })
++    }
++}
++
+ /// A UTF-8 chunk stream. It prefers LF boundaries and never splits a code point.
+ pub(crate) struct Chunks<R> {
+     reader: R,
+@@ -438,6 +474,14 @@ pub(crate) enum TextFile {
+     Provided(crate::directory::RangeReader),
+ }
+ impl TextFile {
++    /// Read a stamp only for native files. Held providers own their currency checks.
++    pub fn native_stamp(&self) -> Result<Option<SourceStamp>> {
++        match self {
++            Self::File { file, .. } => SourceStamp::read(file).map(Some),
++            Self::Inline(_) | Self::Provided(_) => Ok(None),
++        }
++    }
++
+     /// Bind a full canonical file or an exact caller-admitted byte range without copying it.
+     pub fn new(mut file: File, range: Option<&crate::ByteRange>) -> Result<Self> {
+         let size = file.metadata().map_err(io_error)?.len();

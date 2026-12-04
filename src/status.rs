@@ -619,6 +619,7 @@ fn native_schema() -> tantivy::schema::Schema {
             ),
         );
     }
+    schema.add_text_field("cjk_literal", STORED);
     schema.build()
 }
 

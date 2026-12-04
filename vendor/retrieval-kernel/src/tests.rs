@@ -223,7 +223,7 @@ fn regression_222_segmentation() {
 use crate::store::*;
 use crate::text::*;
 use crate::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::Path;
@@ -1588,6 +1588,69 @@ fn bounded_lexical_enumeration_reports_all_matches() {
     assert!(!top.coverage.enumeration_complete);
     let all = f.search(Mode::Lexical, "term", vec![view], 20);
     assert!(all.complete && all.coverage.enumeration_complete);
+}
+
+/// Count eligible sources across repeated chunks and gram matches without reading discarded bodies.
+#[test]
+fn lexical_count_uses_distinct_admitted_sources_and_literal_cjk_runs() {
+    let f = Fixture::new();
+    let repeated = "needle 한글 ".repeat(CHUNK_BYTES);
+    let view = f.view(
+        "scope",
+        vec![
+            f.text("repeated", &repeated),
+            f.text("literal", "needle 온라인 한글 도구"),
+            f.text("scattered", "한 ASCII 글"),
+            f.text("omitted", "한글"),
+        ],
+    );
+    f.kernel.publish(view.clone(), None).unwrap();
+    let mut admitted = view;
+    admitted.documents.retain(|doc| doc.key.id != "omitted");
+    take_access();
+    let result = f.search(Mode::Lexical, "needle", vec![admitted.clone()], 1);
+    assert!(result.complete);
+    assert_eq!(result.coverage.matching_documents, 2);
+    assert!(!result.coverage.enumeration_complete);
+    assert_eq!(result.hits.len(), 1);
+    let hit = &result.hits[0].key.id;
+    let opened = take_access()
+        .into_iter()
+        .filter(|(kind, _)| kind == "canonical-open")
+        .map(|(_, path)| path)
+        .collect::<BTreeSet<_>>();
+    assert_eq!(opened, BTreeSet::from([hit.clone()]));
+
+    let adjacent = f.search(Mode::Lexical, "한글", vec![admitted.clone()], 1);
+    assert_eq!(adjacent.coverage.matching_documents, 2);
+
+    // The longer words in the first two bodies need the single-character gram fallback.
+    let fallback = f.search(Mode::Lexical, "한", vec![admitted], 1);
+    assert!(fallback.complete);
+    assert_eq!(fallback.coverage.matching_documents, 3);
+}
+
+/// Detect a mutated native source even when it has no query candidates and preserves its mtime.
+#[test]
+fn native_revision_change_is_stale_even_without_postings() {
+    let f = Fixture::new();
+    let view = f.view("scope", vec![f.text("changed", "before")]);
+    f.kernel.publish(view.clone(), None).unwrap();
+    let path = f.root.path().join("changed");
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    // Replace the file at the same path, keeping the old interval and modification time.
+    let replacement = f.root.path().join("replacement");
+    fs::write(&replacement, b"after!").unwrap();
+    File::open(&replacement)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    fs::rename(replacement, path).unwrap();
+    for mode in [Mode::Lexical, Mode::Exact, Mode::Regex] {
+        let result = f.search(mode, "absent", vec![view.clone()], 1);
+        assert!(!result.complete && result.hits.is_empty());
+        assert_eq!(result.coverage.stale_revisions, 1);
+    }
 }
 
 /// Byte-range source units support canonical Item logs without copies or cross-Item false matches.

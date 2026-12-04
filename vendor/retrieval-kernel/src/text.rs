@@ -1,9 +1,11 @@
 //! Bounded canonical reads and the one selected tokenizer for each Document.
 use crate::model::{Result, error, io_error};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -182,6 +184,11 @@ pub(crate) fn digest(bytes: &[u8]) -> String {
 pub(crate) fn open_source(root: &File, relative: &str) -> Result<File> {
     #[cfg(test)]
     crate::tests::access("canonical-open", relative);
+    confined_source(root, relative)
+}
+
+/// Resolve a regular file through held descriptors without following links.
+fn confined_source(root: &File, relative: &str) -> Result<File> {
     use std::os::fd::{AsRawFd, FromRawFd};
     let path = Path::new(relative);
     let parts: Vec<_> = path.components().collect();
@@ -227,6 +234,35 @@ pub(crate) fn open_source(root: &File, relative: &str) -> Result<File> {
         ));
     }
     Ok(directory)
+}
+
+/// Identity of a native backing file captured alongside verified publication bytes.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SourceStamp {
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl SourceStamp {
+    /// Check a declared path through the same confinement as canonical reads, using metadata only.
+    pub fn current(root: &File, path: &str) -> Result<Self> {
+        Self::read(&confined_source(root, path)?)
+    }
+
+    /// Read native identity from the exact descriptor supplying the indexed bytes.
+    fn read(file: &File) -> Result<Self> {
+        let metadata = file.metadata().map_err(io_error)?;
+        Ok(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            size: metadata.size(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
 }
 
 /// A UTF-8 chunk stream. It prefers LF boundaries and never splits a code point.
@@ -438,6 +474,14 @@ pub(crate) enum TextFile {
     Provided(crate::directory::RangeReader),
 }
 impl TextFile {
+    /// Read a stamp only for native files. Held providers own their currency checks.
+    pub fn native_stamp(&self) -> Result<Option<SourceStamp>> {
+        match self {
+            Self::File { file, .. } => SourceStamp::read(file).map(Some),
+            Self::Inline(_) | Self::Provided(_) => Ok(None),
+        }
+    }
+
     /// Bind a full canonical file or an exact caller-admitted byte range without copying it.
     pub fn new(mut file: File, range: Option<&crate::ByteRange>) -> Result<Self> {
         let size = file.metadata().map_err(io_error)?.len();

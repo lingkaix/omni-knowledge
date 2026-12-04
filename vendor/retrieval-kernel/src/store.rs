@@ -16,7 +16,7 @@ use tantivy::{Index, TantivyDocument};
 /// The retained upstream lock is provenance, not the downstream dependency lock.
 /// See VENDOR.md for the required consuming-generation identity binding.
 pub(crate) fn machinery() -> String {
-    digest(format!("schema=6;eligible-source-statistics=v1;text-ranges=disjoint-v1;source-representation=v1;word-filter=any-alnum;token-bytes=49152;sidecar=identity-markdown-v1;chunks={CHUNK_BYTES};score=max-bm25-title2-gram0.1;normalization=lowercase;grams=1-3;dictionary={DICTIONARY_SHA256};lock={}", digest(include_bytes!("../../upstream/openkit-b67cd0f2.Cargo.lock"))).as_bytes())
+    digest(format!("schema=7;eligible-source-statistics=v1;text-ranges=disjoint-v1;source-representation=v1;word-filter=any-alnum;token-bytes=49152;sidecar=identity-markdown-v1;chunks={CHUNK_BYTES};score=max-bm25-title2-gram0.1;normalization=lowercase;grams=1-3;dictionary={DICTIONARY_SHA256};lock={}", digest(include_bytes!("../../upstream/openkit-b67cd0f2.Cargo.lock"))).as_bytes())
 }
 /// Identity-only phase-1 processor; changes require fresh representations.
 pub(crate) const PROCESSOR: &str = "identity-markdown-v1";
@@ -40,7 +40,7 @@ pub struct GenerationFormat {
 pub fn generation_format(identity: &str) -> Result<GenerationFormat> {
     Ok(GenerationFormat {
         kernel_build: consumer_machinery(identity)?,
-        lexical_format: "tantivy-0.26.2-schema5",
+        lexical_format: "tantivy-0.26.2-schema7",
         segment_format: "exact-f32le-v1",
         processor: PROCESSOR,
         dictionary: DICTIONARY_SHA256,
@@ -124,8 +124,35 @@ pub(crate) struct Record {
     pub status: TextStatus,
     pub language: String,
     pub representation_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_stamp: Option<SourceStamp>,
     pub sidecar: Option<String>,
     pub units: Vec<Unit>,
+}
+impl Record {
+    /// Return the backing path only for caller-declared file representations.
+    pub fn source_path(&self) -> Option<&str> {
+        match &self.document.content {
+            Content::Text { path, .. } | Content::Representation { path, .. } => Some(path),
+            _ => None,
+        }
+    }
+
+    /// Reject a changed native file without rereading its content.
+    pub fn check_source_stamp(&self, root: &File) -> Result<()> {
+        if let Some(path) = self.source_path() {
+            let expected = self.source_stamp.as_ref().ok_or_else(|| {
+                error(
+                    "unavailable",
+                    "committed native source identity missing; rebuild scope",
+                )
+            })?;
+            if SourceStamp::current(root, path)? != *expected {
+                return Err(error("stale", "native source changed since publication"));
+            }
+        }
+        Ok(())
+    }
 }
 /// A searchable unit preserves admitted text or identity metadata boundaries.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -176,6 +203,14 @@ pub struct Kernel {
     pub(crate) build_identity: Option<String>,
 }
 impl Kernel {
+    /// Check metadata for filesystem-backed publications. Held providers supply their own guard.
+    pub(crate) fn check_source_stamp(&self, record: &Record) -> Result<()> {
+        if self.source_bytes.is_none() {
+            record.check_source_stamp(&self.source)?;
+        }
+        Ok(())
+    }
+
     /// Bind the admitted source root and caller-owned derived storage root.
     pub fn new(source: &Path, store: &Path) -> Result<Self> {
         let source = File::open(source).map_err(io_error)?;
@@ -380,10 +415,11 @@ impl Kernel {
                 matches!(
                     r.status,
                     TextStatus::TextExtracted | TextStatus::Unsupported
-                ) && r.sidecar.as_ref().is_none_or(|p| {
-                    bounded_read(&scope_path.join(id).join(p), SIDECAR_BYTES)
-                        .is_ok_and(|b| digest(&b) == r.representation_digest)
-                })
+                ) && r.check_source_stamp(&self.source).is_ok()
+                    && r.sidecar.as_ref().is_none_or(|p| {
+                        bounded_read(&scope_path.join(id).join(p), SIDECAR_BYTES)
+                            .is_ok_and(|b| digest(&b) == r.representation_digest)
+                    })
             });
             // Prior identity labels cannot certify a NEW native IO owner. Verify its bytes again.
             if same
@@ -453,6 +489,7 @@ impl Kernel {
                 status: TextStatus::Failed,
                 language: "unicode".into(),
                 representation_digest,
+                source_stamp: None,
                 sidecar: None,
                 units,
             };
@@ -461,6 +498,7 @@ impl Kernel {
                 let (mut input, detected) = match &record.document.content {
                     Content::Text { path, range } => {
                         let mut source = self.source_text(path, range.as_ref())?;
+                        let stamp = source.native_stamp()?;
                         let (hash, size, _) = inspect(&mut source, budget)?;
                         if hash != record.document.digest || size != record.document.size {
                             return Err(error(
@@ -469,6 +507,7 @@ impl Kernel {
                             ));
                         }
                         record.representation_digest = hash;
+                        record.source_stamp = stamp;
                         record.units = text_units(&record.document);
                         record.status = TextStatus::TextExtracted;
                         let detected = detected_language(&mut source, &record.units, budget)?;
@@ -493,6 +532,7 @@ impl Kernel {
                         path, digest, size, ..
                     } => {
                         let mut source = self.source_text(path, None)?;
+                        let stamp = source.native_stamp()?;
                         let (actual_digest, actual_size, _) = inspect(&mut source, budget)?;
                         if actual_digest != *digest || actual_size != *size {
                             return Err(error(
@@ -501,6 +541,7 @@ impl Kernel {
                             ));
                         }
                         record.representation_digest = actual_digest;
+                        record.source_stamp = stamp;
                         record.units = text_units(&record.document);
                         record.status = TextStatus::TextExtracted;
                         let detected = detected_language(&mut source, &record.units, budget)?;
@@ -573,8 +614,11 @@ impl Kernel {
                         let (body, title) = fields.language(&record.language);
                         chunk.add_text(body, &text);
                         chunk.add_text(title, &record.document.title);
-                        let gram_text: String = text.chars().filter(|&c| is_cjk(c)).collect();
+                        let (gram_text, literal) = cjk_text(&text);
                         chunk.add_text(fields.grams, &gram_text);
+                        if !literal.is_empty() {
+                            chunk.add_text(fields.cjk_literal, literal);
+                        }
                         chunk.add_text(
                             fields.title_grams,
                             record
@@ -607,29 +651,24 @@ impl Kernel {
                     }
                     self.check_source_directory()?;
                 }
-                if self.source_bytes.is_none()
-                    && let Content::Text { path, range } = &record.document.content
-                {
-                    let mut now = TextFile::new(open_source(&self.source, path)?, range.as_ref())?;
+                if let Some(stamp) = &record.source_stamp {
+                    let (range, expected_size) = match &record.document.content {
+                        Content::Text { range, .. } => (range.as_ref(), record.document.size),
+                        Content::Representation { size, .. } => (None, *size),
+                        _ => unreachable!("only declared file representations have stamps"),
+                    };
+                    let path = record.source_path().expect("a stamped source has a path");
+                    let mut now = TextFile::new(open_source(&self.source, path)?, range)?;
+                    let before = now.native_stamp()?;
                     let (hash, size) = digest_reader(&mut now, budget)?;
-                    if hash != record.document.digest || size != record.document.size {
+                    if before.as_ref() != Some(stamp)
+                        || now.native_stamp()?.as_ref() != Some(stamp)
+                        || hash != record.representation_digest
+                        || size != expected_size
+                    {
                         return Err(error(
                             "conflict",
                             "canonical source changed during indexing",
-                        ));
-                    }
-                }
-                if self.source_bytes.is_none()
-                    && let Content::Representation {
-                        path, digest, size, ..
-                    } = &record.document.content
-                {
-                    let mut now = TextFile::new(open_source(&self.source, path)?, None)?;
-                    let (actual_digest, actual_size) = digest_reader(&mut now, budget)?;
-                    if actual_digest != *digest || actual_size != *size {
-                        return Err(error(
-                            "conflict",
-                            "source representation changed during indexing",
                         ));
                     }
                 }
@@ -754,7 +793,7 @@ impl Kernel {
     }
 }
 
-/// Persisted field addresses; text is indexed but never stored as a second scan-text body.
+/// Persisted field addresses. The stored CJK runs only disambiguate gram postings.
 pub(crate) struct Fields {
     pub document: Field,
     pub ordinal: Field,
@@ -765,6 +804,7 @@ pub(crate) struct Fields {
     pub titles: [Field; 3],
     pub grams: Field,
     pub title_grams: Field,
+    pub cjk_literal: Field,
 }
 impl Fields {
     /// Resolve one Document's selected language fields.
@@ -812,6 +852,7 @@ pub(crate) fn schema() -> (Schema, Fields) {
                 .set_index_option(IndexRecordOption::WithFreqs),
         ),
     );
+    let cjk_literal = b.add_text_field("cjk_literal", STORED);
     (
         b.build(),
         Fields {
@@ -824,8 +865,29 @@ pub(crate) fn schema() -> (Schema, Fields) {
             titles: titles.try_into().unwrap(),
             grams,
             title_grams,
+            cjk_literal,
         },
     )
+}
+
+/// Build the existing gram input and preserve gaps for exact CJK substring checks.
+fn cjk_text(text: &str) -> (String, String) {
+    let mut grams = String::new();
+    let mut literal = String::new();
+    let mut gap = false;
+    for c in text.chars() {
+        if is_cjk(c) {
+            grams.push(c);
+            if gap {
+                literal.push(' ');
+                gap = false;
+            }
+            literal.push(c);
+        } else {
+            gap = !literal.is_empty();
+        }
+    }
+    (grams, literal)
 }
 /// Register the exact analyzer identities used by indexing and queries.
 pub(crate) fn register(index: &Index) -> Result<()> {
