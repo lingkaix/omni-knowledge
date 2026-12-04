@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { applyDelimiterEdit, openAccepted, reconstructDraft, type AcceptedView } from "./lineEndings.ts";
+import {
+  applyDelimiterEdit,
+  delimiterChange,
+  openAccepted,
+  recallDraft,
+  reconstructDraft,
+  rememberDraft,
+  type AcceptedView,
+  type DraftMark,
+} from "./lineEndings.ts";
 
 function edit(view: AcceptedView, next: string, caret: number): AcceptedView {
   return {
@@ -120,4 +129,79 @@ test("undoing a deletion puts the removed delimiter back", () => {
 test("a style list that does not match the draft is refused", () => {
   assert.equal(reconstructDraft("alpha\n", []), null);
   assert.equal(reconstructDraft("alpha\n", ["\n", "\n"]), null);
+});
+
+function deleteSpan(mark: DraftMark, needle: string): { next: string; caret: number } {
+  const at = mark.draft.indexOf(needle);
+  assert.ok(at >= 0);
+  return { next: mark.draft.slice(0, at) + mark.draft.slice(at + needle.length), caret: at };
+}
+
+test("undo after deleting the LF line on a mixed page restores that LF", () => {
+  const original = "# Section\r\nsecond line\nthird line\r\n";
+  const opened = openAccepted(original);
+  let history = rememberDraft([], opened);
+  const removed = deleteSpan(opened, "second line\n");
+  const deleted = delimiterChange(history, opened, removed.next, removed.caret, "deleteByCut");
+  assert.ok(deleted.styles);
+  assert.equal(reconstructDraft(removed.next, deleted.styles), "# Section\r\nthird line\r\n");
+  history = deleted.history;
+  const undone = delimiterChange(
+    history,
+    { draft: removed.next, styles: deleted.styles },
+    opened.draft,
+    removed.caret,
+    "historyUndo",
+  );
+  assert.ok(undone.styles);
+  assert.equal(reconstructDraft(opened.draft, undone.styles), original);
+  assert.equal(original.split("\r\n").length - 1, 2);
+});
+
+test("undo then redo restores each draft's own delimiters", () => {
+  const original = "# Section\r\nsecond line\nthird line\r\n";
+  const opened = openAccepted(original);
+  let history = rememberDraft([], opened);
+  const removed = deleteSpan(opened, "second line\n");
+  const deleted = delimiterChange(history, opened, removed.next, removed.caret, "deleteByCut");
+  assert.ok(deleted.styles);
+  history = deleted.history;
+  const undone = delimiterChange(
+    history,
+    { draft: removed.next, styles: deleted.styles },
+    opened.draft,
+    removed.caret,
+    "historyUndo",
+  );
+  assert.ok(undone.styles);
+  history = undone.history;
+  const redone = delimiterChange(
+    history,
+    { draft: opened.draft, styles: undone.styles },
+    removed.next,
+    removed.caret,
+    "historyRedo",
+  );
+  assert.ok(redone.styles);
+  assert.equal(reconstructDraft(removed.next, redone.styles), "# Section\r\nthird line\r\n");
+  assert.equal(recallDraft(history, opened.draft)?.join(","), "\r\n,\n,\r\n");
+});
+
+test("an undo outside the retained history refuses the save", () => {
+  const original = openAccepted("# Section\r\nsecond line\nthird line\r\n");
+  let history = rememberDraft([], original);
+  for (let index = 0; index < 100; index += 1) {
+    history = rememberDraft(history, { draft: `other ${index}\n`, styles: ["\n"] });
+  }
+  assert.equal(history.length, 100);
+  assert.equal(recallDraft(history, original.draft), null);
+  const undone = delimiterChange(
+    history,
+    history[history.length - 1] ?? original,
+    original.draft,
+    0,
+    "historyUndo",
+  );
+  assert.equal(undone.styles, null);
+  assert.deepEqual(undone.history, history);
 });

@@ -61,6 +61,51 @@ export function applyDelimiterEdit(
   return retained.slice(0, before).concat(created, retained.slice(before));
 }
 
+/** One textarea value and the delimiter styles that belonged to it. */
+export interface DraftMark {
+  draft: string;
+  styles: string[];
+}
+
+/** Undo can replay any of the last 100 drafts. Older marks are dropped. */
+export const DRAFT_HISTORY_LIMIT = 100;
+
+/** Append one mark and keep the newest `DRAFT_HISTORY_LIMIT` entries. */
+export function rememberDraft(history: readonly DraftMark[], mark: DraftMark): DraftMark[] {
+  const next = history.concat([{ draft: mark.draft, styles: mark.styles.slice() }]);
+  return next.length > DRAFT_HISTORY_LIMIT ? next.slice(next.length - DRAFT_HISTORY_LIMIT) : next;
+}
+
+/** The newest history entry whose draft text is exactly `draft`. */
+export function recallDraft(history: readonly DraftMark[], draft: string): string[] | null {
+  for (let index = history.length - 1; index >= 0; index -= 1) {
+    if (history[index]?.draft === draft) return history[index].styles.slice();
+  }
+  return null;
+}
+
+/**
+ * Prefer an exact earlier draft over a splice.
+ * Undo and redo with no matching draft return null styles and leave history unchanged.
+ */
+export function delimiterChange(
+  history: readonly DraftMark[],
+  previous: DraftMark,
+  next: string,
+  caret: number,
+  inputType: string,
+): { styles: string[] | null; history: DraftMark[] } {
+  const recalled = recallDraft(history, next);
+  if (recalled) {
+    return { styles: recalled, history: rememberDraft(history, { draft: next, styles: recalled }) };
+  }
+  if (inputType === "historyUndo" || inputType === "historyRedo") {
+    return { styles: null, history: history.slice() };
+  }
+  const styles = applyDelimiterEdit(previous.styles, previous.draft, next, caret);
+  return { styles, history: rememberDraft(history, { draft: next, styles }) };
+}
+
 /**
  * Put `styles[k]` back in place of the k-th LF.
  * Returns null when the list does not describe this draft exactly.
