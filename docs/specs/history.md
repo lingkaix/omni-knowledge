@@ -9,6 +9,7 @@ This is ordinary product Git history, not OpenKit Notebook publication or a repl
 ## Tracked Content And Commit Unit
 
 Track only the chosen page root, source pointers/annotations, manifest, inert AGENTS/conventions/schema, and authored text companions such as corrected transcripts.
+Track the selected scope schema at `schema/scope-schema.yaml` with the authored pages.
 Keep originals, media, generated ASR, cache, previews, indexes, and runtime state out of automatic text commits.
 The visible observation journal records media digests/outcomes but its append traffic does not trigger text commits.
 Do not add Git LFS or promise retained historical media bytes.
@@ -78,11 +79,13 @@ A lock on Git refs does not replace storage's safe-write checks against external
 The public branch surface is only proposal list, diff, and human confirmation.
 There is no general branch create/delete/checkout/reset/rebase API.
 The service can prepare merge/rebase candidates internally but cannot expose an alternate model self-approval route.
-An agent-proposed integration always needs human confirmation bound to proposal ID, expected base, complete diff digest, and affected paths.
+An agent-proposed integration always needs human confirmation bound to proposal ID, expected base, candidate commit, complete diff digest, and affected paths.
 A changed base/diff or obsolete proposal refuses and requires a new inspected candidate.
 GUI presents that exact tuple; headless CLI confirmation is interactive and tuple-bound.
 Neither MCP nor `confirmed: true` can supply human confirmation.
 A merge is its own operation/commit and preserves remote author/signature metadata rather than relabelling the imported commits.
+Storage installs and journals the confirmed integration under its original operation ID and both Git parents.
+Recovery verifies the retained approval tuple and current expected ref and file facts before completing that same operation.
 
 ## External Edits And Recovery
 

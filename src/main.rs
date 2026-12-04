@@ -68,6 +68,71 @@ enum Operation {
         #[arg(long)]
         authoring: bool,
     },
+    /// Bind a private external Git history and select the local curator interactively.
+    HistoryBind {
+        /// Fully qualified branch in the selected bare repository.
+        #[arg(long)]
+        baseline: String,
+        /// Selected curator Git name.
+        #[arg(long)]
+        name: String,
+        /// Selected curator Git email.
+        #[arg(long)]
+        email: String,
+        /// Explicitly select unsigned local history.
+        #[arg(long, required = true)]
+        unsigned: bool,
+    },
+    /// Draft an isolated OKF page or scope schema without modifying the library.
+    Propose {
+        /// Stable operation ID for the draft.
+        #[arg(long)]
+        operation_id: String,
+        /// ID for the isolated proposal branch.
+        proposal_id: String,
+        /// Exact accepted base commit.
+        #[arg(long)]
+        base: String,
+        /// Library-relative page or schema path.
+        path: String,
+        /// File with the complete candidate bytes.
+        #[arg(long)]
+        file: PathBuf,
+        /// Recorded agent attribution claim.
+        #[arg(long, default_value = "local-cli")]
+        agent: String,
+    },
+    /// List a bounded page of proposals from the selected local History.
+    Proposals {
+        /// Exclusive continuation ID from the preceding page.
+        #[arg(long)]
+        after: Option<String>,
+        /// Maximum number of proposals to return.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Read the complete, digest-bound patch of one proposal.
+    ProposalDiff {
+        /// Proposal ID from a draft or list result.
+        proposal_id: String,
+    },
+    /// Interactively publish the exact tuple reviewed by the local curator.
+    Publish {
+        /// Stable integration operation ID for publication and any retry.
+        #[arg(long)]
+        operation_id: String,
+        /// Reviewed proposal ID.
+        proposal_id: String,
+        /// Reviewed accepted base commit.
+        #[arg(long)]
+        base: String,
+        /// Reviewed proposal candidate commit.
+        #[arg(long)]
+        candidate: String,
+        /// SHA-256 of the complete reviewed patch.
+        #[arg(long)]
+        diff_digest: String,
+    },
     /// Retrieve source-linked evidence with exact optional tag filters.
     Search {
         /// Query text or grep regular expression.
@@ -328,6 +393,14 @@ fn run(arguments: &Arguments) -> Result<()> {
             );
             Ok(())
         }
+        Operation::HistoryBind { .. }
+        | Operation::Propose { .. }
+        | Operation::Proposals { .. }
+        | Operation::ProposalDiff { .. }
+        | Operation::Publish { .. } => {
+            let command = publication_command(&arguments.command)?;
+            omni_knowledge::publication::run_cli(&kb, command, &mut std::io::stdout().lock())
+        }
         Operation::Search {
             query,
             mode,
@@ -455,6 +528,61 @@ fn run(arguments: &Arguments) -> Result<()> {
         | Operation::Mcp { .. }
         | Operation::Doctor { embeddings: false } => unreachable!(),
     }
+}
+
+/// Translate the parsed local CLI options to the native publication entry point.
+fn publication_command(operation: &Operation) -> Result<omni_knowledge::publication::Command<'_>> {
+    use knowledge_history::{Confirmation, Oid};
+    use omni_knowledge::publication::{Command, Draft};
+
+    Ok(match operation {
+        Operation::HistoryBind {
+            baseline,
+            name,
+            email,
+            unsigned: true,
+        } => Command::Bind {
+            baseline,
+            name,
+            email,
+        },
+        Operation::Propose {
+            operation_id,
+            proposal_id,
+            base,
+            path,
+            file,
+            agent,
+        } => Command::Propose(Draft {
+            operation: operation_id,
+            proposal: proposal_id,
+            base: Oid::parse(base)?,
+            path,
+            file,
+            agent,
+        }),
+        Operation::Proposals { after, limit } => Command::Proposals {
+            after: after.as_deref(),
+            limit: *limit,
+        },
+        Operation::ProposalDiff { proposal_id } => Command::Diff(proposal_id),
+        Operation::Publish {
+            operation_id,
+            proposal_id,
+            base,
+            candidate,
+            diff_digest,
+        } => Command::Publish {
+            operation: operation_id,
+            confirmation: Confirmation {
+                proposal_id: proposal_id.clone(),
+                base: Oid::parse(base)?,
+                candidate: Oid::parse(candidate)?,
+                diff_digest: diff_digest.clone(),
+            },
+        },
+        _ => bail!("invalid publication command"),
+    })
 }
 
 /// Prints serializable values as structured JSON or readable indented JSON.

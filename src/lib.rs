@@ -134,6 +134,7 @@ mod search {
     }
 }
 mod okf;
+pub mod publication;
 pub mod status;
 mod storage;
 

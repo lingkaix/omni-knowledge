@@ -5,15 +5,21 @@ use knowledge_core::{
     data::ContentDigest,
     jobs::*,
 };
-use knowledge_history::{Change, Destination, History, Mode, OwnerContext, Request};
+use knowledge_history::{
+    Change, Confirmation, Destination, History, Mode, Oid, OwnerContext, Prepared, Request,
+    State as GitState,
+};
 use knowledge_storage::*;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicU64, Ordering},
+        mpsc,
     },
+    time::Duration,
 };
 const M: u64 = 1024 * 1024;
 /// Serialize only fixture ownership of this process-global account; explicit race cases remain real races.
@@ -250,6 +256,24 @@ impl Fixture {
         )
         .unwrap()
     }
+    /// Reopen the same actual History binding with explicit fixture agent or curator attribution.
+    fn reopen_history(&self, agent: bool) -> History {
+        History::open(
+            &self.parent.path().join("repo"),
+            &self.home(),
+            "pages",
+            OwnerContext {
+                name: "Fixture Owner".into(),
+                email: "fixture@example.invalid".into(),
+                agent: agent.then(|| "Fixture Agent".into()),
+                tool: agent.then(|| "propose".into()),
+                session: agent.then(|| "fixture-session".into()),
+                mode: Mode::UnsignedExplicit,
+            },
+            &self.claim,
+        )
+        .unwrap()
+    }
     /// Reserve actual pre-verification work without a fabricated original digest/job key.
     fn preflight_holding(&self) -> knowledge_core::admission::Holding {
         match self
@@ -296,6 +320,901 @@ fn request(
             })
             .collect(),
     }
+}
+
+/// Save normal owner text through Storage to establish the real accepted base and file witnesses.
+fn save_confirmed_merge_fixture_base(f: &Fixture, history: &History) -> Oid {
+    let req = request(
+        "confirmed-merge-base",
+        None,
+        &[
+            ("pages/a.md", Some("base a\n")),
+            ("pages/b.md", Some("base b\n")),
+        ],
+    );
+    let expected = [
+        Expected {
+            path: "pages/a.md".into(),
+            version: None,
+        },
+        Expected {
+            path: "pages/b.md".into(),
+            version: None,
+        },
+    ];
+    let saved = f
+        .store()
+        .apply(history, &req, &expected, &f.scope())
+        .unwrap();
+    assert_eq!(saved.phase, Phase::SavedLocal);
+    saved.prepared.unwrap().candidate.unwrap()
+}
+
+/// Submit a real agent proposal and use History's complete patch to bind the selected tuple.
+fn draft_confirmation(
+    f: &Fixture,
+    curator: &History,
+    proposal_id: &str,
+    base: &Oid,
+    values: &[(&str, Option<&str>)],
+) -> Confirmation {
+    let agent = f.reopen_history(true);
+    let mut proposal = request(&format!("draft-{proposal_id}"), Some(base.clone()), values);
+    proposal.destination = Destination::Proposal {
+        proposal_id: proposal_id.into(),
+    };
+    let prepared = agent.prepare(&proposal, &f.claim).unwrap();
+    assert_eq!(
+        agent.publish(&proposal.operation_id, &f.claim).unwrap(),
+        GitState::Published(prepared.clone())
+    );
+    assert_eq!(curator.head(&f.claim).unwrap().as_ref(), Some(base));
+    let inspected = curator.proposal_diff(proposal_id, &f.claim).unwrap();
+    assert_eq!(inspected.expected_base.as_ref(), Some(base));
+    assert_eq!(
+        Some(&inspected.proposal.candidate),
+        prepared.candidate.as_ref()
+    );
+    assert_eq!(
+        inspected.proposal.commit.attribution.agent.as_deref(),
+        Some("Fixture Agent")
+    );
+    Confirmation {
+        proposal_id: proposal_id.into(),
+        base: base.clone(),
+        candidate: inspected.proposal.candidate,
+        diff_digest: inspected.comparison.diff_digest,
+    }
+}
+
+/// U5 A4 saves the same prepared integration with exact parents, bytes, journal proof and safe redelivery.
+#[test]
+fn confirmed_integration_saves_exact_commit_and_reopens_without_replay() {
+    let f = Fixture::new();
+    let history = f.history();
+    let base = save_confirmed_merge_fixture_base(&f, &history);
+    let tuple = draft_confirmation(
+        &f,
+        &history,
+        "mixed",
+        &base,
+        &[
+            ("pages/a.md", Some("approved a\n")),
+            ("pages/b.md", None),
+            ("pages/c.md", Some("approved c\n")),
+        ],
+    );
+    assert_eq!(fs::read(f.home().join("pages/a.md")).unwrap(), b"base a\n");
+    assert_eq!(fs::read(f.home().join("pages/b.md")).unwrap(), b"base b\n");
+    assert!(!f.home().join("pages/c.md").exists());
+
+    let operation = "confirm-mixed";
+    let prepared = history
+        .prepare_confirmation(operation, &tuple, &f.claim)
+        .unwrap();
+    let saved = f
+        .store()
+        .apply_confirmation(&history, operation, &tuple, &f.scope())
+        .unwrap();
+    assert_eq!(saved.phase, Phase::SavedLocal);
+    assert!(saved.current_matches);
+    assert_eq!(saved.prepared.as_ref(), Some(&prepared));
+    let commit = prepared.candidate.unwrap();
+    assert_eq!(history.head(&f.claim).unwrap().as_ref(), Some(&commit));
+    let metadata = history.version(&commit, &f.claim).unwrap();
+    assert_eq!(metadata.parents, vec![base, tuple.candidate.clone()]);
+    assert_eq!(
+        metadata.attribution.operation_id.as_deref(),
+        Some(operation)
+    );
+    assert_eq!(
+        fs::read(f.home().join("pages/a.md")).unwrap(),
+        b"approved a\n"
+    );
+    assert!(!f.home().join("pages/b.md").exists());
+    assert_eq!(
+        fs::read(f.home().join("pages/c.md")).unwrap(),
+        b"approved c\n"
+    );
+    assert_eq!(
+        history
+            .version_text(&commit, "pages/a.md", &f.claim)
+            .unwrap(),
+        "approved a\n"
+    );
+    assert_eq!(
+        history
+            .version_text(&commit, "pages/c.md", &f.claim)
+            .unwrap(),
+        "approved c\n"
+    );
+
+    let before_retry = f.store().observe("pages/a.md", &f.scope()).unwrap();
+    drop(history);
+    let reopened = f.reopen_history(false);
+    let retry = f
+        .store()
+        .apply_confirmation(&reopened, operation, &tuple, &f.scope())
+        .unwrap();
+    assert_eq!(retry.phase, Phase::SavedLocal);
+    assert!(retry.current_matches);
+    assert_eq!(retry.prepared.unwrap().candidate.as_ref(), Some(&commit));
+    assert_eq!(reopened.head(&f.claim).unwrap().as_ref(), Some(&commit));
+    assert_eq!(
+        f.store().observe("pages/a.md", &f.scope()).unwrap(),
+        before_retry
+    );
+    let proof = f.store().inspect(&reopened, operation, &f.scope()).unwrap();
+    assert_eq!(proof.phase, Phase::SavedLocal);
+    assert_eq!(proof.prepared.unwrap().candidate.as_ref(), Some(&commit));
+    let journal = fs::read_to_string(f.home().join("journal/writer-a.jsonl")).unwrap();
+    let final_records = journal
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|record| record["operation_id"] == operation && record["outcome"] == "saved_local")
+        .collect::<Vec<_>>();
+    assert_eq!(final_records.len(), 1);
+    assert_eq!(final_records[0]["candidate"], commit.as_str());
+
+    let mut changed = tuple;
+    changed.diff_digest = "0".repeat(64);
+    assert!(
+        f.store()
+            .apply_confirmation(&reopened, operation, &changed, &f.scope())
+            .is_err()
+    );
+    assert_eq!(reopened.head(&f.claim).unwrap().as_ref(), Some(&commit));
+}
+
+/// Require a classified conflict from the composed Storage and History operation.
+fn assert_confirmation_conflict(result: Result<Inspection, Error>) {
+    match result {
+        Err(Error::Conflict | Error::History(knowledge_history::Error::Conflict)) => {}
+        Ok(inspection) => assert_eq!(inspection.phase, Phase::Conflict),
+        Err(other) => panic!("expected confirmation conflict, got {other:?}"),
+    }
+}
+
+/// A stale accepted base and independent home-byte drift both preserve winning bytes.
+#[test]
+fn confirmed_integration_refuses_stale_base_and_competing_home_bytes() {
+    let f = Fixture::new();
+    let history = f.history();
+    let base = save_confirmed_merge_fixture_base(&f, &history);
+    let losing = draft_confirmation(
+        &f,
+        &history,
+        "loser",
+        &base,
+        &[("pages/a.md", Some("losing bytes\n"))],
+    );
+    let winning = draft_confirmation(
+        &f,
+        &history,
+        "winner",
+        &base,
+        &[("pages/a.md", Some("winning bytes\n"))],
+    );
+    let installed = f
+        .store()
+        .apply_confirmation(&history, "winner-accepted", &winning, &f.scope())
+        .unwrap();
+    assert_eq!(installed.phase, Phase::SavedLocal);
+    let winner = installed.prepared.unwrap().candidate.unwrap();
+    assert_confirmation_conflict(f.store().apply_confirmation(
+        &history,
+        "stale-publish",
+        &losing,
+        &f.scope(),
+    ));
+    assert_eq!(history.head(&f.claim).unwrap().as_ref(), Some(&winner));
+    assert_eq!(
+        fs::read(f.home().join("pages/a.md")).unwrap(),
+        b"winning bytes\n"
+    );
+    assert_eq!(
+        history
+            .proposal_diff("loser", &f.claim)
+            .unwrap()
+            .proposal
+            .candidate,
+        losing.candidate
+    );
+
+    let next = draft_confirmation(
+        &f,
+        &history,
+        "edit-competitor",
+        &winner,
+        &[("pages/a.md", Some("approved against winning bytes\n"))],
+    );
+    fs::write(f.home().join("pages/a.md"), b"outside edit\n").unwrap();
+    assert_confirmation_conflict(f.store().apply_confirmation(
+        &history,
+        "home-conflict",
+        &next,
+        &f.scope(),
+    ));
+    assert_eq!(history.head(&f.claim).unwrap().as_ref(), Some(&winner));
+    assert_eq!(
+        fs::read(f.home().join("pages/a.md")).unwrap(),
+        b"outside edit\n"
+    );
+}
+
+/// Same-account agent attribution never confers curator confirmation or accepted home effects.
+#[test]
+fn confirmed_integration_refuses_agent_tagged_history() {
+    let f = Fixture::new();
+    let history = f.history();
+    let base = save_confirmed_merge_fixture_base(&f, &history);
+    let tuple = draft_confirmation(
+        &f,
+        &history,
+        "self",
+        &base,
+        &[("pages/a.md", Some("agent candidate\n"))],
+    );
+    let agent = f.reopen_history(true);
+    assert!(matches!(
+        f.store()
+            .apply_confirmation(&agent, "self-approval", &tuple, &f.scope()),
+        Err(Error::Context | Error::History(knowledge_history::Error::ContextMismatch))
+    ));
+    assert_eq!(history.head(&f.claim).unwrap().as_ref(), Some(&base));
+    assert_eq!(fs::read(f.home().join("pages/a.md")).unwrap(), b"base a\n");
+    assert_eq!(
+        history
+            .proposal_diff("self", &f.claim)
+            .unwrap()
+            .proposal
+            .candidate,
+        tuple.candidate
+    );
+}
+
+/// A provably installed operation can finish after reopening with the same tuple and candidate.
+#[test]
+fn confirmed_integration_resumes_after_durable_file_install() {
+    /// Revoke current write admission only after the chosen operation records its file install.
+    struct InterruptAfterInstall {
+        /// Ordinary native fixture context before the interruption.
+        context: WriteContext,
+        /// Selected visible writer stream, which contains the actual installed phase.
+        journal: std::path::PathBuf,
+    }
+    impl WritePolicy for InterruptAfterInstall {
+        /// Preserve the real installed phase while refusing the next effect.
+        fn current(&self) -> Result<WriteContext, Error> {
+            let mut context = self.context.clone();
+            let journal = fs::read_to_string(&self.journal).map_err(|_| Error::Io)?;
+            context.writable = !journal.lines().any(|line| {
+                let record: serde_json::Value = serde_json::from_str(line).unwrap();
+                record["operation_id"] == "resume-confirmation"
+                    && record["outcome"] == "files_installed"
+            });
+            Ok(context)
+        }
+    }
+
+    let f = Fixture::new();
+    let history = f.history();
+    let base = save_confirmed_merge_fixture_base(&f, &history);
+    let tuple = draft_confirmation(
+        &f,
+        &history,
+        "resume",
+        &base,
+        &[("pages/a.md", Some("interrupted candidate\n"))],
+    );
+    let interrupted = Store::open(
+        &f.home(),
+        "lib",
+        "writer-a",
+        InterruptAfterInstall {
+            context: f.policy.current().unwrap(),
+            journal: f.home().join("journal/writer-a.jsonl"),
+        },
+    )
+    .unwrap();
+    let operation = "resume-confirmation";
+    let attempted = interrupted.apply_confirmation(&history, operation, &tuple, &f.scope());
+    assert!(!matches!(attempted, Ok(result) if result.phase == Phase::SavedLocal));
+    drop(interrupted);
+    assert_eq!(history.head(&f.claim).unwrap().as_ref(), Some(&base));
+    let bytes = f.store().observe("pages/a.md", &f.scope()).unwrap();
+    assert_eq!(
+        fs::read(f.home().join("pages/a.md")).unwrap(),
+        b"interrupted candidate\n"
+    );
+    let initial = f.store().inspect(&history, operation, &f.scope()).unwrap();
+    assert_eq!(initial.phase, Phase::FilesInstalled);
+    let exact_prepared = initial.prepared.unwrap();
+    drop(history);
+
+    let reopened = f.reopen_history(false);
+    // Simulate loss of the independently retained History intent after valid preparation and install.
+    let history_intent = f
+        .parent
+        .path()
+        .join("repo/omni-state/operations")
+        .join(format!("{operation}.json"));
+    let retained_intent = history_intent.with_extension("retained");
+    fs::rename(&history_intent, &retained_intent).unwrap();
+    assert!(
+        f.store()
+            .apply_confirmation(&reopened, operation, &tuple, &f.scope())
+            .is_err()
+    );
+    assert!(!history_intent.exists());
+    assert_eq!(reopened.head(&f.claim).unwrap().as_ref(), Some(&base));
+    fs::rename(&retained_intent, &history_intent).unwrap();
+
+    let done = f
+        .store()
+        .apply_confirmation(&reopened, operation, &tuple, &f.scope())
+        .unwrap();
+    assert_eq!(done.phase, Phase::SavedLocal);
+    assert_eq!(done.prepared.as_ref(), Some(&exact_prepared));
+    assert_eq!(reopened.head(&f.claim).unwrap(), exact_prepared.candidate);
+    assert_eq!(f.store().observe("pages/a.md", &f.scope()).unwrap(), bytes);
+}
+
+const INTERRUPTED_OPERATION: &str = "confirm-mid-install";
+const APPROVED_FIRST: &str = "approved first page\n";
+const APPROVED_SECOND: &str = "approved second page\n";
+
+/// Real file states at which the fixture withdraws its current write admission.
+#[derive(Clone, Copy)]
+enum InstallBoundary<'a> {
+    /// The first path is displaced or contains the selected candidate bytes.
+    FirstPage(Option<&'a str>),
+    /// A disposable install copy has begun receiving candidate bytes.
+    PartialCopy,
+}
+
+/// Selects the actual recovery directory for a confirmation in this disposable home.
+fn confirmed_recovery(f: &Fixture) -> PathBuf {
+    let operation_hash = format!("{:x}", Sha256::digest(INTERRUPTED_OPERATION.as_bytes()));
+    f.home().join("journal/recovery").join(operation_hash)
+}
+
+/// Finds a real nonempty first-page copy, including a retry-specific scratch filename.
+fn first_install_copy(recovery: &Path) -> Option<PathBuf> {
+    let entries = match fs::read_dir(recovery) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => panic!("cannot inspect fixture recovery state: {error}"),
+    };
+    entries.map(Result::unwrap).find_map(|entry| {
+        let path = entry.path();
+        let is_copy = entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("copy-new-0");
+        (is_copy
+            && entry
+                .metadata()
+                .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0))
+        .then_some(path)
+    })
+}
+
+/// Interrupts a real two-file integration at a selected on-disk boundary.
+/// Returns the original base, approval, and Git preparation for reopening.
+fn interrupt_confirmed_install(
+    f: &Fixture,
+    history: &History,
+    approved_first: &str,
+    stop_at: InstallBoundary<'_>,
+) -> (Oid, Confirmation, Prepared) {
+    /// A native owner that revokes write admission after observing the selected first-path state.
+    struct InterruptInstall<'a> {
+        context: WriteContext,
+        path: PathBuf,
+        recovery: PathBuf,
+        boundary: InstallBoundary<'a>,
+    }
+    impl WritePolicy for InterruptInstall<'_> {
+        /// Derives the interruption boundary from actual home or install-copy state.
+        fn current(&self) -> Result<WriteContext, Error> {
+            let mut context = self.context.clone();
+            context.writable = match self.boundary {
+                InstallBoundary::FirstPage(bytes) => {
+                    let current = match fs::read_to_string(&self.path) {
+                        Ok(text) => Some(text),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(_) => return Err(Error::Io),
+                    };
+                    current.as_deref() != bytes
+                }
+                InstallBoundary::PartialCopy => first_install_copy(&self.recovery).is_none(),
+            };
+            Ok(context)
+        }
+    }
+
+    let base = save_confirmed_merge_fixture_base(f, history);
+    let confirmation = draft_confirmation(
+        f,
+        history,
+        "mid-install",
+        &base,
+        &[
+            ("pages/a.md", Some(approved_first)),
+            ("pages/b.md", Some(APPROVED_SECOND)),
+        ],
+    );
+    let first = f.home().join("pages/a.md");
+    let interrupted = Store::open(
+        &f.home(),
+        "lib",
+        "writer-a",
+        InterruptInstall {
+            context: f.policy.current().unwrap(),
+            path: first.clone(),
+            recovery: confirmed_recovery(f),
+            boundary: stop_at,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        interrupted.apply_confirmation(history, INTERRUPTED_OPERATION, &confirmation, &f.scope()),
+        Err(Error::Context)
+    ));
+    match stop_at {
+        InstallBoundary::FirstPage(Some(text)) => {
+            assert_eq!(fs::read_to_string(&first).unwrap(), text);
+        }
+        InstallBoundary::FirstPage(None) => assert_eq!(
+            fs::metadata(&first).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        ),
+        InstallBoundary::PartialCopy => match fs::read_to_string(&first) {
+            Ok(text) => assert_eq!(text, "base a\n"),
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::NotFound),
+        },
+    }
+    assert_eq!(fs::read(f.home().join("pages/b.md")).unwrap(), b"base b\n");
+    assert_eq!(history.head(&f.claim).unwrap().as_ref(), Some(&base));
+    let retained = f
+        .store()
+        .inspect(history, INTERRUPTED_OPERATION, &f.scope())
+        .unwrap();
+    let Some(GitState::Prepared(prepared)) = retained.git else {
+        panic!("interruption must retain the original Git preparation");
+    };
+    (base, confirmation, prepared)
+}
+
+/// Reopens both owners and proves the exact original integration reaches saved-local.
+fn assert_resumed_confirmation(
+    f: &Fixture,
+    confirmation: &Confirmation,
+    prepared: &Prepared,
+    approved_first: &str,
+) {
+    let reopened_history = f.reopen_history(false);
+    let reopened_store = f.store();
+    let resumed = reopened_store
+        .apply_confirmation(
+            &reopened_history,
+            INTERRUPTED_OPERATION,
+            confirmation,
+            &f.scope(),
+        )
+        .unwrap();
+    assert_eq!(resumed.phase, Phase::SavedLocal);
+    assert!(resumed.current_matches);
+    assert_eq!(resumed.prepared.as_ref(), Some(prepared));
+    assert_eq!(reopened_history.head(&f.claim).unwrap(), prepared.candidate);
+    for (path, text) in [
+        ("pages/a.md", approved_first),
+        ("pages/b.md", APPROVED_SECOND),
+    ] {
+        assert_eq!(fs::read_to_string(f.home().join(path)).unwrap(), text);
+    }
+}
+
+/// The approved operation can fill its displaced path and finish under its original ID.
+#[test]
+fn confirmed_integration_resumes_after_first_page_displacement() {
+    let f = Fixture::new();
+    let history = f.history();
+    let (base, confirmation, prepared) = interrupt_confirmed_install(
+        &f,
+        &history,
+        APPROVED_FIRST,
+        InstallBoundary::FirstPage(None),
+    );
+    assert_confirmation_conflict(f.store().apply_confirmation(
+        &history,
+        "different-integration",
+        &confirmation,
+        &f.scope(),
+    ));
+    assert_eq!(history.head(&f.claim).unwrap().as_ref(), Some(&base));
+    assert!(
+        f.store()
+            .observe("pages/a.md", &f.scope())
+            .unwrap()
+            .is_none()
+    );
+    drop(history);
+
+    assert_resumed_confirmation(&f, &confirmation, &prepared, APPROVED_FIRST);
+}
+
+/// The retry keeps the first installed page's native version while installing the next page.
+#[test]
+fn confirmed_integration_resumes_after_first_page_install() {
+    let f = Fixture::new();
+    let history = f.history();
+    let (_, confirmation, prepared) = interrupt_confirmed_install(
+        &f,
+        &history,
+        APPROVED_FIRST,
+        InstallBoundary::FirstPage(Some(APPROVED_FIRST)),
+    );
+    let first = f
+        .store()
+        .observe("pages/a.md", &f.scope())
+        .unwrap()
+        .unwrap();
+    drop(history);
+
+    assert_resumed_confirmation(&f, &confirmation, &prepared, APPROVED_FIRST);
+    assert_eq!(
+        f.store().observe("pages/a.md", &f.scope()).unwrap(),
+        Some(first)
+    );
+}
+
+/// Recovery checks the entire affected set before changing a partially installed home.
+#[test]
+fn confirmed_integration_refuses_unowned_later_page_before_resuming() {
+    let f = Fixture::new();
+    let history = f.history();
+    let (base, confirmation, _) = interrupt_confirmed_install(
+        &f,
+        &history,
+        APPROVED_FIRST,
+        InstallBoundary::FirstPage(None),
+    );
+    let later = f.home().join("pages/b.md");
+    fs::write(&later, b"external edit\n").unwrap();
+
+    assert_confirmation_conflict(f.store().apply_confirmation(
+        &history,
+        INTERRUPTED_OPERATION,
+        &confirmation,
+        &f.scope(),
+    ));
+    assert!(
+        f.store()
+            .observe("pages/a.md", &f.scope())
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(fs::read(later).unwrap(), b"external edit\n");
+    assert_eq!(history.head(&f.claim).unwrap().as_ref(), Some(&base));
+}
+
+/// Byte equality cannot attribute an independently replaced live inode to the confirmed install.
+#[test]
+fn confirmed_integration_refuses_identical_bytes_on_competing_inode() {
+    let f = Fixture::new();
+    let history = f.history();
+    let (base, confirmation, _) = interrupt_confirmed_install(
+        &f,
+        &history,
+        APPROVED_FIRST,
+        InstallBoundary::FirstPage(Some(APPROVED_FIRST)),
+    );
+    let path = f.home().join("pages/a.md");
+    let displaced = f.parent.path().join("displaced-candidate.md");
+    fs::rename(&path, &displaced).unwrap();
+    fs::write(&path, APPROVED_FIRST).unwrap();
+    let store = f.store();
+    let competing_version = store.observe("pages/a.md", &f.scope()).unwrap().unwrap();
+
+    assert_confirmation_conflict(store.apply_confirmation(
+        &history,
+        INTERRUPTED_OPERATION,
+        &confirmation,
+        &f.scope(),
+    ));
+    assert_eq!(
+        store.observe("pages/a.md", &f.scope()).unwrap(),
+        Some(competing_version)
+    );
+    assert_eq!(fs::read_to_string(displaced).unwrap(), APPROVED_FIRST);
+    assert_eq!(fs::read(f.home().join("pages/b.md")).unwrap(), b"base b\n");
+    assert_eq!(history.head(&f.claim).unwrap().as_ref(), Some(&base));
+}
+
+/// A partial disposable copy is retained while the same operation completes from its intact stage.
+#[test]
+fn confirmed_integration_resumes_after_partial_install_copy() {
+    let f = Fixture::new();
+    let history = f.history();
+    let approved_first = "Approved first page.\n".repeat(1024);
+    let (_, confirmation, prepared) =
+        interrupt_confirmed_install(&f, &history, &approved_first, InstallBoundary::PartialCopy);
+    let copy = first_install_copy(&confirmed_recovery(&f)).unwrap();
+    let partial = fs::read(&copy).unwrap();
+    assert!(
+        partial.len() < approved_first.len() && approved_first.as_bytes().starts_with(&partial)
+    );
+    drop(history);
+
+    assert_resumed_confirmation(&f, &confirmation, &prepared, &approved_first);
+    assert_eq!(fs::read(copy).unwrap(), partial);
+}
+
+/// Two real snapshots overlap under independent admitted claims and History owners.
+#[test]
+fn accepted_snapshot_joins_shared_read_lane() {
+    /// Blocks the first reader at the final policy check while it verifies a publication receipt.
+    struct HoldSnapshot {
+        context: WriteContext,
+        lock_path: PathBuf,
+        entered: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+    impl WritePolicy for HoldSnapshot {
+        /// Uses native lock contention to locate the overlapping reader window.
+        fn current(&self) -> Result<WriteContext, Error> {
+            let probe = File::options()
+                .read(true)
+                .write(true)
+                .open(&self.lock_path)
+                .unwrap();
+            match fs2::FileExt::try_lock_exclusive(&probe) {
+                Ok(()) => fs2::FileExt::unlock(&probe).unwrap(),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    self.entered.send(()).map_err(|_| Error::Io)?;
+                    self.release
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(15))
+                        .map_err(|_| Error::Io)?;
+                }
+                Err(_) => return Err(Error::Io),
+            }
+            Ok(self.context.clone())
+        }
+    }
+    /// Settles only the second reader's independent claim after its real Git calls finish.
+    struct ReaderClaim<'a> {
+        claim: Claim,
+        key: Key<'a>,
+    }
+    impl Drop for ReaderClaim<'_> {
+        /// Retires the separately admitted test job after its borrowers have dropped.
+        fn drop(&mut self) {
+            let owner = self.claim.owner();
+            let _ = owner.settle(&self.claim, self.key, Outcome::Completed);
+            let _ = owner.retire(self.claim.job(), self.key);
+        }
+    }
+
+    let f = Fixture::new();
+    let history = f.history();
+    let base = save_confirmed_merge_fixture_base(&f, &history);
+    let confirmation = draft_confirmation(
+        &f,
+        &history,
+        "shared-snapshot",
+        &base,
+        &[("pages/a.md", Some(APPROVED_FIRST))],
+    );
+    let store = f.store();
+    let scope = f.scope();
+    let saved = store
+        .apply_confirmation(&history, "confirm-shared-snapshot", &confirmation, &scope)
+        .unwrap();
+    assert_eq!(saved.phase, Phase::SavedLocal);
+    let revision = saved.prepared.unwrap().candidate.unwrap();
+    let storage_lock_path = f.home().join("journal/.write.lock");
+    let history_lock_path = f.parent.path().join("repo/omni-state/writer.lock");
+    let second_history = f.reopen_history(false);
+    let second_context = format!("{}/snapshot-reader", f.key().context);
+    let second_key = Key {
+        context: &second_context,
+        ..f.key()
+    };
+    let budget = f.claim.budget();
+    f.account
+        .submit(Submission {
+            operation_id: &second_context,
+            job_id: &second_context,
+            key: second_key,
+            budget,
+            reservation: Reservation {
+                memory_bytes: budget.max_memory_bytes,
+                temporary_bytes: 0,
+            },
+            priority: Priority::Normal,
+            max_attempts: 1,
+        })
+        .unwrap();
+    let second = ReaderClaim {
+        claim: f
+            .account
+            .queue()
+            .claim(std::time::Instant::now())
+            .unwrap()
+            .unwrap(),
+        key: second_key,
+    };
+    let second_scope = Scope {
+        claim: &second.claim,
+        key: second.key,
+        scratch_bytes: scope.scratch_bytes,
+    };
+    let (entered, first_is_reading) = mpsc::channel();
+    let (release_first, release) = mpsc::channel();
+    let first_store = Store::open(
+        &f.home(),
+        "lib",
+        "writer-a",
+        HoldSnapshot {
+            context: f.policy.current().unwrap(),
+            lock_path: storage_lock_path.clone(),
+            entered,
+            release: Mutex::new(release),
+        },
+    )
+    .unwrap();
+
+    let (first_read, second_read) = std::thread::scope(|threads| {
+        let first = threads.spawn(move || {
+            first_store
+                .accepted_snapshot(&history, &scope)
+                .map(|snapshot| snapshot.map(|snapshot| snapshot.revision().clone()))
+        });
+        let second = first_is_reading
+            .recv_timeout(Duration::from_secs(15))
+            .map(|()| store.accepted_snapshot(&second_history, &second_scope));
+        let _ = release_first.send(());
+        (first.join().unwrap(), second)
+    });
+    assert_eq!(first_read.unwrap().as_ref(), Some(&revision));
+    let snapshot = second_read.unwrap().unwrap().unwrap();
+    assert_eq!(snapshot.revision(), &revision);
+    assert_eq!(
+        snapshot.page("pages/a.md").unwrap().as_deref(),
+        Some(APPROVED_FIRST)
+    );
+
+    let history_reader = File::open(history_lock_path).unwrap();
+    fs2::FileExt::try_lock_shared(&history_reader).unwrap();
+    assert_eq!(
+        store
+            .accepted_snapshot(&second_history, &second_scope)
+            .unwrap()
+            .unwrap()
+            .revision(),
+        &revision
+    );
+    drop(history_reader);
+
+    let writer = File::options()
+        .read(true)
+        .write(true)
+        .open(storage_lock_path)
+        .unwrap();
+    fs2::FileExt::try_lock_exclusive(&writer).unwrap();
+    assert!(matches!(
+        store.accepted_snapshot(&second_history, &second_scope),
+        Err(Error::Busy)
+    ));
+}
+
+/// Read the published schema and pages from the same accepted revision despite later home edits.
+#[test]
+fn accepted_snapshot_pins_published_pages_paths_and_scope_schema() {
+    const SCHEMA_PATH: &str = "schema/scope-schema.yaml";
+    const APPROVED_PAGE: &str = "# Approved page\n";
+    const APPROVED_SCHEMA: &str =
+        "schema_version: openkit-scope-knowledge-schema-v1\nallowed_types: [Entity]\n";
+    let f = Fixture::new();
+    let history = f.history();
+    let mut read_context = f.policy.current().unwrap();
+    read_context.writable = false;
+    let reader = Store::open(
+        &f.home(),
+        "lib",
+        "reader",
+        MutablePolicy(Arc::new(Mutex::new(read_context))),
+    )
+    .unwrap();
+    let scope = f.scope();
+    assert!(
+        reader
+            .accepted_snapshot(&history, &scope)
+            .unwrap()
+            .is_none()
+    );
+    let base = save_confirmed_merge_fixture_base(&f, &history);
+    let tuple = draft_confirmation(
+        &f,
+        &history,
+        "snapshot",
+        &base,
+        &[
+            ("pages/a.md", Some(APPROVED_PAGE)),
+            (SCHEMA_PATH, Some(APPROVED_SCHEMA)),
+        ],
+    );
+    let before = reader.accepted_snapshot(&history, &scope).unwrap().unwrap();
+    assert_eq!(before.revision(), &base);
+    assert_eq!(
+        before.page("pages/a.md").unwrap().as_deref(),
+        Some("base a\n")
+    );
+    assert_eq!(before.scope_schema().unwrap(), None);
+
+    let accepted = f
+        .store()
+        .apply_confirmation(&history, "snapshot-published", &tuple, &scope)
+        .unwrap();
+    assert_eq!(accepted.phase, Phase::SavedLocal);
+    let commit = accepted.prepared.unwrap().candidate.unwrap();
+    let snapshot = reader.accepted_snapshot(&history, &scope).unwrap().unwrap();
+    assert_eq!(snapshot.library_id(), "lib");
+    assert_eq!(snapshot.revision(), &commit);
+    assert_eq!(
+        fs::read_to_string(f.home().join(SCHEMA_PATH)).unwrap(),
+        APPROVED_SCHEMA
+    );
+    fs::write(f.home().join("pages/a.md"), b"unpublished home edit\n").unwrap();
+    fs::write(f.home().join(SCHEMA_PATH), b"unpublished schema edit\n").unwrap();
+    fs::write(
+        f.home().join("pages/unpublished.md"),
+        b"unpublished addition\n",
+    )
+    .unwrap();
+
+    assert_eq!(
+        snapshot.page("pages/a.md").unwrap().as_deref(),
+        Some(APPROVED_PAGE)
+    );
+    assert_eq!(
+        snapshot.scope_schema().unwrap().as_deref(),
+        Some(APPROVED_SCHEMA)
+    );
+    assert_eq!(
+        snapshot.page_paths().unwrap(),
+        vec!["pages/a.md", "pages/b.md"]
+    );
+    assert_eq!(snapshot.page("pages/unpublished.md").unwrap(), None);
+    assert_eq!(
+        before.page("pages/a.md").unwrap().as_deref(),
+        Some("base a\n")
+    );
+    assert_eq!(before.scope_schema().unwrap(), None);
 }
 
 /// Actual preparation/install/publication/reopen proves bytes AND Git AND the visible saved record.
@@ -683,7 +1602,7 @@ fn native_watch_is_hint_only_and_retains_actual_process_memory() {
     assert_eq!(f.account.status().unwrap().reserved.memory_bytes, baseline);
 }
 
-/// Actual Git publication without corresponding installed home bytes is never cross-domain saved_local.
+/// Git publication alone proves neither a local save nor an admitted published snapshot.
 #[test]
 fn git_published_alone_does_not_prove_saved_local() {
     let f = Fixture::new();
@@ -708,6 +1627,10 @@ fn git_published_alone_does_not_prove_saved_local() {
     assert_ne!(observed.phase, Phase::SavedLocal);
     assert!(!observed.current_matches);
     assert!(!f.home().join("pages/a.md").exists());
+    assert!(matches!(
+        store.accepted_snapshot(&history, &scope),
+        Err(Error::Indeterminate)
+    ));
 }
 /// Actual replacement preserves displaced original bytes in visible same-filesystem recovery.
 #[test]

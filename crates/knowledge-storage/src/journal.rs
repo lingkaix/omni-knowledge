@@ -677,7 +677,7 @@ impl Journal {
         intent: &str,
         phase: &str,
     ) -> Result<(), Error> {
-        self.verify_with(proof, operation, intent, phase, None)
+        self.verify_with(proof, operation, intent, phase, |_| true)
     }
     /// Bind a verified file result to its ACTUAL visible path/digest observation, not a mutable sidecar alone.
     pub(crate) fn verify_observed(
@@ -689,7 +689,21 @@ impl Journal {
         digest: &str,
         phase: &str,
     ) -> Result<(), Error> {
-        self.verify_with(proof, operation, intent, phase, Some((path, digest)))
+        self.verify_with(proof, operation, intent, phase, |record| {
+            record.new_path.as_deref() == Some(path) && record.new_digest.as_deref() == Some(digest)
+        })
+    }
+    /// Verify that the saved record names the actual prepared Git candidate, including absence.
+    pub(crate) fn verify_saved(
+        &mut self,
+        proof: &Proof,
+        operation: &str,
+        intent: &str,
+        candidate: Option<&str>,
+    ) -> Result<(), Error> {
+        self.verify_with(proof, operation, intent, "saved_local", |record| {
+            record.candidate.as_deref() == candidate
+        })
     }
     /// Verify a saved marker against actual retained stream bytes; marker declarations alone prove nothing.
     fn verify_with(
@@ -698,7 +712,7 @@ impl Journal {
         operation: &str,
         intent: &str,
         phase: &str,
-        asset: Option<(&str, &str)>,
+        matches: impl FnOnce(&Record) -> bool,
     ) -> Result<(), Error> {
         self.replay = None;
         if proof.writer != self.writer {
@@ -730,9 +744,7 @@ impl Journal {
             || r.operation_id.as_deref() != Some(operation)
             || r.intent_digest != intent
             || r.outcome != phase
-            || asset.is_some_and(|(p, d)| {
-                r.new_path.as_deref() != Some(p) || r.new_digest.as_deref() != Some(d)
-            })
+            || !matches(&r)
         {
             return Err(Error::Recovery);
         }
