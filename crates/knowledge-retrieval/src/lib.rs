@@ -28,6 +28,11 @@ pub use retrieval_kernel::{
 };
 use std::path::Path;
 
+/// Return the shared kernel's distinct terms for one bounded lexical input window.
+pub fn lexical_terms(language: &str, text: &str) -> Result<Vec<String>, Error> {
+    Ok(retrieval_kernel::tokens(language, text)?)
+}
+
 /// Fixed adapter refusal; kernel errors retain their typed code and bounded fixed diagnostics.
 #[derive(Debug)]
 pub enum Error {

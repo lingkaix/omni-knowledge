@@ -133,6 +133,13 @@ enum Operation {
         #[arg(long)]
         diff_digest: String,
     },
+    /// Search local libraries with the pinned ripgrep.
+    #[command(disable_help_flag = true, disable_version_flag = true)]
+    Rg {
+        /// Native ripgrep arguments.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<std::ffi::OsString>,
+    },
     /// Retrieve source-linked evidence with exact optional tag filters.
     Search {
         /// Query text or grep regular expression.
@@ -281,9 +288,13 @@ impl QueryMode {
 
 /// Runs one operation and writes machine-readable errors without hiding failure exits.
 fn main() -> ExitCode {
-    let arguments = Arguments::parse();
-    match run(&arguments) {
-        Ok(()) => ExitCode::SUCCESS,
+    let arguments = Arguments::parse_from(rg_arguments());
+    let result = match &arguments.command {
+        Operation::Rg { args } => omni_knowledge::local_rg::run(&arguments.root, args),
+        _ => run(&arguments).map(|()| ExitCode::SUCCESS),
+    };
+    match result {
+        Ok(status) => status,
         Err(error) => {
             let unbound = error.downcast_ref::<UnboundHandler>().is_some();
             if arguments.json {
@@ -297,9 +308,32 @@ fn main() -> ExitCode {
             // Drop the actual error before process termination. Its owned M3
             // PendingProcessing must finish foreground collection with all FDs,
             // source/stage objects and credit, including error-output failure.
-            ExitCode::from(if unbound { 3 } else { 1 })
+            ExitCode::from(if matches!(arguments.command, Operation::Rg { .. }) {
+                2
+            } else if unbound {
+                3
+            } else {
+                1
+            })
         }
     }
+}
+
+/// Give ripgrep the original arguments after its command name, including global Omni flag names.
+fn rg_arguments() -> Vec<std::ffi::OsString> {
+    let mut args: Vec<_> = std::env::args_os().collect();
+    let mut index = 1;
+    while let Some(arg) = args.get(index) {
+        if arg == "rg" {
+            args.insert(index + 1, "--".into());
+            break;
+        }
+        if !arg.as_encoded_bytes().starts_with(b"-") {
+            break;
+        }
+        index += if arg == "--root" || arg == "-r" { 2 } else { 1 };
+    }
+    args
 }
 
 /// Executes the requested operation and returns errors to the process boundary.
@@ -578,7 +612,8 @@ fn run(arguments: &Arguments) -> Result<()> {
                 arguments.json,
             )
         }
-        Operation::Init { .. }
+        Operation::Rg { .. }
+        | Operation::Init { .. }
         | Operation::ServeMcp
         | Operation::Serve { .. }
         | Operation::Mcp { .. }

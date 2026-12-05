@@ -4,8 +4,8 @@ mod governed;
 mod references;
 pub use governed::{
     LocalSourcePointer, PageReference, PublishedPage, inspect_published_page, local_page_reference,
-    local_page_reference_in_root, local_source_pointer, observation_conflict_subjects,
-    page_id_path, page_reference, page_reference_in_root,
+    local_page_reference_in_root, local_rg_page_current, local_source_pointer,
+    observation_conflict_subjects, page_id_path, page_reference, page_reference_in_root,
 };
 pub use references::registered_source_reference;
 mod schema;

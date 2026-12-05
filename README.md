@@ -47,6 +47,22 @@ Use `--mode regex` (or `grep`) for regular expressions and `--mode files` for me
 The installed parser succeeded on a small DEFLATE DOCX, refused a new source while its sibling was absent, and succeeded after restoration.
 Do not remove the parser for normal use.
 
+## Search local files with ripgrep
+
+Put ripgrep 15.2.0 on `PATH`.
+Run `omni --root LIBRARY rg -n 'PATTERN'` for the selected library, or `omni rg -n 'PATTERN' /absolute/library-a /absolute/library-b` for several libraries.
+Put Omni's `--root` before `rg` and pass ripgrep options and paths after it.
+The command runs ripgrep with absolute original paths, preserves its stdout and uses its exit codes.
+Use `omni --root LIBRARY rg --json 'PATTERN'` for ripgrep's native JSON Lines.
+
+Raw sources and ordinary Markdown are searchable.
+Omni supplies a temporary ignore file for Markdown pages with invalid or non-current front matter in the library's declared text tree.
+If this hides matches, a notice on stderr reports their count.
+Add `--no-ignore` or `-u` to include those pages.
+The view excludes Git and Omni runtime state and selects nested libraries only when named explicitly.
+Options that load external input or launch another command, including `--pre`, `--follow`, `--ignore-file`, and `-f`, return an error.
+Use plain `cat` or `sed -n '12,24p'` with the original path printed by ripgrep to read a file or line range.
+
 ## Exclude Library Paths From Search
 
 Set `"index_exclude": ["logs", "tools", "wiki/**/*.json"]` in the library's `omni-knowledge.json`.

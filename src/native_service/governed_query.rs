@@ -1126,18 +1126,37 @@ fn kernel_matches(
                         entry.score = hit.score.map(f64::from);
                     }
                     if entry.evidence.len() < 8 {
-                        let locator = match hit.locator {
-                            knowledge_retrieval::Locator::Text { start, end, .. } => {
-                                lines(row, start, end)?
+                        let body = if method == wire::SearchMethod::Bm25 {
+                            published_bm25_passage(row, &hit.locator, keyword)?
+                        } else {
+                            None
+                        };
+                        let (locator, snippet, kind) = match body {
+                            Some((locator, snippet)) => {
+                                let kind = if snippet.is_empty() {
+                                    wire::EvidenceKind::MetadataObservation
+                                } else {
+                                    wire::EvidenceKind::VerifiedMatch
+                                };
+                                (locator, snippet, kind)
                             }
-                            _ => wire::Locator::Unlocated,
+                            None => (
+                                match hit.locator {
+                                    knowledge_retrieval::Locator::Text { start, end, .. } => {
+                                        lines(row, start, end)?
+                                    }
+                                    _ => wire::Locator::Unlocated,
+                                },
+                                hit.snippet.chars().take(500).collect(),
+                                wire::EvidenceKind::VerifiedMatch,
+                            ),
                         };
                         entry.evidence.push(wire::Evidence {
                             method,
                             keyword: Some(keyword.clone()),
                             locator,
-                            snippet: hit.snippet.chars().take(500).collect(),
-                            kind: wire::EvidenceKind::VerifiedMatch,
+                            snippet,
+                            kind,
                             source_digest: Some(row.digest.clone()),
                             representation_digest: Some(row.digest.clone()),
                             processor_id: None,
@@ -1157,6 +1176,58 @@ fn kernel_matches(
     scratch.close()?;
     work.rejoin(&job.claim, job.key())?;
     result
+}
+
+/// Use an admitted body line for a Markdown hit, keeping title and header matches unlocated.
+fn published_bm25_passage(
+    row: &Candidate,
+    locator: &knowledge_retrieval::Locator,
+    keyword: &str,
+) -> Result<Option<(wire::Locator, String)>> {
+    use super::bm25_excerpt::{WINDOW, body_offset, complete_lines, passage};
+    let Some(text) = row
+        .body
+        .as_deref()
+        .filter(|_| row.path.as_str().ends_with(".md"))
+    else {
+        return Ok(None);
+    };
+    let Some(body) = body_offset(text) else {
+        return Ok(Some((wire::Locator::Unlocated, String::new())));
+    };
+    if body == 0 {
+        return Ok(None);
+    }
+    let wanted = knowledge_retrieval::lexical_terms("unicode", keyword)?;
+    let select = |origin: usize, end: usize| -> Result<_> {
+        let Some(window) = text.get(origin..end) else {
+            return Ok(None);
+        };
+        passage(window, &wanted, "unicode")?
+            .map(|span| {
+                let coordinate = lines(
+                    row,
+                    (origin + span.start) as u64,
+                    (origin + span.end) as u64,
+                )?;
+                Ok((coordinate, window[span].to_owned()))
+            })
+            .transpose()
+    };
+    if let knowledge_retrieval::Locator::Text { start, end, .. } = locator
+        && let Some(excerpt) = select((*start as usize).max(body), *end as usize)?
+    {
+        return Ok(Some(excerpt));
+    }
+    let end = text.floor_char_boundary((body + WINDOW as usize).min(text.len()));
+    let end = if end < text.len() {
+        body + complete_lines(&text[body..end]).len()
+    } else {
+        end
+    };
+    Ok(Some(
+        select(body, end)?.unwrap_or((wire::Locator::Unlocated, String::new())),
+    ))
 }
 
 /// Select the native search mode with the same case semantics as the ordinary Query scanner.

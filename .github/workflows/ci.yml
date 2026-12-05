@@ -52,6 +52,10 @@ jobs:
           cargo --version
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y ffmpeg
+      - name: Provision the pinned ripgrep
+        run: |
+          cargo install ripgrep --version '=15.2.0' --locked --features pcre2 --root "$RUNNER_TEMP/omni-rg"
+          echo "$RUNNER_TEMP/omni-rg/bin" >> "$GITHUB_PATH"
       - name: Admit the gate instrument
         run: python3 scripts/gate.py self-test
       - name: Admit the nested bundle lifecycle instrument
@@ -116,6 +120,10 @@ jobs:
           rustc --version
           cargo --version
           brew list ffmpeg >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install ffmpeg
+      - name: Provision the pinned ripgrep
+        run: |
+          cargo install ripgrep --version '=15.2.0' --locked --features pcre2 --root "$RUNNER_TEMP/omni-rg"
+          echo "$RUNNER_TEMP/omni-rg/bin" >> "$GITHUB_PATH"
       - name: Admit the gate instrument
         run: python3 scripts/gate.py self-test
       - name: Build and install the real processing test sibling

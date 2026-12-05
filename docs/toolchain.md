@@ -10,6 +10,9 @@ Before adopting a dependency, identify its owner, purpose, license, and maintena
 
 ## Checks And Packaging
 
+Put ripgrep 15.2.0 with PCRE2 support on `PATH` for the local `omni rg` process tests.
+The headless CI jobs provision this exact version with locked Cargo installation.
+
 Before a root Cargo build, choose a private build dictionary cache and seed the exact retained IPADIC archive:
 
 ```sh

@@ -75,6 +75,7 @@ pub(crate) mod gui_assets;
     reason = "The retained legacy lexical builder is retired; only metadata/vector compatibility adapters remain production callers."
 )]
 mod legacy_search;
+pub mod local_rg;
 pub mod mcp;
 mod mcp_capture;
 pub mod mcp_native;
@@ -3286,6 +3287,7 @@ pub mod native_service {
     mod activation;
     #[cfg(test)]
     mod activation_tests;
+    mod bm25_excerpt;
     #[cfg(test)]
     mod derived_publication_tests;
     #[cfg(test)]

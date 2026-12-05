@@ -127,6 +127,74 @@ impl Fixture {
     }
 }
 
+/// Display BM25 scores in descending order even when equally ranked shards have different scores.
+#[test]
+fn cli_bm25_orders_retained_files_by_displayed_score() {
+    let fixture = Fixture::new();
+    for index in 0..72 {
+        let body = match index {
+            0..52 => "rankingwitness filler filler filler\n",
+            70.. => "rankingwitness rankingwitness rankingwitness\n",
+            _ => "unrelated filler filler filler\n",
+        };
+        fs::write(fixture.root.join(format!("pages/rank-{index:03}.md")), body).unwrap();
+    }
+    fixture.index(&fixture.root);
+
+    let response = fixture.search(&["rankingwitness", "--mode", "bm25", "--limit", "8"]);
+    let files = response["groups"][0]["files"].as_array().unwrap();
+    assert!(files.len() > 2, "{files:?}");
+    let scores: Vec<_> = files
+        .iter()
+        .map(|file| file["score"].as_f64().unwrap())
+        .collect();
+    assert!(scores.first() > scores.last(), "{scores:?}");
+    assert!(
+        scores.windows(2).all(|pair| pair[0] >= pair[1]),
+        "{scores:?}"
+    );
+    for (index, file) in files.iter().enumerate() {
+        assert_eq!(file["rank"].as_u64(), Some(index as u64 + 1));
+    }
+}
+
+/// Cite the matching Markdown body line and keep a front-matter-only match unlocated.
+#[test]
+fn cli_bm25_excerpts_never_use_markdown_frontmatter() {
+    let fixture = Fixture::new();
+    for (name, body) in [
+        (
+            "body-match",
+            "# Heading\nThe passage contains excerptwitness.\n",
+        ),
+        (
+            "header-match",
+            "# Another heading\nThe body has unrelated text.\n",
+        ),
+    ] {
+        fs::write(
+            fixture.root.join(format!("pages/{name}.md")),
+            format!("---\ntitle: excerptwitness YAML title\n---\n{body}"),
+        )
+        .unwrap();
+    }
+    fixture.index(&fixture.root);
+    let response = fixture.search(&["excerptwitness", "--mode", "bm25"]);
+    let files = response["groups"][0]["files"].as_array().unwrap();
+    let evidence = |name: &str| {
+        &files
+            .iter()
+            .find(|row| row["source"]["path"] == name)
+            .unwrap()["evidence"][0]
+    };
+    let body = evidence("pages/body-match.md");
+    assert_eq!(body["snippet"], "The passage contains excerptwitness.");
+    assert_eq!(body["locator"]["start_line"], 5);
+    let header = evidence("pages/header-match.md");
+    assert_eq!(header["snippet"], "");
+    assert_eq!(header["kind"], "metadata_observation");
+}
+
 /// Extract path data while checking every group/file remains labelled with its actual library.
 fn paths(search: &Value, id: &str) -> BTreeSet<String> {
     let group = search["groups"]

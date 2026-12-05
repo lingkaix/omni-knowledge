@@ -367,6 +367,7 @@ impl NativeQueryHost {
             })();
             return match result {
                 Ok(mut view) => {
+                    order_bm25_delivery(&mut view.result);
                     let search = match view.checked() {
                         Ok(search) => search,
                         Err(error) => {
@@ -581,6 +582,7 @@ impl NativeQueryHost {
                 transport,
             ))
         } else {
+            controller.order_bm25_delivery();
             match controller.encode_response(request.request_id.clone()) {
                 Ok(encoded) => deliver(&mut NativeQueryReply {
                     request_id: request.request_id.clone(),
@@ -935,6 +937,26 @@ fn run_refresh(
 trait SearchDelivery {
     /// Return the response only while its live scope and retained evidence remain current.
     fn search_result(&self) -> Result<&wire::SearchResult>;
+}
+
+/// Sort the retained BM25 hits by displayed score within each library and preserve original ties.
+/// Selection and fusion already ran with their own partition ranks.
+pub(crate) fn order_bm25_delivery(result: &mut wire::SearchResult) {
+    if result.applied.methods.as_slice() != [wire::SearchMethod::Bm25] {
+        return;
+    }
+    for group in &mut result.groups {
+        group.files.sort_unstable_by(|left, right| {
+            let left_score = left.score.map_or(0.0, |score| score.get());
+            let right_score = right.score.map_or(0.0, |score| score.get());
+            right_score
+                .total_cmp(&left_score)
+                .then_with(|| left.rank.get().cmp(&right.rank.get()))
+        });
+        for (index, file) in group.files.iter_mut().enumerate() {
+            file.rank = wire::PositiveInteger::new(index as u64 + 1).expect("bounded result rank");
+        }
+    }
 }
 impl SearchDelivery for NativeQueryController {
     fn search_result(&self) -> Result<&wire::SearchResult> {

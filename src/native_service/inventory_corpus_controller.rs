@@ -3474,6 +3474,12 @@ impl NativeQueryController {
         self.recheck()?;
         self.result.as_ref().context("actual search result absent")
     }
+    /// Order the retained BM25 result by displayed score before encoding and delivery.
+    pub(crate) fn order_bm25_delivery(&mut self) {
+        if let Some(result) = &mut self.result {
+            crate::mcp_native::order_bm25_delivery(result);
+        }
+    }
     /// Recheck winners and prepay both DTO copies and serialization before allocation.
     /// The returned carrier retains the existing loan through the transport's last consumer.
     pub fn encode_response(&mut self, request_id: wire::Id) -> Result<EncodedResponse> {
@@ -4283,7 +4289,7 @@ fn bm25_evidence(run: &NativeBm25Run, hit: &Hit, keyword: &str) -> Result<wire::
         .sources
         .get(&hit.key.id)
         .context("actual bm25 source")?;
-    let (locator, metadata) = match &hit.locator {
+    let range = match &hit.locator {
         knowledge_retrieval::Locator::Text {
             start,
             end,
@@ -4294,34 +4300,58 @@ fn bm25_evidence(run: &NativeBm25Run, hit: &Hit, keyword: &str) -> Result<wire::
                 .and_then(|text| text.split_once('@'))
                 .context("actual BM25 representation coordinate")?;
             let origin = origin.parse::<u64>()?;
-            (
-                representation_locator(
-                    &run.query,
-                    &run.claim,
-                    source,
-                    digest,
-                    origin
-                        .checked_add(*start)
-                        .context("BM25 coordinate overflow")?,
-                    origin
+            Some((
+                digest,
+                origin
+                    .checked_add(*start)
+                    .context("BM25 coordinate overflow")?
+                    ..origin
                         .checked_add(*end)
                         .context("BM25 coordinate overflow")?,
-                )?,
-                false,
-            )
+            ))
         }
-        _ => (wire::Locator::Unlocated, true),
+        _ => None,
+    };
+    let has_header = source
+        .part
+        .document
+        .metadata
+        .contains_key("frontmatter_page");
+    let evidence = if has_header {
+        markdown_bm25_passage(run, source, range.as_ref(), keyword)?
+            .map(|(range, snippet)| (source.part.representation_digest.as_str(), range, snippet))
+    } else {
+        range.map(|(digest, range)| (digest, range, hit.snippet.chars().take(500).collect()))
+    };
+    let (locator, snippet, kind) = match evidence {
+        Some((digest, range, snippet)) => (
+            representation_locator(
+                &run.query,
+                &run.claim,
+                source,
+                digest,
+                range.start,
+                range.end,
+            )?,
+            snippet,
+            wire::EvidenceKind::VerifiedMatch,
+        ),
+        None => (
+            wire::Locator::Unlocated,
+            if has_header {
+                String::new()
+            } else {
+                hit.snippet.chars().take(500).collect()
+            },
+            wire::EvidenceKind::MetadataObservation,
+        ),
     };
     Ok(wire::Evidence {
         method: wire::SearchMethod::Bm25,
         keyword: Some(keyword.to_owned()),
         locator,
-        snippet: hit.snippet.chars().take(500).collect(),
-        kind: if metadata {
-            wire::EvidenceKind::MetadataObservation
-        } else {
-            wire::EvidenceKind::VerifiedMatch
-        },
+        snippet,
+        kind,
         source_digest: wire::Digest::new(hit.digest.clone()).ok(),
         representation_digest: wire::Digest::new(source.part.representation_digest.clone()).ok(),
         processor_id: hit.processor.clone(),
@@ -4333,6 +4363,104 @@ fn bm25_evidence(run: &NativeBm25Run, hit: &Hit, keyword: &str) -> Result<wire::
             })
             .transpose()?,
     })
+}
+
+/// Select a matching line from the admitted Markdown body and retain its exact tape coordinate.
+fn markdown_bm25_passage(
+    run: &NativeBm25Run,
+    source: &NativeQuerySource,
+    scored: Option<&(&str, std::ops::Range<u64>)>,
+    keyword: &str,
+) -> Result<Option<(std::ops::Range<u64>, String)>> {
+    use crate::native_service::bm25_excerpt::{WINDOW, body_offset, complete_lines, passage};
+    let query = &run.query;
+    let claim = &run.claim;
+    let mut work = Work::split_claim(
+        claim,
+        query.key(),
+        Reservation {
+            memory_bytes: 384 * 1024,
+            temporary_bytes: 0,
+        },
+    )?;
+    let located = (|| {
+        let digest = source.part.representation_digest.as_str();
+        let base = source
+            .part
+            .tape_start
+            .checked_sub(source.part.representation_start)
+            .context("Markdown representation base underflow")?;
+        let part_end = source
+            .part
+            .representation_start
+            .checked_add(source.part.tape_length)
+            .context("Markdown representation end overflow")?;
+        let length = part_end.min(knowledge_storage::okf::MAX_YAML_BYTES as u64 + WINDOW);
+        let file = query.cause.libraries[source.library]
+            .reader
+            .physical
+            .open_verified_admitted("representations.data", || source.source().check(), &|n| {
+                query.cause.admit_io(claim, n)
+            })?;
+        query.cause.admit_io(claim, length)?;
+        let mut prefix = vec![0; length as usize];
+        file.read_exact_at(&mut prefix, base)?;
+        let prefix = match std::str::from_utf8(&prefix) {
+            Ok(text) => text,
+            Err(error) if error.error_len().is_none() && length < part_end => {
+                std::str::from_utf8(&prefix[..error.valid_up_to()])?
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let prefix = if length < part_end {
+            complete_lines(prefix)
+        } else {
+            prefix
+        };
+        let Some(body) = body_offset(prefix).filter(|offset| *offset > 0) else {
+            return Ok(None);
+        };
+        let language = source
+            .part
+            .document
+            .language
+            .as_deref()
+            .unwrap_or("unicode");
+        let wanted = knowledge_retrieval::lexical_terms(language, keyword)?;
+        let select = |text: &str, origin: u64| -> Result<_> {
+            Ok(passage(text, &wanted, language)?.map(|span| {
+                let start = origin + span.start as u64;
+                let end = origin + span.end as u64;
+                (start..end, text[span].to_owned())
+            }))
+        };
+        if let Some((scored_digest, range)) = scored {
+            let start = range.start.max(body as u64);
+            if start < range.end {
+                let bytes = range.end - start;
+                anyhow::ensure!(
+                    *scored_digest == digest && bytes <= WINDOW,
+                    "Markdown BM25 span"
+                );
+                let mut chunk = vec![0; bytes as usize];
+                query.cause.admit_io(claim, bytes)?;
+                file.read_exact_at(
+                    &mut chunk,
+                    base.checked_add(start)
+                        .context("Markdown tape offset overflow")?,
+                )?;
+                if let Some(excerpt) = select(std::str::from_utf8(&chunk)?, start)? {
+                    source.source().check()?;
+                    return Ok(Some(excerpt));
+                }
+            }
+        }
+        let excerpt = select(&prefix[body..], body as u64)?;
+        source.source().check()?;
+        Ok(excerpt)
+    })();
+    work.rejoin(claim, query.key())?;
+    located
 }
 fn metadata_evidence(
     annotations: &NativeQueryAnnotations,

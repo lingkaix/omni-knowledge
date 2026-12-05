@@ -66,6 +66,59 @@ impl PublishedPage {
     }
 }
 
+/// Evaluate front-matter validity and lifecycle for local ripgrep over a library's original files.
+/// Plain Markdown remains searchable. OpenKit concepts must conform to their local profile.
+pub fn local_rg_page_current(
+    library_id: Uuid,
+    path: &str,
+    content: &str,
+    schema: Option<&str>,
+    now: OffsetDateTime,
+    target_exists: impl FnMut(&str) -> bool,
+) -> bool {
+    if !content.starts_with("---\n") {
+        return !content.starts_with("---\r\n");
+    }
+    let (report, fields, _) = inspect(
+        library_id,
+        path,
+        content,
+        schema,
+        Check::Existing,
+        target_exists,
+    );
+    let Some(fields) = fields else {
+        return report.conformance == Conformance::Reserved;
+    };
+    let get = |key: &str| string(fields.get(key));
+    let governed = fields.contains_key("openkit_status") || get("schema_version") == Some(VERSION);
+    if governed && report.conformance == Conformance::Invalid {
+        return false;
+    }
+    let non_current = |value| {
+        matches!(
+            value,
+            Some(
+                "archived"
+                    | "deleted"
+                    | "deprecated"
+                    | "expired"
+                    | "invalid"
+                    | "stale"
+                    | "superseded"
+                    | "withdrawn"
+            )
+        )
+    };
+    !["openkit_status", "status", "freshness"]
+        .iter()
+        .any(|key| non_current(get(key)))
+        && report.fired_event != Some(true)
+        && get("stale_after")
+            .and_then(timestamp_value)
+            .is_none_or(|expiry| now < expiry)
+}
+
 /// Validate and project existing published bytes without imposing opt-in authoring requirements.
 /// An invalid or reserved page supplies no candidate or conflict directive.
 pub fn inspect_published_page(

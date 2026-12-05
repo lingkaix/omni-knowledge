@@ -67,6 +67,9 @@ Exact/regex occurrence enumeration uses deterministic source/location ordering; 
 For tied fused scores, use stable source logical path and source ID order.
 Do not compare raw BM25 scores across independent partitions/libraries; fuse declared rank lists with file deduplication.
 Independent libraries remain labelled groups rather than pretending they share one statistical corpus.
+After file selection, native Query delivery lists each library's retained BM25 hits in descending displayed-score order and keeps the selection order for ties.
+When a Markdown hit includes front matter, BM25 cites a matching body passage from the scored window or the bounded body preview.
+If those ranges have no matching body passage, the hit carries an unlocated metadata observation.
 
 Results carry source/library identity, path/title/tags, bounded snippets, method evidence, model/processor identities, and available original/representation locators.
 Direct Markdown lines include frontmatter; extracted lines never masquerade as original binary byte offsets.
