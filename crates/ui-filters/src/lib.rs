@@ -52,7 +52,7 @@ pub fn field_filter(
     let Some(fields) = projection else {
         return Err(Error::NotLanded);
     };
-    if value.is_empty() || !fields.iter().any(|name| *name == field) {
+    if value.is_empty() || !fields.contains(&field) {
         return Err(Error::Invalid);
     }
     owner.query_field(field, value)
