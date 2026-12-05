@@ -650,6 +650,27 @@ pub struct FileHit {
     /// Classification for an explicitly included source outside the governed notebook.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub governance: Option<HitGovernance>,
+    /// Logical page ID in a governed notebook.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_id: Option<RelativePath>,
+    /// Verified local History publication that contains the governed page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notebook_revision: Option<Id>,
+    /// SHA-256 of the exact published page bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_digest: Option<Digest>,
+    /// SHA-256 of the representation searched for the governed hit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub representation_digest: Option<Digest>,
+    /// Authored evidence references admitted with the governed page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_refs: Option<Vec<String>>,
+    /// Readable logical page IDs that name this page as a predecessor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<Vec<String>>,
+    /// Whether the governed page's periodic audit date has been reached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_review: Option<bool>,
     /// One-based file rank.
     pub rank: PositiveInteger,
     /// Finite fused score, if present.

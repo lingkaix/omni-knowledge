@@ -62,6 +62,23 @@ impl PublishedDelivery {
                 self.history
                     .check_published_path(hit.source.path.as_str(), &scope)?;
             }
+            if let Some(page_id) = &hit.page_id {
+                let suffix = format!("{}.md", page_id.as_str());
+                let root = hit
+                    .source
+                    .path
+                    .as_str()
+                    .strip_suffix(&suffix)
+                    .ok_or_else(|| refused_error(wire::ErrorCode::Internal))?;
+                for successor in hit.superseded_by.iter().flatten() {
+                    let path = wire::RelativePath::new(format!("{root}{successor}.md"))
+                        .map_err(|_| refused_error(wire::ErrorCode::InvalidRequest))?;
+                    self.permit
+                        .check_path(&hit.source.library_id, &path)
+                        .map_err(refused_error)?;
+                    self.history.check_published_path(path.as_str(), &scope)?;
+                }
+            }
         }
         Ok(&self.result)
     }
@@ -214,6 +231,14 @@ impl Drop for PublishedJob {
     }
 }
 
+/// Extra facts owned by the same admitted notebook projection as this candidate's bytes.
+struct PageEvidence {
+    id: wire::RelativePath,
+    source_refs: Vec<String>,
+    superseded_by: Vec<String>,
+    stale_review: Option<bool>,
+}
+
 /// One candidate's exact text and public source metadata, after access and eligibility checks.
 struct Candidate {
     path: wire::RelativePath,
@@ -224,6 +249,7 @@ struct Candidate {
     digest: wire::Digest,
     size: u64,
     ungoverned: bool,
+    notebook: Option<PageEvidence>,
 }
 
 impl Candidate {
@@ -564,32 +590,64 @@ fn project(
         .accepted_snapshot(&scope)?
         .ok_or_else(|| refused_error(wire::ErrorCode::Offline))?;
     let revision = wire::Id::new(snapshot.revision().as_str())?;
+    let now = time::OffsetDateTime::now_utc();
     let view = refresh_pages(
         &snapshot,
         permit,
         library,
         &scope,
         &mut spend,
-        time::OffsetDateTime::now_utc(),
+        now,
         Some(request),
         None,
     )?;
-    let mut eligible = view
+    let text_root = snapshot.text_root();
+    let prefix = format!("{text_root}/");
+    let logical_ids: Vec<Option<wire::RelativePath>> = view
         .pages
-        .into_iter()
-        .map(|(path, row)| {
-            Ok(Candidate {
-                path: wire::RelativePath::new(path)?,
-                title: row.facts.title,
-                description: row.facts.description,
-                tags: row.facts.tags,
-                digest: row.digest,
-                size: row.content.len() as u64,
-                body: Some(row.content),
-                ungoverned: false,
-            })
+        .iter()
+        .map(|(path, _)| {
+            path.strip_prefix(&prefix)
+                .and_then(|id| id.strip_suffix(".md"))
+                .and_then(|id| wire::RelativePath::new(id).ok())
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect();
+    let mut eligible = Vec::new();
+    for (index, (path, row)) in view.pages.into_iter().enumerate() {
+        let source_refs = row.facts.source_refs.clone();
+        let stale_review = row.facts.review_by.map(|review| now >= review);
+        let superseded_by = view
+            .superseded_by
+            .get(&path)
+            .into_iter()
+            .flatten()
+            .filter_map(|source| logical_ids.get(*source))
+            .flatten()
+            .map(|id| id.as_str().to_owned())
+            .collect();
+        let notebook = logical_ids
+            .get(index)
+            .cloned()
+            .flatten()
+            .map(|id| PageEvidence {
+                id,
+                source_refs,
+                superseded_by,
+                stale_review,
+            });
+        eligible.push(Ok(Candidate {
+            path: wire::RelativePath::new(path)?,
+            title: row.facts.title,
+            description: row.facts.description,
+            tags: row.facts.tags,
+            digest: row.digest,
+            size: row.content.len() as u64,
+            body: Some(row.content),
+            ungoverned: false,
+            notebook,
+        }));
+    }
+    let mut eligible = eligible.into_iter().collect::<Result<Vec<_>>>()?;
     let mut raw = Vec::new();
     if request.include_sources {
         for bucket in ["raw", "sources"] {
@@ -1178,6 +1236,7 @@ fn add_bucket(
             digest: wire::Digest::new(source.version().as_str())?,
             size,
             ungoverned: true,
+            notebook: None,
         });
         sources.push(source);
     }
@@ -1284,11 +1343,19 @@ fn rank(
             .iter()
             .filter(|item| !matches!(item.locator, wire::Locator::Unlocated))
             .count();
+        let notebook = row.notebook.as_ref();
         files.push(wire::FileHit {
             source: row.source(library)?,
             governance: row
                 .ungoverned
                 .then_some(wire::HitGovernance::UngovernedSource),
+            page_id: notebook.map(|page| page.id.clone()),
+            notebook_revision: notebook.and(revision.clone()),
+            content_digest: notebook.map(|_| row.digest.clone()),
+            representation_digest: notebook.map(|_| row.digest.clone()),
+            source_refs: notebook.map(|page| page.source_refs.clone()),
+            superseded_by: notebook.map(|page| page.superseded_by.clone()),
+            stale_review: notebook.and_then(|page| page.stale_review),
             rank: wire::PositiveInteger::new(index as u64 + 1)?,
             score: found.score.map(wire::FiniteNumber::new).transpose()?,
             retained_evidence_count: wire::U64::new(found.evidence.len() as u64),

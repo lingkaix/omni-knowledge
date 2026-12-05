@@ -465,6 +465,44 @@ fn governed_cli_and_stdio_use_the_same_accepted_snapshot() {
     );
 }
 
+/// Prove the governed hit contract carries exact page evidence without widening source access.
+#[test]
+fn governed_hits_carry_page_evidence() {
+    let f = Fixture::new();
+    let term = "evidencemetadataopal";
+    let predecessor = f.page(term, json!({"review_by":"2000-01-01T00:00:00Z"}));
+    let successor = f.page(term, json!({"supersedes":["predecessor"]}));
+    f.publish(&[
+        (SCHEMA_PATH, SCHEMA),
+        ("pages/predecessor.md", &predecessor),
+        ("pages/successor.md", &successor),
+    ]);
+    let search = f.cli(term, &["--limit", "10"]);
+    let files = search["groups"][0]["files"].as_array().unwrap();
+    assert_eq!(files.len(), 2, "{search}");
+    let revision = &search["groups"][0]["generation_id"];
+    for hit in files {
+        assert_eq!(hit["notebook_revision"], *revision);
+        assert_eq!(hit["content_digest"], hit["source"]["digest"]);
+        assert_eq!(hit["representation_digest"], hit["source"]["digest"]);
+        assert_eq!(hit["source_refs"], json!([]));
+    }
+    let hit = |path: &str| {
+        files
+            .iter()
+            .find(|hit| hit["source"]["path"] == path)
+            .unwrap()
+    };
+    let predecessor = hit("pages/predecessor.md");
+    assert_eq!(predecessor["page_id"], "predecessor");
+    assert_eq!(predecessor["superseded_by"], json!(["successor"]));
+    assert_eq!(predecessor["stale_review"], true);
+    let successor = hit("pages/successor.md");
+    assert_eq!(successor["page_id"], "successor");
+    assert_eq!(successor["superseded_by"], json!([]));
+    assert!(successor.get("stale_review").is_none());
+}
+
 /// A version-specific unresolved subject matches the accepted bytes even when the directive is hidden.
 #[test]
 fn pinned_observation_releases_a_changed_published_target() {

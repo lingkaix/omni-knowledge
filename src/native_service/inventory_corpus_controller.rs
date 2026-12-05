@@ -3746,6 +3746,13 @@ impl NativeQueryController {
             let rank = (index as u64) + 1;
             group_files.push(wire::FileHit {
                 governance: None,
+                page_id: None,
+                notebook_revision: None,
+                content_digest: None,
+                representation_digest: None,
+                source_refs: None,
+                superseded_by: None,
+                stale_review: None,
                 source: wire_source(library_id.clone(), &file.annotations)?,
                 rank: wire::PositiveInteger::new(rank).map_err(|_| anyhow::anyhow!("file rank"))?,
                 score: file
