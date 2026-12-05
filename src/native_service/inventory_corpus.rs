@@ -526,12 +526,20 @@ impl NativeCorpusDraft {
             .and_then(|name| name.to_str())
             .context("native index generation name")?
             .to_owned();
-        let files = usize::try_from(self.coverage.observations - self.coverage.tombstones)?;
+        let files = usize::try_from(
+            self.coverage
+                .observations
+                .checked_sub(self.coverage.tombstones)
+                .context("index tombstones exceed inventory observations")?,
+        )?;
+        let metadata_only = files
+            .checked_sub(self.extracted)
+            .context("index extractions exceed live inventory observations")?;
         Ok(crate::IndexReport {
             files,
             excluded: self.coverage.excluded,
             extracted: self.extracted,
-            metadata_only: files - self.extracted,
+            metadata_only,
             vectors: 0,
             reused: 0,
             warnings: self.index_warnings(),

@@ -757,13 +757,7 @@ pub fn open_index_metadata(
         work(crate::native_service::NativeTupleRead::requirement())?,
     ) {
         Ok(tuple) => tuple,
-        Err(error)
-            if error.chain().any(|cause| {
-                cause
-                    .downcast_ref::<io::Error>()
-                    .is_some_and(|error| error.kind() == io::ErrorKind::NotFound)
-            }) =>
-        {
+        Err(error) if crate::native_service::NativeTupleRead::selection_missing(&error) => {
             return Ok(None);
         }
         Err(error) => return Err(error),
@@ -776,6 +770,14 @@ pub fn open_index_metadata(
         return Ok(None);
     }
     Ok(Some(tuple))
+}
+
+/// Reads status from the same index selection used by local and legacy MCP list operations.
+pub fn index_status(library: &KnowledgeBase) -> Result<serde_json::Value> {
+    match open_index_metadata(library)? {
+        Some(index) => index.index_status(library),
+        None => library.status(),
+    }
 }
 
 /// Opens the same selected-root owner for direct index and reader refresh.

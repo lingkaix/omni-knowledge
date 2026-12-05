@@ -1,5 +1,5 @@
 //! Stdio Model Context Protocol tools for local agent-driven file management and retrieval.
-use crate::mcp_native::{NativeQueryHost, legacy_request};
+use crate::mcp_native::{NativeQueryHost, index_status, legacy_request, open_index_metadata};
 use crate::{IndexOptions, KnowledgeBase, extract};
 use anyhow::{Context, Result, bail};
 use knowledge_daemon::{StdioTool, stdio_tools};
@@ -287,13 +287,23 @@ fn call(name: &str, arguments: &Value, default_root: &Path) -> Result<Value> {
             force: arguments["force"].as_bool().unwrap_or(false),
         })?)
         .map_err(Into::into),
-        "list" => Ok(Value::Array(
-            kb.list()?
-                .iter()
-                .map(crate::FileRecord::metadata_summary)
-                .collect(),
-        )),
-        "status" => kb.status(),
+        "list" => {
+            let rows = if let Some(index) = open_index_metadata(&kb)? {
+                let mut rows = Vec::new();
+                index.visit_indexed_files(|row| {
+                    rows.push(row);
+                    Ok(())
+                })?;
+                rows
+            } else {
+                kb.list()?
+                    .iter()
+                    .map(crate::FileRecord::metadata_summary)
+                    .collect()
+            };
+            Ok(Value::Array(rows))
+        }
+        "status" => index_status(&kb),
         "read" => {
             let path = arguments["path"].as_str().context("source path missing")?;
             let mut extracted = extract::extract(&kb.resolve(path)?, crate::MAX_TEXT_BYTES)?;

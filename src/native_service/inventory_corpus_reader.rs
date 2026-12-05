@@ -69,6 +69,27 @@ fn open(directory: &File, name: &str, directory_only: bool) -> Result<File> {
         rustix::fs::Mode::empty(),
     )?))
 }
+/// Distinguishes an unpublished native index from a broken selected generation.
+#[derive(Debug)]
+struct MissingSelection;
+
+impl std::fmt::Display for MissingSelection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no selected native index")
+    }
+}
+
+/// Opens a selector entry and identifies absence at that boundary only.
+fn open_selection_entry(directory: &File, name: &str, directory_only: bool) -> Result<File> {
+    open(directory, name, directory_only).map_err(|error| {
+        if error.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOENT) {
+            error.context(MissingSelection)
+        } else {
+            error
+        }
+    })
+}
+
 fn same(a: &File, b: &File) -> Result<bool> {
     let a = a.metadata()?;
     let b = b.metadata()?;
@@ -483,6 +504,11 @@ impl NativeTupleRead {
         self.check()?;
         Ok(&self.physical.pointer.stage)
     }
+    /// Reports an absent selection. Failures opening a selected generation remain errors.
+    pub(crate) fn selection_missing(error: &anyhow::Error) -> bool {
+        error.is::<MissingSelection>()
+    }
+
     /// Reads the publication clock from the pinned header.
     pub(crate) fn indexed_at(&self) -> Result<u64> {
         self.check()?;
@@ -527,7 +553,7 @@ impl NativeTupleRead {
         if let Some(source) = pending {
             self.visit_indexed_file(source, &mut visit)?;
         }
-        Ok(())
+        self.check()
     }
 
     /// Projects the retained CLI metadata fields without reopening an original or its body.
@@ -538,9 +564,12 @@ impl NativeTupleRead {
     ) -> Result<()> {
         let document = source.document;
         let path = wire::RelativePath::new(document.locator.context("indexed source path")?)?;
-        self.permit
-            .check_path(&self.physical.library, &path)
-            .map_err(refused_error)?;
+        match self.permit.check_path(&self.physical.library, &path) {
+            Ok(()) => {}
+            // An excluded row is omitted. A revoked permit still stops the scan.
+            Err(wire::ErrorCode::NotExposed) => return self.check(),
+            Err(code) => return Err(refused_error(code)),
+        }
         let metadata = document.metadata;
         let tags = metadata
             .get("frontmatter_tags")
@@ -748,7 +777,7 @@ impl NativeLibraryService {
         let namespace_name = selection::namespace_name(self.library.as_str(), original_root);
         #[cfg(test)]
         TEST_INPUT_OPENS.set(TEST_INPUT_OPENS.get() + 1);
-        let namespace = open(&parent, &namespace_name, true)?;
+        let namespace = open_selection_entry(&parent, &namespace_name, true)?;
         let namespace_meta = namespace.metadata()?;
         let namespace_identity = (namespace_meta.dev(), namespace_meta.ino());
         let writer = open(&namespace, "WRITER", false)?;
@@ -768,7 +797,7 @@ impl NativeLibraryService {
                 Err(e) => return Err(e.into()),
             }
         }
-        let pointer_file = open(&namespace, "CURRENT", false)?;
+        let pointer_file = open_selection_entry(&namespace, "CURRENT", false)?;
         let pointer_version = stamp(&pointer_file)?;
         let bytes = read_small(&pointer_file, &check, &admit)?;
         let pointer: selection::Pointer = serde_json::from_slice(&bytes)?;

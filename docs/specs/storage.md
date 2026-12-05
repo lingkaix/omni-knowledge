@@ -67,8 +67,9 @@ Reserved paths include `omni-knowledge.json`, `.omni`, `.git`, `journal` and its
 The protected Markdown pages include `index.md` and `log.md` in the declared root.
 This setting determines corpus membership. Direct file operations still follow the existing exposure and ownership policy.
 Changing the rules or the text root of a filtered corpus gives it a new identity.
-Foreground native search refreshes that corpus before retrieval.
-The compatibility index needs an explicit `omni index` after the setting changes.
+Foreground search refreshes the native generation for an ordinary local library before retrieval.
+`omni index` explicitly rebuilds the native lexical generation.
+`omni init`, `omni add`, `omni index --embeddings`, and the legacy `serve-mcp` index tool build or rebuild the compatibility index.
 The local index report counts pruned entry roots in `excluded`. Each pruned directory counts once.
 Public query results do not disclose this count.
 
@@ -86,6 +87,8 @@ For a matched direct-text source, Omni indexes the prefix up to the last complet
 Zero retains only metadata.
 The original remains in the inventory with its path, size, and full verified digest.
 Tantivy BM25 and grep search the retained representation, and a shortened representation reports partial coverage.
+Query counts capped representations with partial text in `pending_extraction`.
+The same policy retains the same prefix on a subsequent index run.
 Opaque formats detected by the parser keep their independent input and decoded-text limits.
 This policy controls local originals and leaves the accepted governed publication's page semantics intact.
 Changing the policy invalidates the native search generation even when the original files are unchanged.

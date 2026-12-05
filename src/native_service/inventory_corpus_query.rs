@@ -751,7 +751,13 @@ impl NativeTupleQuery {
                     }
                     let page = retained.as_ref().expect("actual decoder page");
                     if page.issue() == Some(&knowledge_storage::Error::Budget) {
-                        return Err(QueryBudgetExhausted::Bytes.into());
+                        bail!(
+                            if page.read_bytes() >= budget.max_bytes.min(remaining.bytes) {
+                                QueryBudgetExhausted::Bytes
+                            } else {
+                                QueryBudgetExhausted::Other
+                            }
+                        );
                     }
                     if !page.complete() && page.next_offset() == offset {
                         return Err(QueryBudgetExhausted::Other.into());

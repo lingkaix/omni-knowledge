@@ -509,10 +509,13 @@ impl NativeLibraryService {
                         + replay.event_cursors.len()) as u64,
             );
             anyhow::ensure!(Instant::now() < deadline, knowledge_storage::Error::Budget);
-            anyhow::ensure!(
-                replay.issue != Some(knowledge_storage::Error::Budget),
-                job::QueryBudgetExhausted::Bytes
-            );
+            if replay.issue == Some(knowledge_storage::Error::Budget) {
+                bail!(if replay.read_bytes >= remaining.max_bytes {
+                    job::QueryBudgetExhausted::Bytes
+                } else {
+                    job::QueryBudgetExhausted::Other
+                });
+            }
             anyhow::ensure!(
                 replay.issue.is_none(),
                 "query inventory evidence requires recovery"

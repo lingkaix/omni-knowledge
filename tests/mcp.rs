@@ -112,6 +112,7 @@ fn discovery_is_compact_and_read_limits_output_instead_of_source() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
+    assert_eq!(responses[0]["result"]["isError"], false, "{}", responses[0]);
     let list: Value = serde_json::from_str(
         responses[0]["result"]["content"][0]["text"]
             .as_str()

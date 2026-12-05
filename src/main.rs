@@ -490,7 +490,9 @@ fn run(arguments: &Arguments) -> Result<()> {
         }
         Operation::List => {
             if let Some(index) = omni_knowledge::mcp_native::open_index_metadata(&kb)? {
-                return print_index_list(&index, arguments.json);
+                return write_index_list(std::io::stdout().lock(), arguments.json, |visit| {
+                    index.visit_indexed_files(visit)
+                });
             }
             print(
                 &kb.list()?
@@ -500,13 +502,10 @@ fn run(arguments: &Arguments) -> Result<()> {
                 arguments.json,
             )
         }
-        Operation::Status => {
-            let status = match omni_knowledge::mcp_native::open_index_metadata(&kb)? {
-                Some(index) => index.index_status(&kb)?,
-                None => kb.status()?,
-            };
-            print(&status, arguments.json)
-        }
+        Operation::Status => print(
+            &omni_knowledge::mcp_native::index_status(&kb)?,
+            arguments.json,
+        ),
         Operation::Metadata {
             path,
             tags,
@@ -642,15 +641,15 @@ fn publication_command(operation: &Operation) -> Result<omni_knowledge::publicat
     })
 }
 
-/// Writes the local index list one source at a time under its tuple reader lease.
-fn print_index_list(
-    index: &omni_knowledge::native_service::NativeTupleRead,
+/// Writes one JSON row at a time and closes the array before returning a scan refusal.
+fn write_index_list(
+    mut output: impl Write,
     compact: bool,
+    scan: impl FnOnce(&mut dyn FnMut(serde_json::Value) -> Result<()>) -> Result<()>,
 ) -> Result<()> {
-    let mut output = std::io::stdout().lock();
     output.write_all(b"[")?;
     let mut first = true;
-    index.visit_indexed_files(|row| {
+    let result = scan(&mut |row| {
         if !first {
             output.write_all(b",")?;
         }
@@ -662,13 +661,13 @@ fn print_index_list(
             serde_json::to_writer_pretty(&mut output, &row)?;
         }
         Ok(())
-    })?;
+    });
     if !compact && !first {
         output.write_all(b"\n")?;
     }
     output.write_all(b"]\n")?;
     output.flush()?;
-    Ok(())
+    result
 }
 
 /// Prints serializable values as structured JSON or readable indented JSON.
@@ -691,4 +690,28 @@ fn write_new(path: &Path, text: &str) -> Result<()> {
     file.write_all(text.as_bytes())?;
     file.sync_all()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod index_list_tests {
+    use super::*;
+
+    /// A refusal after the first row stays an error and leaves a valid JSON array.
+    #[test]
+    fn closes_json_on_late_scan_refusal() {
+        for compact in [true, false] {
+            let row = serde_json::json!({"path": "raw/visible.md"});
+            let mut output = Vec::new();
+            let error = write_index_list(&mut output, compact, |visit| {
+                visit(row.clone())?;
+                bail!("index selection changed")
+            })
+            .unwrap_err();
+            assert_eq!(error.to_string(), "index selection changed");
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&output).unwrap(),
+                serde_json::json!([row])
+            );
+        }
+    }
 }

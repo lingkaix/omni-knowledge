@@ -187,6 +187,7 @@ See the [rule push and health contract](docs/specs/search.md#governed-rule-push-
 
 - Automatic foreground refresh is bounded to 1,000 sources, 2 GiB of original input, and 512 MiB of working memory per invocation.
 Explicit local lexical indexing streams the inventory and bounded text shards under the same working-memory ceiling.
+It has a 600-second deadline across reconciliation and native publication.
 Query has a separate 2 GiB aggregate read budget.
 Text extraction uses an independent 8 MiB input and decoded-text limit.
 The index report includes a bounded summary of extraction warnings, and canonical search carries source coverage.

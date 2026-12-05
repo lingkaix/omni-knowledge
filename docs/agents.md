@@ -46,6 +46,8 @@ See [direct stdio operations](specs/service.md#direct-stdio-knowledge-and-skills
 6. Write synthesis with source links and update navigation and history.
 
 The `list` tool returns compact metadata without document bodies.
+The legacy `list` and `status` tools use the same published index selection as their CLI commands.
+If a CLI list stops during the scan, it closes the JSON array of rows already emitted and returns a nonzero exit status.
 The retained MCP `read` operation uses the indexed source projection, so it requires an included source.
 Use an authorized direct file read for an original outside the corpus.
 The `read` tool uses the normal 8 MiB extraction ceiling and bounds returned text to 128 KiB on a valid UTF-8 boundary.

@@ -4,8 +4,9 @@ use knowledge_core::admission::{Account, Scheduling};
 use omni_knowledge::{CONFIG_FILE, IndexOptions, KnowledgeBase};
 use serde_json::{Value, json};
 use std::fs::{self, File};
+use std::io::Write;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 const MIB: u64 = 1024 * 1024;
 
@@ -24,6 +25,44 @@ fn cli(directory: &Path, args: &[&str]) -> Value {
         String::from_utf8_lossy(&output.stderr)
     );
     serde_json::from_slice(&output.stdout).unwrap()
+}
+
+/// Reads both legacy MCP metadata tools from the CLI fixture's published index.
+fn mcp_metadata(directory: &Path) -> Vec<Value> {
+    let mut process = Command::new(env!("CARGO_BIN_EXE_omni"))
+        .arg("--root")
+        .arg(directory.join("library"))
+        .arg("serve-mcp")
+        .env("OMNI_CACHE_DIR", directory.join("cache"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = process.stdin.take().unwrap();
+    for (id, name) in [(1, "list"), (2, "status")] {
+        let request = json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": name, "arguments": {}}
+        });
+        writeln!(input, "{request}").unwrap();
+    }
+    drop(input);
+    let output = process.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let reply: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(reply["result"]["isError"], false, "{reply}");
+            serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        })
+        .collect()
 }
 
 /// Returns whether native search found the exact path, including for metadata-only searches.
@@ -79,6 +118,9 @@ fn capped_text_remains_listed_and_searchable_by_path() {
     assert_eq!(row["size"], original.len());
     assert_eq!(row["extracted_bytes"], prefix.len());
     assert_eq!(row["status"], "partial");
+    let status = cli(directory.path(), &["status"]);
+    assert_eq!(status["files"], index[0]["report"]["files"]);
+    assert_eq!(mcp_metadata(directory.path()), [listed, status]);
     for mode in ["bm25", "grep"] {
         assert!(finds(directory.path(), mode, "prefixcapprobe", relative));
         assert!(!finds(directory.path(), mode, "tailcapprobe", relative));
