@@ -98,8 +98,7 @@ fn run(
         &scope,
         &mut InputSpend::default(),
         now,
-        None,
-        None,
+        RefreshSelection::default(),
     )?;
     let payload = match operation {
         GovernedOperation::Refresh => return Ok(()),

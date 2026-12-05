@@ -95,6 +95,7 @@ impl Fixture {
     /// Run the real CLI in its own process with only the fixture's native data roots.
     fn output(&self, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_omni"))
+            .env_remove("OMNI_NATIVE_TRACE")
             .env("HOME", &self.process_home)
             .env("XDG_CACHE_HOME", &self.cache)
             .env("TMPDIR", &self.temporary)

@@ -428,6 +428,12 @@ struct PublishedProjection {
     reference_paths: BTreeSet<String>,
 }
 
+#[derive(Default)]
+struct RefreshSelection<'a> {
+    search: Option<&'a wire::SearchRequest>,
+    current_visible: Option<&'a BTreeSet<String>>,
+}
+
 /// Refresh the governed corpus after current access, validation and conflict holds are known.
 /// Search, rule push and maintenance use this same accepted-snapshot projection.
 fn refresh_pages(
@@ -437,8 +443,7 @@ fn refresh_pages(
     scope: &Scope<'_>,
     spend: &mut InputSpend,
     now: time::OffsetDateTime,
-    search: Option<&wire::SearchRequest>,
-    current_visible: Option<&BTreeSet<String>>,
+    selection: RefreshSelection<'_>,
 ) -> Result<PublishedProjection> {
     permit.check_library(library).map_err(refused_error)?;
     permit
@@ -495,9 +500,15 @@ fn refresh_pages(
         }
         let digest = wire::Digest::new(hex::encode(Sha256::digest(content.as_bytes())))?;
         conforming.insert(path.clone(), digest.clone());
-        let eligible = facts.eligible(now, search.is_some_and(|request| request.include_inactive))
-            && search.is_none_or(|request| tags_match(request, &facts.tags));
-        let conflict = search.is_none() && facts.unresolved_conflict(now);
+        let eligible = facts.eligible(
+            now,
+            selection
+                .search
+                .is_some_and(|request| request.include_inactive),
+        ) && selection
+            .search
+            .is_none_or(|request| tags_match(request, &facts.tags));
+        let conflict = selection.search.is_none() && facts.unresolved_conflict(now);
         if eligible || conflict {
             rows.push((
                 path.clone(),
@@ -520,7 +531,7 @@ fn refresh_pages(
         }
     }
     let mut reference_pages = conforming.clone();
-    if let Some(visible) = current_visible {
+    if let Some(visible) = selection.current_visible {
         reference_pages.retain(|path, _| visible.contains(path));
     }
     let mut resolver = ReferenceResolver {
@@ -598,8 +609,10 @@ fn project(
         &scope,
         &mut spend,
         now,
-        Some(request),
-        None,
+        RefreshSelection {
+            search: Some(request),
+            current_visible: None,
+        },
     )?;
     let text_root = snapshot.text_root();
     let prefix = format!("{text_root}/");
@@ -689,8 +702,7 @@ pub(crate) fn editable_body(
         scope,
         &mut spend,
         time::OffsetDateTime::now_utc(),
-        None,
-        None,
+        RefreshSelection::default(),
     )?;
     Ok(view
         .pages
@@ -838,7 +850,13 @@ pub(crate) fn write_notebook(
         let now = time::OffsetDateTime::now_utc();
         let mut spend = InputSpend::default();
         let current_view = refresh_pages(
-            &current, permit, library, &scope, &mut spend, now, None, None,
+            &current,
+            permit,
+            library,
+            &scope,
+            &mut spend,
+            now,
+            RefreshSelection::default(),
         )?;
         let response = match command {
             NotebookCommand::List => notebook_listing(current_view, &current, library, json)?,
@@ -871,8 +889,10 @@ pub(crate) fn write_notebook(
                         &scope,
                         &mut spend,
                         now,
-                        None,
-                        Some(&visible),
+                        RefreshSelection {
+                            search: None,
+                            current_visible: Some(&visible),
+                        },
                     )?;
                     notebook_read(pinned_view, &pinned, library, page_id, json)?
                 }
