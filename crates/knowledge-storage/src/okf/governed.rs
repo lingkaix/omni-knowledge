@@ -31,6 +31,7 @@ pub struct PublishedPage {
     visible_sensitivity: bool,
     reviewed: bool,
     conflict: bool,
+    revoked: bool,
     active: bool,
     stale: bool,
     stale_after: Option<OffsetDateTime>,
@@ -58,6 +59,7 @@ impl PublishedPage {
     fn within_lifecycle(&self, now: OffsetDateTime, include_inactive: bool) -> bool {
         self.visible_sensitivity
             && self.reviewed
+            && !self.revoked
             && (include_inactive
                 || (self.active
                     && !self.stale
@@ -167,6 +169,7 @@ pub fn inspect_published_page(
         visible_sensitivity: matches!(get("sensitivity"), Some("public" | "normal" | "internal")),
         reviewed: matches!(get("review_state"), Some("accepted" | "user-authored")),
         conflict,
+        revoked: matches!(get("openkit_status"), Some("deleted" | "invalid")),
         active,
         stale: matches!(get("freshness"), Some("stale" | "expired")),
         stale_after: get("stale_after").and_then(timestamp_value),

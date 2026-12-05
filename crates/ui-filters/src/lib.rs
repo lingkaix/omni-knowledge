@@ -207,6 +207,9 @@ mod tests {
             std::fs::set_permissions(&home, blocked).unwrap();
         }
 
+        let kb = omni_knowledge::KnowledgeBase::open(&dir).unwrap();
+        omni_knowledge::mcp_native::index_cli(&kb, &omni_knowledge::IndexOptions::default())
+            .unwrap();
         let library = ui_bridge::open(&dir).unwrap();
         let reply = search(
             &library,

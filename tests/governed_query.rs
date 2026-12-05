@@ -389,6 +389,14 @@ fn governed_cli_and_stdio_use_the_same_accepted_snapshot() {
             &f.page(&stronger, json!({"openkit_status":"superseded"})),
         ),
         (
+            "pages/invalid-status.md",
+            &f.page(&stronger, json!({"openkit_status":"invalid"})),
+        ),
+        (
+            "pages/deleted.md",
+            &f.page(&stronger, json!({"openkit_status":"deleted"})),
+        ),
+        (
             "pages/expired.md",
             &f.page(&stronger, json!({"stale_after":"2000-01-01T00:00:00Z"})),
         ),

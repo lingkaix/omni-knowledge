@@ -33,7 +33,7 @@ const NAVIGATION: [(&str, &str); 2] = [
     ),
     (
         "pages/log.md",
-        "# Fixture update log\n\n## 2024-01-01\n\n- Published fixture pages.\n",
+        "# Fixture update log\n\n## 2024-01-01\n\n* Published fixture pages.\n",
     ),
 ];
 const PROPOSED_PAGE: &str = "proposals/retained";
@@ -1045,6 +1045,12 @@ fn shared_reader_search_keeps_hits_from_raw_originals() {
             for root in [&fixture.home, &ungoverned] {
                 fs::write(root.join("raw/find-me.md"), "reviewrawonlybeacon\n").unwrap();
             }
+            let control_kb = omni_knowledge::KnowledgeBase::open(&ungoverned).unwrap();
+            omni_knowledge::mcp_native::index_cli(
+                &control_kb,
+                &omni_knowledge::IndexOptions::default(),
+            )
+            .unwrap();
             let request = json!({"op":"search","query":"reviewrawonlybeacon"});
             let control = answer(&ui_bridge::open(&ungoverned).unwrap(), &request);
             assert!(
