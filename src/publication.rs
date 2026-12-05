@@ -318,7 +318,7 @@ pub enum Command<'a> {
     },
     /// Validate and record an isolated proposal.
     Propose(Draft<'a>),
-    /// List a bounded page of proposals.
+    /// List a bounded page of pending proposals.
     Proposals {
         /// Exclusive continuation ID.
         after: Option<&'a str>,
@@ -434,7 +434,14 @@ pub fn run_cli(kb: &KnowledgeBase, command: Command<'_>, output: &mut impl Write
             Command::Bind { .. } => unreachable!(),
             Command::Propose(draft) => write_json(output, &local.draft(draft, scope)?),
             Command::Proposals { after, limit } => {
-                let page = local.history.proposals(after, limit, scope.claim)?;
+                let page = match local.history.head(scope.claim)? {
+                    Some(accepted) => {
+                        local
+                            .history
+                            .pending_proposals(&accepted, after, limit, scope.claim)?
+                    }
+                    None => local.history.proposals(after, limit, scope.claim)?,
+                };
                 for proposal in &page.entries {
                     local.check_paths(&proposal.commit.affected_paths, scope)?;
                 }

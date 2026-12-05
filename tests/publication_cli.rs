@@ -512,6 +512,27 @@ fn noninteractive_publish_refuses_owner_confirmation() {
     assert!(!root.path().join("journal").exists());
 }
 
+/// Fill the page with pending entries even when an earlier proposal is already accepted.
+#[test]
+fn proposals_list_excludes_accepted_ancestors() {
+    let library = Library::init("pages");
+    let base = library.bind("pages");
+    let text = rule(library.id, "Synthetic proposal", "enforced_by: [none]\n");
+    let accepted = library.draft("accepted", RULE, &base, &text);
+    let head = accepted.publish(&library, "publish-accepted");
+    assert_eq!(
+        line(library.git(&["rev-parse", &format!("{head}^2")])),
+        accepted.candidate
+    );
+    let pending = library.draft("pending", LATER, &head, &text);
+
+    let page = library.call(&["proposals", "--limit", "1"]);
+    assert_eq!(page["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(page["entries"][0]["proposal_id"], "pending");
+    assert_eq!(page["entries"][0]["candidate"], pending.candidate);
+    assert!(page["next"].is_null());
+}
+
 /// Bind, draft, inspect and publish actual proposals, preserving the approved operation and bytes.
 #[test]
 fn curator_publication_roundtrip() {
