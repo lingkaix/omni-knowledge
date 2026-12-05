@@ -218,7 +218,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y \
-            xvfb libwebkitgtk-6.0-4 libgtk-4-1 ca-certificates file
+            xvfb libwebkitgtk-6.0-4 libgtk-4-1 ca-certificates file imagemagick
       - name: Chromium harness
         shell: bash
         run: |
@@ -267,8 +267,32 @@ jobs:
             "$bin" --root "$lib"
           test -s "$proof"
           grep -F 'bridge raw hello' "$proof"
+          xvfb-run -a timeout 20s sh -c '
+            "$1" --root "$2" &
+            app=$!
+            sleep 5
+            import -window root "$3"
+            kill "$app" 2>/dev/null || true
+            wait "$app" 2>/dev/null || true
+          ' sh "$bin" "$lib" "$RUNNER_TEMP/omni-packaged-after.png"
+          test -s "$RUNNER_TEMP/omni-packaged-after.png"
           if grep -F 'GOVERNED-BODY-B' "$proof"; then exit 1; fi
           if grep -F 'published' "$proof"; then exit 1; fi
+          style="$RUNNER_TEMP/style-proof.txt"
+          xvfb-run -a timeout 60s env \
+            OMNI_STYLE_PROOF="$style" \
+            "$bin" --root "$lib"
+          test -s "$style"
+          python3 - "$style" <<'PYSTYLE'
+          import json
+          import sys
+          proof = json.load(open(sys.argv[1], encoding="utf-8"))
+          assert proof["op"] == "style-proof", proof
+          assert proof["display"] == "grid", proof
+          assert proof["controlBorderWidth"] == "1px", proof
+          assert proof["controlMinHeight"].endswith("px"), proof
+          assert float(proof["controlMinHeight"][:-2]) >= 40, proof
+          PYSTYLE
           disconnected="$RUNNER_TEMP/bridge-disconnected.txt"
           set +e
           xvfb-run -a timeout 20s env \
@@ -279,3 +303,10 @@ jobs:
           set -e
           test "$code" -ne 0
           test ! -e "$disconnected"
+      - name: Upload the packaged after screenshot
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: omni-packaged-after
+          path: ${{ runner.temp }}/omni-packaged-after.png
+          if-no-files-found: ignore
