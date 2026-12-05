@@ -49,6 +49,9 @@ fn main() {
         "alpha, beta",
         "positive needle GOVERNED-SNIPPET-B\n",
     );
+    let kb = omni_knowledge::KnowledgeBase::open(&dir).expect("open fixture");
+    omni_knowledge::mcp_native::index_cli(&kb, &omni_knowledge::IndexOptions::default())
+        .expect("publish native fixture corpus");
     fs::write(
         work.join("reader.js"),
         include_str!("../../reader/dist/reader.js"),
