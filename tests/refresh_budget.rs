@@ -1,4 +1,4 @@
-//! Public regression for refresh refusal and warm native discovery of archived originals.
+//! Public regression for refresh refusal and explicit native reconciliation of archived originals.
 
 use omni_knowledge::native_service::reader_settings::refresh_lexical;
 use serde_json::Value;
@@ -63,6 +63,11 @@ fn checked(command: &mut Command) -> Output {
         String::from_utf8_lossy(&output.stderr)
     );
     output
+}
+
+/// Runs the explicit writer that reconciles current files into the native generation.
+fn index(cli: &mut Command, root: &Path) {
+    checked(cli.arg("--root").arg(root).arg("index").arg("--json"));
 }
 
 /// Uses inode, timestamp, and exact bytes to detect a replacement of the native selector.
@@ -133,7 +138,7 @@ fn exercise_refusal(root: &Path) {
     assert!(!indexed.embeddings);
     let prior = selected(&cache);
 
-    // Changing pages exercises the host-startup refresh branch from the review.
+    // Changing pages makes the published corpus stale before the explicit refresh.
     fs::write(root.join("pages/changed.md"), NEW).unwrap();
     fs::write(root.join("raw/added.md"), NEW).unwrap();
     let refusal = refresh_lexical(root, 0).unwrap();
@@ -175,9 +180,9 @@ fn refused_refresh_keeps_selected_corpus_when_pages_changed() {
     );
 }
 
-/// The public warm search discovers a raw-only archive copy that preserves both old mtimes.
+/// Search uses the published generation until the explicit index writer reconciles a raw copy.
 #[test]
-fn warm_grep_discovers_raw_copy_with_preserved_timestamps() {
+fn grep_uses_the_published_generation_until_explicit_index() {
     let fixture = Fixture::new();
     let snapshot = fixture.directory.path().join("snapshot-raw");
     fs::create_dir(&snapshot).unwrap();
@@ -191,6 +196,7 @@ fn warm_grep_discovers_raw_copy_with_preserved_timestamps() {
             .unwrap();
     }
     fs::write(fixture.root.join("raw/initial.txt"), COPIED).unwrap();
+    index(&mut fixture.cli(), &fixture.root);
     let (warm_generation, warm_paths) = grep(&mut fixture.cli(), &fixture.root, COPIED);
     assert_eq!(warm_paths, ["raw/initial.txt"]);
 
@@ -207,9 +213,21 @@ fn warm_grep_discovers_raw_copy_with_preserved_timestamps() {
 
     let (generation, paths) = grep(&mut fixture.cli(), &fixture.root, COPIED);
     assert_eq!(
+        generation, warm_generation,
+        "search rebuilt the published corpus"
+    );
+    assert_eq!(
+        paths,
+        ["raw/initial.txt"],
+        "search included a source before explicit reconciliation"
+    );
+
+    index(&mut fixture.cli(), &fixture.root);
+    let (generation, paths) = grep(&mut fixture.cli(), &fixture.root, COPIED);
+    assert_eq!(
         paths,
         ["raw/initial.txt", "raw/older-note.txt"],
-        "warm grep missed the timestamp-preserved original"
+        "explicit index missed the timestamp-preserved original"
     );
     assert_ne!(generation, warm_generation);
 }

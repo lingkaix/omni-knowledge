@@ -194,6 +194,7 @@ fn library_rules_prune_index_work_and_replace_the_warm_corpus() {
     ] {
         fixture.write(relative, text);
     }
+    fixture.run(&mut fixture.index_command());
     let (old_generation, old_hits) = fixture.search("bm25");
     assert_eq!(
         old_hits,
@@ -207,6 +208,7 @@ fn library_rules_prune_index_work_and_replace_the_warm_corpus() {
     );
 
     fixture.set_rules(&["logs", "wiki/**/*.json"]);
+    fixture.run(&mut fixture.index_command());
     // Only the marker changed. A new corpus must be selected even when all source mtimes match.
     let expected = paths(&[ALLOWED, ALLOWED_PREFIX, ALLOWED_JSON]);
     let (new_generation, new_hits) = fixture.search("bm25");
@@ -223,19 +225,13 @@ fn library_rules_prune_index_work_and_replace_the_warm_corpus() {
     let sparse = fs::File::create(fixture.root.join(IGNORED_SPARSE)).unwrap();
     sparse.set_len(MAX_TEXT_BYTES as u64 + 1).unwrap();
 
-    // Add an admitted file to force a native refresh with the excluded sentinels present.
+    // Add an admitted file and reconcile it with the excluded sentinels present.
     fixture.write("pages/refresh.md", "Force current source discovery.\n");
+    let index = fixture.run(&mut fixture.index_command());
     let (refreshed_generation, grep_hits) = fixture.search("grep");
     assert_ne!(refreshed_generation, new_generation);
     assert_eq!(grep_hits, expected);
 
-    let index = fixture.run(
-        fixture
-            .command()
-            .arg("--root")
-            .arg(&fixture.root)
-            .arg("index"),
-    );
     let report = &index[0]["report"];
     // Four pruned roots: logs/, two JSON originals, and the JSON symlink.
     assert_eq!(report["excluded"].as_u64(), Some(4));

@@ -591,6 +591,12 @@ fn schema_only_library_keeps_ordinary_search_until_publication() {
     fs::create_dir(f.home.join("schema")).unwrap();
     fs::write(f.home.join(SCHEMA_PATH), SCHEMA).unwrap();
     fs::write(f.home.join(PAGE), f.page(TERM, json!({}))).unwrap();
+    let index = f
+        .command("history")
+        .args(["index", "--json"])
+        .output()
+        .unwrap();
+    assert!(index.status.success(), "{index:?}");
     expect(&f.cli(TERM, &[]), &[PAGE], &[]);
 
     f.publish(&[

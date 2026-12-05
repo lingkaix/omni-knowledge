@@ -30,13 +30,15 @@ Initialize a new library and add a small source:
 OMNI_LIBRARY=/absolute/path/to/new-library
 "$OMNI_BIN" init "$OMNI_LIBRARY" --name "My Knowledge"
 printf '%s\n' '---' 'tags: [research]' '---' '# Hello' 'Hello knowledge library.' > "$OMNI_LIBRARY/raw/hello.md"
+"$OMNI_BIN" --root "$OMNI_LIBRARY" index
 "$OMNI_BIN" --root "$OMNI_LIBRARY" search knowledge --mode bm25 --tag research --canonical --json
 "$OMNI_BIN" --root "$OMNI_LIBRARY" search Hello --mode literal --tag research --canonical --json
 "$OMNI_BIN" --root "$OMNI_LIBRARY" add /absolute/path/to/document.docx --tag research
+"$OMNI_BIN" --root "$OMNI_LIBRARY" index
 "$OMNI_BIN" --root "$OMNI_LIBRARY" search "document phrase" --mode literal --tag research --canonical --json
 ```
 
-Foreground search in an ordinary library refreshes the native corpus from current files.
+Foreground search in an ordinary library uses the published native corpus; run `omni index` after source edits.
 Canonical JSON includes library identity, coverage, and source evidence; omit `--canonical` for the retained result-array format.
 Repeated `--tag` filters require every complete tag, ignoring case unless `--case-sensitive` is set.
 Markdown front-matter tags and `add --tag` both reach these filters.
@@ -185,8 +187,7 @@ See the [rule push and health contract](docs/specs/search.md#governed-rule-push-
 
 ## Known Limits And Open Items
 
-- Automatic foreground refresh is bounded to 1,000 sources, 2 GiB of original input, and 512 MiB of working memory per invocation.
-Explicit local lexical indexing streams the inventory and bounded text shards under the same working-memory ceiling.
+- Explicit local lexical indexing streams the inventory and bounded text shards under a 512 MiB working-memory ceiling.
 It has a 600-second deadline across reconciliation and native publication.
 Query has a separate 2 GiB aggregate read budget.
 Text extraction uses an independent 8 MiB input and decoded-text limit.

@@ -416,16 +416,11 @@ impl Permit {
         let Command::Query { query } = self.admitted_command()? else {
             return Err(ErrorCode::InvalidRequest);
         };
-        let deadline = self
-            .admitted_at
+        self.admitted_at
             .checked_add(std::time::Duration::from_millis(
                 query.budget.max_millis.get(),
             ))
-            .ok_or(ErrorCode::BudgetExhausted)?;
-        if std::time::Instant::now() >= deadline {
-            return Err(ErrorCode::BudgetExhausted);
-        }
-        Ok(deadline)
+            .ok_or(ErrorCode::BudgetExhausted)
     }
     /// Actual shared frame identity for pre-input assembly, not equal request bytes or a grant.
     pub fn same_input_scope(&self, other: &Self) -> bool {

@@ -3333,7 +3333,7 @@ impl NativeTupleQuery {
         }
         wire::ErrorCode::Internal
     }
-    /// Returns a fixed public byte/object diagnostic without exposing the owning error chain.
+    /// Returns a fixed public byte/object/millisecond diagnostic without exposing the owning error chain.
     pub(crate) fn data_budget_message(error: &anyhow::Error) -> Option<&'static str> {
         error
             .downcast_ref::<QueryBudgetExhausted>()

@@ -67,8 +67,8 @@ Reserved paths include `omni-knowledge.json`, `.omni`, `.git`, `journal` and its
 The protected Markdown pages include `index.md` and `log.md` in the declared root.
 This setting determines corpus membership. Direct file operations still follow the existing exposure and ownership policy.
 Changing the rules or the text root of a filtered corpus gives it a new identity.
-Foreground search refreshes the native generation for an ordinary local library before retrieval.
-`omni index` explicitly rebuilds the native lexical generation.
+Foreground search uses the published native generation as its point-in-time corpus; source changes require reconciliation before they are searchable.
+`omni index` explicitly reconciles current files and rebuilds the native lexical generation.
 `omni init`, `omni add`, `omni index --embeddings`, and the legacy `serve-mcp` index tool build or rebuild the compatibility index.
 The local index report counts pruned entry roots in `excluded`. Each pruned directory counts once.
 Public query results do not disclose this count.

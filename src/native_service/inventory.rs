@@ -490,9 +490,10 @@ impl NativeLibraryService {
                 max_memory_bytes: requested.max_memory_bytes,
             };
             anyhow::ensure!(
-                remaining.max_files > 0 && remaining.max_bytes > 0 && remaining.max_millis > 0,
+                remaining.max_files > 0 && remaining.max_bytes > 0,
                 knowledge_storage::Error::Budget
             );
+            anyhow::ensure!(remaining.max_millis > 0, job::QueryBudgetExhausted::Millis);
             let replay = store.replay_tracking_readonly(
                 &mount,
                 offset,
@@ -508,9 +509,11 @@ impl NativeLibraryService {
                         + replay.checkpoints.len()
                         + replay.event_cursors.len()) as u64,
             );
-            anyhow::ensure!(Instant::now() < deadline, knowledge_storage::Error::Budget);
+            anyhow::ensure!(Instant::now() < deadline, job::QueryBudgetExhausted::Millis);
             if replay.issue == Some(knowledge_storage::Error::Budget) {
-                bail!(if replay.read_bytes >= remaining.max_bytes {
+                bail!(if Instant::now() >= deadline {
+                    job::QueryBudgetExhausted::Millis
+                } else if replay.read_bytes >= remaining.max_bytes {
                     job::QueryBudgetExhausted::Bytes
                 } else {
                     job::QueryBudgetExhausted::Other

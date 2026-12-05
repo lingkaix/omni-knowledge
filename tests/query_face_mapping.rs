@@ -16,7 +16,7 @@ struct Fixture {
     id: String,
 }
 impl Fixture {
-    /// Seed through the actual legacy CLI init, then add sources WITHOUT a legacy reindex.
+    /// Seed through the actual CLI init, then reconcile the static native corpus once.
     fn new() -> Self {
         let directory = tempfile::tempdir().unwrap();
         for name in ["process-home", "os-cache", "temporary"] {
@@ -47,6 +47,7 @@ impl Fixture {
             )
             .unwrap();
         }
+        fixture.index(&fixture.root);
         fixture
     }
     /// Every product child uses the same fixture-selected namespace and isolated OS directories.
@@ -81,6 +82,22 @@ impl Fixture {
         let mut document: Value = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
         document["embedding"] = Value::Null;
         fs::write(marker, serde_json::to_vec(&document).unwrap()).unwrap();
+    }
+    /// Reconcile one fixture library through the explicit writer.
+    fn index(&self, root: &Path) {
+        let output = self
+            .command()
+            .arg("--root")
+            .arg(root)
+            .args(["index", "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "index {}: {}",
+            root.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
     /// Execute one cold search and require the full public labelled result shape.
     fn search(&self, arguments: &[&str]) -> Value {
@@ -251,6 +268,7 @@ fn cold_cli_query_preserves_labels_tags_case_and_grep() {
         "---\ntags: [AlphaTag, Both]\n---\nfacechild\n",
     )
     .unwrap();
+    fixture.index(&child);
     let child_id = KnowledgeBase::open(&child)
         .unwrap()
         .config
@@ -611,6 +629,7 @@ fn canonical_mcp_recursive_selection_preserves_independent_library_groups() {
         "---\ntags: [AlphaTag, Both]\n---\nfacechild\n",
     )
     .unwrap();
+    fixture.index(&child);
     let child_id = KnowledgeBase::open(&child)
         .unwrap()
         .config

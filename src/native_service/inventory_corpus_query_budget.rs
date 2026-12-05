@@ -11,6 +11,8 @@ pub(in crate::native_service) enum QueryBudgetExhausted {
     Bytes,
     /// The aggregate admitted object examinations reached their ceiling.
     Objects,
+    /// The original query wall-clock deadline elapsed.
+    Millis,
 }
 impl QueryBudgetExhausted {
     /// Fixed public diagnostic for an exhausted data counter.
@@ -18,6 +20,7 @@ impl QueryBudgetExhausted {
         match self {
             Self::Bytes => Some("actual Query byte budget exhausted"),
             Self::Objects => Some("actual Query object budget exhausted"),
+            Self::Millis => Some("actual Query millisecond budget exhausted"),
             Self::Other => None,
         }
     }
@@ -92,7 +95,9 @@ impl ReadAllowance {
             match reason {
                 QueryBudgetExhausted::Bytes => 1,
                 QueryBudgetExhausted::Objects => 2,
-                QueryBudgetExhausted::Other => unreachable!("not a data ceiling"),
+                QueryBudgetExhausted::Other | QueryBudgetExhausted::Millis => {
+                    unreachable!("not a data ceiling")
+                }
             },
             Ordering::Relaxed,
         );

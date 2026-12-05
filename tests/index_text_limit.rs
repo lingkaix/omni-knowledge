@@ -131,7 +131,8 @@ fn capped_text_remains_listed_and_searchable_by_path() {
     let mut config: Value = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
     config["index_text_limit"] = json!({"max_bytes": 32768, "extensions": ["json"]});
     fs::write(marker, serde_json::to_vec(&config).unwrap()).unwrap();
-    // Foreground search must rebuild even when all original file versions are unchanged.
+    // The explicit writer must rebuild even when all original file versions are unchanged.
+    cli(directory.path(), &["index"]);
     assert!(finds(directory.path(), "bm25", "tailcapprobe", relative));
     assert_eq!(fs::read_to_string(root.join(relative)).unwrap(), original);
 }

@@ -134,6 +134,16 @@ fn cli_import_tags_are_canonical_native_annotations() {
     );
     let added: serde_json::Value = serde_json::from_slice(&added.stdout).unwrap();
     assert_eq!(added["imported"], json!(["raw/document.docx"]));
+    Fixture::success(
+        fixture
+            .command()
+            .arg("--root")
+            .arg(&fixture.root)
+            .args(["index", "--json"])
+            .output()
+            .unwrap(),
+        "reconcile imported original",
+    );
 
     // This is the deciding OLD failure: successful import must yield actual tagged body evidence.
     let found = fixture.search(&["research", "Both"], false);

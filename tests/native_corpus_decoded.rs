@@ -29,7 +29,23 @@ impl Fixture {
         command
     }
 
-    /// Exercise cold actual native Refresh and the canonical whole-library Query for each request.
+    /// Reconcile the fixture through the explicit native writer.
+    fn index(&self) {
+        let output = self
+            .command()
+            .arg("--root")
+            .arg(&self.root)
+            .args(["index", "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "explicit native index: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// Exercise the published native corpus through the canonical whole-library Query.
     fn search(&self, word: &str, method: &str) -> SearchResult {
         let output = self
             .command()
@@ -134,6 +150,7 @@ fn native_corpus_decodes_small_deflate_office_and_refuses_expansion_past_limit()
         ordinary_bytes.len() < 2048,
         "benign control must retain small real compressed input"
     );
+    fixture.index();
     let found = fixture.search("installeddocxword", "literal");
     let group = &found.groups[0];
     assert_eq!(group.coverage.failed.get(), 0);
@@ -161,6 +178,7 @@ fn native_corpus_decodes_small_deflate_office_and_refuses_expansion_past_limit()
         oversized_bytes.len() < DECODED_LIMIT,
         "refusal must concern expanded XML, not original input size"
     );
+    fixture.index();
     let refused = fixture.search("decodedbombword", "literal");
     assert!(
         refused.groups[0].files.is_empty(),

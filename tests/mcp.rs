@@ -6,6 +6,21 @@ use serde_json::{Value, json};
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+/// Reconcile fixture sources into the native corpus through the explicit writer.
+fn native_index(root: &std::path::Path) {
+    let output = Command::new(env!("CARGO_BIN_EXE_omni"))
+        .arg("--root")
+        .arg(root)
+        .args(["index", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "explicit native index: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// Exercises negotiation, tool discovery, source search, and invalid mutation rejection.
 #[test]
 fn stdio_tools_preserve_metadata_on_invalid_inputs() {
@@ -27,6 +42,7 @@ fn stdio_tools_preserve_metadata_on_invalid_inputs() {
     )
     .unwrap();
     kb.index(&IndexOptions::default()).unwrap();
+    native_index(&kb.root);
     let requests = [
         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
         json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
@@ -91,6 +107,7 @@ fn discovery_is_compact_and_read_limits_output_instead_of_source() {
     );
     std::fs::write(kb.root.join("raw/long.md"), &source).unwrap();
     kb.index(&IndexOptions::default()).unwrap();
+    native_index(&kb.root);
     let mut child = Command::new(env!("CARGO_BIN_EXE_omni"))
         .args(["--root", kb.root.to_str().unwrap(), "serve-mcp"])
         .stdin(Stdio::piped())

@@ -280,6 +280,17 @@ fn cli_grep_keeps_unicode_casefolded_body_matches() {
     fs::write(root.join("raw/plain-body.md"), "Unrelated\nKILOſCAN\n").unwrap();
     fs::write(root.join("raw/kiloscan-reference.md"), "Unrelated\n").unwrap();
     fs::write(root.join("raw/split.md"), "KILO\nSCAN\n").unwrap();
+    let indexed = command()
+        .arg("--root")
+        .arg(&root)
+        .args(["index", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        indexed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&indexed.stderr)
+    );
 
     let search = |case_sensitive| {
         let mut grep = command();

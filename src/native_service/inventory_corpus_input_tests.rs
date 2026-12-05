@@ -347,7 +347,22 @@ fn actual_two_library_inputs_share_prepaid_span_and_original_deadline() {
     std::thread::sleep(Duration::from_millis(20));
     let before = NativeTupleRead::test_input_probes();
     let refused = inputs(&services, &owner, permit, 0);
-    assert!(refused.failure().is_some());
+    let failure = refused.failure().expect("expired Query must refuse");
+    let reason = failure.chain().find_map(|cause| {
+        cause
+            .downcast_ref::<super::super::job::QueryBudgetExhausted>()
+            .copied()
+    });
+    assert_eq!(
+        reason,
+        Some(super::super::job::QueryBudgetExhausted::Millis),
+        "expired Query lost its typed millisecond budget refusal: {failure:#}"
+    );
+    assert_eq!(
+        NativeTupleQuery::data_budget_message(failure),
+        Some("actual Query millisecond budget exhausted"),
+        "expired Query lost its public millisecond diagnostic"
+    );
     assert_eq!(
         NativeTupleRead::test_input_probes().0,
         before.0,

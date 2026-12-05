@@ -112,7 +112,7 @@ impl<'a> NativeQueryInputs<'a> {
     fn check(&self) -> Result<()> {
         self.reads.check()?;
         self.permit.check().map_err(refused_error)?;
-        anyhow::ensure!(Instant::now() < self.deadline, QueryBudgetExhausted::Other);
+        anyhow::ensure!(Instant::now() < self.deadline, QueryBudgetExhausted::Millis);
         Ok(())
     }
     fn begin(&mut self) -> Result<()> {
@@ -265,7 +265,7 @@ impl<'a> NativeQueryInputs<'a> {
                             as u64,
                         max_memory_bytes: 4 * 1024 * 1024,
                     };
-                    anyhow::ensure!(limits.max_millis > 0, QueryBudgetExhausted::Other);
+                    anyhow::ensure!(limits.max_millis > 0, QueryBudgetExhausted::Millis);
                     let inventory = plan.service.inventory_for_query(
                         plan.owner,
                         &self.permit,

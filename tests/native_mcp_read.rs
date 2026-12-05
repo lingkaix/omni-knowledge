@@ -46,6 +46,13 @@ impl Fixture {
                 .args(["--tag", "Research", "--tag", "Both", "--json"]),
         );
         assert_eq!(added["imported"], json!([SOURCE_PATH]));
+        fixture.run(
+            fixture
+                .command()
+                .arg("--root")
+                .arg(&fixture.root)
+                .args(["index", "--json"]),
+        );
         fixture
     }
 

@@ -136,6 +136,21 @@ fn fresh_cli_init_selects_the_actual_publication_volume() {
         let output = Command::new(env!("CARGO_BIN_EXE_omni"))
             .arg("--root")
             .arg(&root)
+            .args(["index", "--json"])
+            .env_remove("OMNI_CACHE_DIR")
+            .env("XDG_CACHE_HOME", &cache)
+            .env("HOME", &fake_home)
+            .env("TMPDIR", temporary.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "explicit native index after init: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let output = Command::new(env!("CARGO_BIN_EXE_omni"))
+            .arg("--root")
+            .arg(&root)
             .args(["search", "knowledge", "--mode", "files", "--json"])
             .env_remove("OMNI_CACHE_DIR")
             .env("XDG_CACHE_HOME", &cache)

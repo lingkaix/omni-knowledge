@@ -55,6 +55,18 @@ fn exercise(root: &Path) {
         fs::write(root.join("pages").join(file), contents).unwrap();
     }
 
+    let index = Command::new(env!("CARGO_BIN_EXE_omni"))
+        .arg("--root")
+        .arg(root)
+        .args(["index", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        index.status.success(),
+        "explicit native index: {}",
+        String::from_utf8_lossy(&index.stderr)
+    );
+
     let host = NativeQueryHost::open(vec![kb], true).unwrap();
     let request = legacy_request(&host, QUERY, "bm25", &[], HIT_COUNT, false, false).unwrap();
     let mut delivery = Delivery::default();

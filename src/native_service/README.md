@@ -198,7 +198,7 @@ The CLI index uses the native stream and returns a bounded warning summary.
 Local CLI list and status can read the published native generation without refreshing it.
 An expired preselection draft keeps the previous selector and retains its native failure through collection and job settlement.
 If the selector is already durable, an expiry in old-generation retirement preserves the completed refresh.
-Foreground refresh claims only its own fresh job and collects its draft before settling and retiring the job and its receipts for every outcome.
+Explicit foreground refresh claims only its own fresh job and collects its draft before settling and retiring the job and its receipts for every outcome. Query host startup does not rebuild a missing or stale corpus.
 These ports do not assert automatic CLI/MCP routing, installed artifact acceptance, external host publication or native macOS execution.
 
 

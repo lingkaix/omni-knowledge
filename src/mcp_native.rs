@@ -136,7 +136,7 @@ pub struct NativeQueryHost {
     governed: Vec<bool>,
 }
 impl NativeQueryHost {
-    /// Select the actual local homes, activate their native corpus, then install agent policy.
+    /// Select the actual local homes and their already published native corpora under agent policy.
     pub fn open(libraries: Vec<KnowledgeBase>, read_only: bool) -> Result<Self> {
         anyhow::ensure!(!libraries.is_empty(), "select a local library");
         libraries.iter().try_for_each(require_native_library)?;
@@ -149,22 +149,12 @@ impl NativeQueryHost {
         let mut governed = Vec::new();
         for library in &libraries {
             let selected = crate::publication::LocalHistory::governs(library)?;
-            let mut local = policy(selected && read_only);
+            let mut local = policy(read_only);
             if selected {
                 local.excluded_paths = crate::publication::LocalHistory::exclusions(library)?;
             }
             let (service, selection) =
                 NativeLibraryService::ordinary_local_owned(library.clone(), local, &owner)?;
-            if !selected {
-                let session = service
-                    .connect_selected(&selection, TransportFacts::OwnerStdio)
-                    .map_err(refusal)?;
-                let deadline = refresh_deadline(LEGACY_MAX_MILLIS)?;
-                run_refresh(&service, &owner, &session, deadline, true, false)?;
-                owner
-                    .set_policy(&selection, policy(read_only))
-                    .map_err(refusal)?;
-            }
             governed.push(selected);
             services.push(service);
             selections.push(selection);

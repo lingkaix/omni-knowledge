@@ -115,7 +115,7 @@ An explicit local lexical index spends one wall budget across inventory and nati
 It streams one inventory page, one extraction, and bounded lexical shards with a 512 MiB working-memory ceiling.
 Foreground Query admits up to 2 GiB of read work, including metadata, index components, and representations.
 An explicit smaller Query ceiling still applies.
-A data refusal distinguishes the byte ceiling from the object examination ceiling.
+A data refusal distinguishes the byte ceiling, object examination ceiling, and original wall-clock deadline with named diagnostics.
 If that budget stops the work before selection, report an incomplete refresh and leave the previously selected generation in place.
 An expiry during retirement of prior generated data leaves an already durable publication complete.
 A refused foreground refresh collects its draft and retires its volatile job and receipts before returning, so a later call in the same process can retry.

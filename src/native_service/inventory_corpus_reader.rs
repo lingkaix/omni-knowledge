@@ -491,10 +491,7 @@ impl NativeTupleRead {
     }
     /// Recheck actual Query, selected root, policy, deadline and all pinned metadata identities.
     pub fn check(&self) -> Result<()> {
-        anyhow::ensure!(
-            Instant::now() < self.deadline,
-            "tuple query deadline elapsed"
-        );
+        anyhow::ensure!(Instant::now() < self.deadline, QueryBudgetExhausted::Millis);
         self.permit.check().map_err(refused_error)?;
         // The retained permit matched the exact immutable selection at construction.
         self.physical.check_components()
@@ -743,10 +740,10 @@ impl NativeLibraryService {
                 budget.max_bytes <= query.budget.max_bytes.get()
                     && budget.max_files <= query.budget.max_files.get()
                     && budget.max_millis <= query.budget.max_millis.get()
-                    && deadline <= request_deadline
-                    && Instant::now() < deadline,
+                    && deadline <= request_deadline,
                 "tuple input exceeds original actual Query budget/deadline"
             );
+            anyhow::ensure!(Instant::now() < deadline, QueryBudgetExhausted::Millis);
             (budget.max_bytes, budget.max_files, deadline)
         } else {
             (
@@ -782,7 +779,7 @@ impl NativeLibraryService {
         let namespace_identity = (namespace_meta.dev(), namespace_meta.ino());
         let writer = open(&namespace, "WRITER", false)?;
         let check = || -> Result<()> {
-            anyhow::ensure!(Instant::now() < deadline, "tuple query deadline elapsed");
+            anyhow::ensure!(Instant::now() < deadline, QueryBudgetExhausted::Millis);
             inputs.permit.check().map_err(refused_error)?;
             lease.check().map_err(refused_error)?;
             Ok(())

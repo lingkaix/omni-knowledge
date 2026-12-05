@@ -249,9 +249,11 @@ impl QueryCause {
             "actual Query claim exceeds sealed request budget"
         );
         anyhow::ensure!(
-            Instant::now() < self.deadline
-                && Instant::now() < claim.deadline()
-                && claim.stop_requested(self.key())?.is_none(),
+            Instant::now() < self.deadline && Instant::now() < claim.deadline(),
+            QueryBudgetExhausted::Millis
+        );
+        anyhow::ensure!(
+            claim.stop_requested(self.key())?.is_none(),
             "actual aggregate Query claim stopped"
         );
         Ok(())
