@@ -20,6 +20,9 @@ pub(super) struct Header {
     /// Current library requirements for which entries belong in the corpus.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_filter: Option<String>,
+    /// Effective prefix policy for indexed source representations.
+    #[serde(default)]
+    pub index_text_limit: String,
     pub scan: String,
     pub descriptor: String,
     pub recipe: String,
@@ -32,6 +35,9 @@ pub(super) struct Header {
     pub planned_embedding_rows: u64,
     pub vector_rows: u64,
     pub coverage: NativeCorpusCoverage,
+    /// Bounded index diagnostics for local status.
+    #[serde(default)]
+    pub index_warnings: Vec<String>,
     pub members: u64,
     pub members_length: u64,
     pub members_sha256: String,
@@ -336,6 +342,7 @@ pub(super) fn prepare(
             .mount
             .corpus_fingerprint()
             .map(str::to_owned),
+        index_text_limit: owner.job.cause.index_text_limit.fingerprint(),
         scan: owner.job.cause.inventory.owner.scan.clone(),
         descriptor: owner.job.cause.version.as_str().to_owned(),
         recipe: owner.job.cause.recipe.as_str().to_owned(),
@@ -352,6 +359,7 @@ pub(super) fn prepare(
             0
         },
         coverage: owner.coverage,
+        index_warnings: owner.index_warnings(),
         members: count,
         members_length: members.metadata()?.len(),
         members_sha256,

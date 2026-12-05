@@ -435,9 +435,9 @@ impl NativeBm25Run {
             Ok(true) => NativeQueryStep::Complete,
             Ok(false) => NativeQueryStep::Progress,
             Err(error) => {
-                let error = if self.query.cause.reads.check().is_err() {
+                let error = if let Some(reason) = self.query.cause.reads.refusal() {
                     // Preserve any original owning refusal beneath the typed budget context.
-                    error.context(QueryBudgetExhausted)
+                    error.context(reason)
                 } else {
                     error
                 };
@@ -1546,8 +1546,8 @@ impl NativeMetadataRun {
             Ok(true) => NativeQueryStep::Complete,
             Ok(false) => NativeQueryStep::Progress,
             Err(error) => {
-                let error = if self.query.cause.reads.check().is_err() {
-                    error.context(QueryBudgetExhausted)
+                let error = if let Some(reason) = self.query.cause.reads.refusal() {
+                    error.context(reason)
                 } else {
                     error
                 };
@@ -2422,6 +2422,7 @@ pub struct NativeScanRun {
     library: usize,
     method: wire::SearchMethod,
     keyword: usize,
+    absence: Option<regex::bytes::Regex>,
     data: Option<Box<ScanData>>,
     base: Option<Work>,
 }
@@ -2469,6 +2470,23 @@ impl NativeTupleQuery {
                 temporary_bytes: 0,
             },
         )?;
+        // These ASCII characters are literal in both modes. A missing match in the
+        // verified representation also rules out a match in each individual LF line.
+        let text = &query.keywords[keyword];
+        let absence = (limit <= 1000
+            && (1..=64).contains(&text.len())
+            && text
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b' ' | b'-' | b'_')))
+        .then(|| {
+            regex::bytes::RegexBuilder::new(text)
+                .case_insensitive(!query.case_sensitive)
+                .size_limit(32 * 1024)
+                .dfa_size_limit(32 * 1024)
+                .build()
+                .ok()
+        })
+        .flatten();
         Ok(NativeScanRun {
             query: NativeTupleQuery {
                 cause: self.cause.clone(),
@@ -2477,6 +2495,7 @@ impl NativeTupleQuery {
             library,
             method,
             keyword,
+            absence,
             base: Some(base),
             data: Some(Box::new(ScanData {
                 window: FileRankWindow::new(query.limit.get() as usize),
@@ -2606,8 +2625,8 @@ impl NativeScanRun {
             Ok(true) => NativeQueryStep::Complete,
             Ok(false) => NativeQueryStep::Progress,
             Err(error) => {
-                let error = if self.query.cause.reads.check().is_err() {
-                    error.context(QueryBudgetExhausted)
+                let error = if let Some(reason) = self.query.cause.reads.refusal() {
+                    error.context(reason)
                 } else {
                     error
                 };
@@ -2942,25 +2961,9 @@ impl NativeScanRun {
             )
         };
         if let Some(mut partition) = selected.partition {
-            // ASCII words and spaces are literal in both scan modes. A missing phrase in
-            // a verified fragment cannot occur in any individual LF line.
-            let absence = (limit <= 1000
-                && (1..=64).contains(&keyword.len())
-                && keyword
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b' '))
-            .then(|| {
-                regex::bytes::RegexBuilder::new(&keyword)
-                    .case_insensitive(!case_sensitive)
-                    .size_limit(32 * 1024)
-                    .dfa_size_limit(32 * 1024)
-                    .build()
-                    .ok()
-            })
-            .flatten();
             for (slot, source) in admitted.iter().enumerate() {
                 let (next, hits) =
-                    partition.scan_hits(self.method, self.keyword, slot, absence.as_ref())?;
+                    partition.scan_hits(self.method, self.keyword, slot, self.absence.as_ref())?;
                 partition = next;
                 let origin = source.origin;
                 let id = source.id.clone();
@@ -3330,6 +3333,26 @@ impl NativeTupleQuery {
         }
         wire::ErrorCode::Internal
     }
+    /// Returns a fixed public byte/object diagnostic without exposing the owning error chain.
+    pub(crate) fn data_budget_message(error: &anyhow::Error) -> Option<&'static str> {
+        error
+            .downcast_ref::<QueryBudgetExhausted>()
+            .and_then(|reason| reason.data_message())
+            .or_else(|| {
+                error.chain().find_map(|cause| {
+                    cause
+                        .downcast_ref::<QueryBudgetExhausted>()
+                        .and_then(|reason| reason.data_message())
+                        .or_else(|| {
+                            cause
+                                .downcast_ref::<MethodRunFailure>()
+                                .and_then(MethodRunFailure::stored)
+                                .and_then(Self::data_budget_message)
+                        })
+                })
+            })
+    }
+
     /// Conservative peak for sequential whole-library methods plus retained winning scopes.
     pub fn requirement_all(&self) -> Result<Reservation> {
         self.cause.check()?;
@@ -4509,13 +4532,13 @@ mod failure_code_tests {
 
     #[test]
     fn budget_exhausted_context_returns_budget_wire_code() {
-        let direct = anyhow::Error::msg("reader stopped").context(QueryBudgetExhausted);
+        let direct = anyhow::Error::msg("reader stopped").context(QueryBudgetExhausted::Other);
         assert_eq!(
             NativeTupleQuery::failure_code(&direct),
             wire::ErrorCode::BudgetExhausted
         );
-        let stored =
-            anyhow::Error::msg("actual native corpus owner changed").context(QueryBudgetExhausted);
+        let stored = anyhow::Error::msg("actual native corpus owner changed")
+            .context(QueryBudgetExhausted::Other);
         let nested = anyhow::Error::from(MethodRunFailure(Some(MethodRun::Probe(stored))))
             .context(FailedMethod(wire::SearchMethod::Bm25));
         assert_eq!(

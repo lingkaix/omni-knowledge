@@ -111,7 +111,11 @@ Label it metadata observation with an unverified digest, not a fabricated kernel
 Unavailable originals, stale observations, pending hashes/extraction/embeddings, unsupported processors, failures, and stopped work remain explicit.
 A successful complete scan can remove deleted sources from current retrieval while retaining annotations/journal tombstones.
 Offline/incomplete scans cannot manufacture deletion or silently certify current original content from cache.
-An explicit lexical refresh spends one wall budget across inventory and native corpus activation, with embeddings disabled.
+An explicit local lexical index spends one wall budget across inventory and native corpus activation, with embeddings disabled.
+It streams one inventory page, one extraction, and bounded lexical shards with a 512 MiB working-memory ceiling.
+Foreground Query admits up to 2 GiB of read work, including metadata, index components, and representations.
+An explicit smaller Query ceiling still applies.
+A data refusal distinguishes the byte ceiling from the object examination ceiling.
 If that budget stops the work before selection, report an incomplete refresh and leave the previously selected generation in place.
 An expiry during retirement of prior generated data leaves an already durable publication complete.
 A refused foreground refresh collects its draft and retires its volatile job and receipts before returning, so a later call in the same process can retry.

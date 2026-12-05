@@ -7,7 +7,8 @@ Ordinary local cached queries bind the verified inventory row to the pinned sour
 Subsequent reads check the live selection, current source path, and complete held version while retaining the actual inventory row.
 BM25 checks each admitted source's native version before using whole-shard statistics.
 If a version changed, the existing eligible-source path computes statistics for the current subset.
-For a plain word, the whole-file scan can prove absence in a fully verified representation before invoking the kernel.
+For a literal word or phrase, the scan can prove absence in the verified representation before invoking the kernel.
+This includes a capped prefix, with partial extraction coverage retained.
 The kernel checks possible matches and other patterns, and the controller applies the existing metadata fallback.
 
 Public types: `omni_knowledge::native_service::{NativeLibraryService, NativeSource, NativeProcessing, NativeJobPlan}`. Runtime/authority types remain in `omni_service::{runtime,authority}`. This is an additive native SDK surface, NOT another wire command, scheduler, pool, permission DTO, or competing writer.
@@ -192,7 +193,9 @@ Retain that same live Claim until the last archive/range/result is destroyed, th
 
 `prepare_corpus_refresh` initializes the existing kernel runtime before queue admission and returns the existing owned refresh job.
 Its `activate_corpus` builds, seals, selects and retires through the existing tuple owner; the caller still settles the same real job after all consumers.
-`reader_settings::refresh_lexical` selects the local owner directly and shares one caller deadline between inventory and activation.
+`reader_settings::refresh_lexical` and the ordinary lexical CLI index select the local owner directly and share one deadline between inventory and activation.
+The CLI index uses the native stream and returns a bounded warning summary.
+Local CLI list and status can read the published native generation without refreshing it.
 An expired preselection draft keeps the previous selector and retains its native failure through collection and job settlement.
 If the selector is already durable, an expiry in old-generation retirement preserves the completed refresh.
 Foreground refresh claims only its own fresh job and collects its draft before settling and retiring the job and its receipts for every outcome.

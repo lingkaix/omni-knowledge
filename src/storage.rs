@@ -232,6 +232,9 @@ fn read_config_document(root: &Path) -> Result<(Config, serde_json::Value)> {
         read_json(&root.join(CONFIG_FILE)).context("invalid library configuration")?;
     let config: Config =
         serde_json::from_value(document.clone()).context("invalid library configuration")?;
+    if let Some(limit) = &config.index_text_limit {
+        limit.validate()?;
+    }
     if !matches!(config.version, 1 | 2) {
         bail!("unsupported configuration version {}", config.version);
     }

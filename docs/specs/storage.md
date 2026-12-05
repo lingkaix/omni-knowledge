@@ -72,6 +72,24 @@ The compatibility index needs an explicit `omni index` after the setting changes
 The local index report counts pruned entry roots in `excluded`. Each pruned directory counts once.
 Public query results do not disclose this count.
 
+### Library Index Text Limit
+
+The optional `index_text_limit` object in `omni-knowledge.json` sets a per-file cap on indexed direct UTF-8 text.
+The default is `{"max_bytes": 16384, "extensions": ["json", "jsonl", "ndjson"]}`.
+The object supplies both fields when present.
+Set `max_bytes` from 0 through 8,388,608 and supply up to 64 lowercase extensions without leading dots.
+Each extension contains 1 to 16 ASCII letters or digits.
+Matching ignores the case of the file's extension.
+An empty extension list restores the normal extraction limits for every file.
+
+For a matched direct-text source, Omni indexes the prefix up to the last complete UTF-8 character within `max_bytes`.
+Zero retains only metadata.
+The original remains in the inventory with its path, size, and full verified digest.
+Tantivy BM25 and grep search the retained representation, and a shortened representation reports partial coverage.
+Opaque formats detected by the parser keep their independent input and decoded-text limits.
+This policy controls local originals and leaves the accepted governed publication's page semantics intact.
+Changing the policy invalidates the native search generation even when the original files are unchanged.
+
 ## Pages And Source Pointers
 
 `pages/` is the Open Knowledge Format (OKF) 0.2 bundle root.

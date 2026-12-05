@@ -483,6 +483,109 @@ impl NativeTupleRead {
         self.check()?;
         Ok(&self.physical.pointer.stage)
     }
+    /// Reads the publication clock from the pinned header.
+    pub(crate) fn indexed_at(&self) -> Result<u64> {
+        self.check()?;
+        Ok(self
+            .physical
+            ._header
+            .metadata()?
+            .modified()?
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis()
+            .try_into()?)
+    }
+
+    /// Visits metadata once per source while holding the current Query and tuple pins.
+    pub fn visit_indexed_files(
+        &self,
+        mut visit: impl FnMut(serde_json::Value) -> Result<()>,
+    ) -> Result<()> {
+        let mut offset = 0;
+        let mut pending: Option<SourcePart> = None;
+        while let Some((part, next)) = self.part(offset)? {
+            let part = part.data;
+            if part.representation_start != 0 {
+                let source = pending
+                    .as_mut()
+                    .context("missing first indexed source fragment")?;
+                anyhow::ensure!(
+                    source.document.key == part.document.key,
+                    "out-of-order indexed fragment"
+                );
+                source.tape_length = source
+                    .tape_length
+                    .checked_add(part.tape_length)
+                    .context("indexed source size overflow")?;
+            } else {
+                if let Some(source) = pending.replace(part) {
+                    self.visit_indexed_file(source, &mut visit)?;
+                }
+            }
+            offset = next;
+        }
+        if let Some(source) = pending {
+            self.visit_indexed_file(source, &mut visit)?;
+        }
+        Ok(())
+    }
+
+    /// Projects the retained CLI metadata fields without reopening an original or its body.
+    fn visit_indexed_file(
+        &self,
+        source: SourcePart,
+        visit: &mut impl FnMut(serde_json::Value) -> Result<()>,
+    ) -> Result<()> {
+        let document = source.document;
+        let path = wire::RelativePath::new(document.locator.context("indexed source path")?)?;
+        self.permit
+            .check_path(&self.physical.library, &path)
+            .map_err(refused_error)?;
+        let metadata = document.metadata;
+        let tags = metadata
+            .get("frontmatter_tags")
+            .map(|tags| serde_json::from_str::<Vec<String>>(tags))
+            .transpose()?
+            .unwrap_or_default();
+        let descriptions = metadata
+            .get("frontmatter_descriptions")
+            .map(|descriptions| serde_json::from_str::<Vec<String>>(descriptions))
+            .transpose()?
+            .unwrap_or_default();
+        let modified = u64::try_from(source.original_version[3] as i64)
+            .unwrap_or(0)
+            .saturating_mul(1000)
+            .saturating_add(source.original_version[4] / 1_000_000);
+        visit(serde_json::json!({
+            "path": path.as_str(),
+            "title": metadata.get("frontmatter_title").unwrap_or(&document.title),
+            "media_type": mime_guess::from_path(path.as_str()).first_or_octet_stream().to_string(),
+            "size": document.size,
+            "modified": modified,
+            "sha256": document.digest,
+            "tags": tags,
+            "description": descriptions.join(" "),
+            "status": source.status,
+            "warnings": source.warnings,
+            "extracted_bytes": source.tape_length,
+        }))
+    }
+
+    /// Returns the sealed publication's counts and bounded warning summary.
+    pub fn index_status(&self, library: &crate::KnowledgeBase) -> Result<serde_json::Value> {
+        let indexed_at = self.indexed_at()?;
+        let data = &self.physical.data;
+        Ok(serde_json::json!({
+            "root": library.root,
+            "name": library.config.name,
+            "indexed_at": indexed_at,
+            "files": data.coverage.observations - data.coverage.tombstones,
+            "vectors": data.vector_rows,
+            "embedding": data.model,
+            "warnings": data.index_warnings,
+        }))
+    }
+
     #[cfg(test)]
     pub(in crate::native_service) fn test_unpinned_header_opens(&self) -> usize {
         TEST_UNPINNED_HEADERS.with(std::cell::Cell::get)
@@ -725,7 +828,8 @@ impl NativeLibraryService {
                 && data.original_root == original_root
                 && data.stage_root == pointer.stage_root
                 && data.machinery == admitted::build_identity()
-                && data.index_filter.as_deref() == self.corpus_filter.fingerprint(),
+                && data.index_filter.as_deref() == self.corpus_filter.fingerprint()
+                && data.index_text_limit == self.index_text_limit.fingerprint(),
             "whole tuple consuming/root identity differs; rebuild required"
         );
         anyhow::ensure!(

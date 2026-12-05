@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 
 #[path = "inventory_corpus_query.rs"]
 mod query;
+pub(in crate::native_service) use query::QueryBudgetExhausted;
 pub use query::{
     EncodedResponse, NativeBm25Run, NativeMetadataRun, NativePartitionResult,
     NativeQueryAnnotations, NativeQueryController, NativeQueryEmbedding, NativeQueryInputs,
@@ -77,6 +78,9 @@ struct SourcePart {
     representation_digest: String,
     format: String,
     status: String,
+    /// Bounded extraction diagnostics retained once per indexed source.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
     document: Document,
 }
 #[derive(Serialize, Deserialize)]
@@ -169,6 +173,9 @@ pub struct NativeCorpusDraft {
     shards: u64,
     rows: u64,
     source_bytes: u64,
+    extracted: usize,
+    warnings: Vec<String>,
+    warning_count: usize,
     lexical_done: bool,
     // All actual data/FD/client/page objects above die BEFORE this metadata/write-window loan.
     work: Option<Work>,
@@ -321,6 +328,9 @@ impl NativeRefreshJob {
             shards: 0,
             rows: 0,
             source_bytes: 0,
+            extracted: 0,
+            warnings: Vec::new(),
+            warning_count: 0,
             lexical_done: false,
             work: None,
         }
@@ -503,6 +513,58 @@ impl NativeCorpusDraft {
     pub fn counts(&self) -> (u64, u64, u64) {
         (self.sources, self.shards, self.rows)
     }
+    /// Summarizes the durable lexical generation without retaining per-source bodies or warnings.
+    pub(crate) fn index_report(&self) -> Result<crate::IndexReport> {
+        anyhow::ensure!(self.publication_is_durable(), "native index is unselected");
+        let generation = self
+            .files
+            .as_ref()
+            .context("native index files")?
+            .stage
+            .path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("native index generation name")?
+            .to_owned();
+        let files = usize::try_from(self.coverage.observations - self.coverage.tombstones)?;
+        Ok(crate::IndexReport {
+            files,
+            excluded: self.coverage.excluded,
+            extracted: self.extracted,
+            metadata_only: files - self.extracted,
+            vectors: 0,
+            reused: 0,
+            warnings: self.index_warnings(),
+            generation,
+        })
+    }
+
+    /// Returns a bounded diagnostic summary shared by the report and sealed metadata.
+    fn index_warnings(&self) -> Vec<String> {
+        let mut warnings = self.warnings.clone();
+        if self.warning_count > warnings.len() {
+            warnings.push(format!(
+                "{} more index warnings",
+                self.warning_count - warnings.len()
+            ));
+        }
+        warnings
+    }
+
+    /// Records each source once and limits diagnostic memory inside the corpus metadata envelope.
+    fn record_extraction(
+        &mut self,
+        extraction: &knowledge_processing::extract::Extraction,
+        hint: &str,
+    ) {
+        self.extracted += usize::from(!extraction.text.is_empty());
+        self.warning_count += extraction.warnings.len();
+        for warning in extraction.warnings.iter().take(32 - self.warnings.len()) {
+            self.warnings
+                .push(format!("{:.512}: {:.512}", hint, warning,));
+        }
+    }
+
     /// Actual generated namespace for bounded inspection/recovery, not a new disclosure/write grant.
     #[cfg(test)]
     pub(in crate::native_service) fn staging_directory(&self) -> Result<&File> {
@@ -970,7 +1032,12 @@ impl NativeCorpusDraft {
                     .metadata()?
                     .len();
                 let claim = self.claim.take().expect("actual owned Claim");
-                let input = match processing.extract_corpus_input(claim, max_bytes, None) {
+                let prefix = self
+                    .job
+                    .cause
+                    .index_text_limit
+                    .prefix(processing.source().hint());
+                let input = match processing.extract_corpus_input(claim, max_bytes, prefix) {
                     Ok(input) => input,
                     Err(error) => {
                         let (processing, claim, cause) = error.into_parts();
@@ -1156,6 +1223,7 @@ impl NativeCorpusDraft {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or(hint);
+        self.record_extraction(extraction, hint);
         let tape_start = self.files.as_ref().expect("files").tape.metadata()?.len();
         let (fm_title, fm_descriptions, fm_tags, has_frontmatter) =
             if extraction.format == "markdown" || hint.ends_with(".md") {
@@ -1253,6 +1321,16 @@ impl NativeCorpusDraft {
                 representation_digest: representation.digest.clone(),
                 format: extraction.format.clone(),
                 status: extraction.status.clone(),
+                warnings: if position == 0 {
+                    extraction
+                        .warnings
+                        .iter()
+                        .take(4)
+                        .map(|warning| warning.chars().take(512).collect())
+                        .collect()
+                } else {
+                    Vec::new()
+                },
                 document,
             };
             let bytes = frame_bytes(&part)?;
@@ -1421,6 +1499,7 @@ impl NativeCorpusDraft {
         self.tuple.take();
         self.files.take();
         self.selection.take();
+        self.warnings = Vec::new();
         self.work.take();
     }
 }

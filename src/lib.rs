@@ -1887,6 +1887,9 @@ pub struct Config {
     /// Optional library-relative globs pruned before indexing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub index_exclude: Vec<String>,
+    /// Prefix policy for direct text in the configured file extensions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_text_limit: Option<IndexTextLimit>,
     /// Stable UUID lineage for portable indexes; absent until an explicit legacy index upgrade.
     #[serde(default)]
     pub library_id: Option<String>,
@@ -1901,7 +1904,66 @@ pub struct Config {
     pub whisper_model: Option<PathBuf>,
 }
 
+/// Per-file index text limit for selected direct-text extensions.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct IndexTextLimit {
+    /// Maximum original UTF-8 bytes to index. Zero selects metadata only.
+    pub max_bytes: usize,
+    /// Lowercase filename extensions without their leading dot.
+    pub extensions: Vec<String>,
+}
+
+impl Default for IndexTextLimit {
+    /// Limits common generated structured text while preserving other source extraction.
+    fn default() -> Self {
+        Self {
+            max_bytes: 16 * 1024,
+            extensions: ["json", "jsonl", "ndjson"].map(str::to_owned).to_vec(),
+        }
+    }
+}
+
+impl IndexTextLimit {
+    /// Refuses extension lists or byte limits outside the bounded index policy.
+    fn validate(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.max_bytes <= MAX_TEXT_BYTES
+                && self.extensions.len() <= 64
+                && self.extensions.iter().all(|extension| {
+                    (1..=16).contains(&extension.len())
+                        && extension
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                }),
+            "invalid index_text_limit: expected at most 64 lowercase extensions and max_bytes between 0 and {MAX_TEXT_BYTES}",
+        );
+        Ok(())
+    }
+
+    /// Selects a prefix bound for a source hint by its case-insensitive extension.
+    fn prefix(&self, path: &Path) -> Option<usize> {
+        let extension = path.extension()?.to_str()?;
+        self.extensions
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(extension))
+            .then_some(self.max_bytes)
+    }
+
+    /// Binds generated text to the library's effective policy.
+    fn fingerprint(&self) -> String {
+        hex::encode(Sha256::digest(
+            serde_json::to_vec(self).expect("serializable index text limit"),
+        ))
+    }
+}
+
 impl Config {
+    /// Returns the effective prefix policy for both index producers.
+    fn index_text_limit(&self) -> IndexTextLimit {
+        self.index_text_limit.clone().unwrap_or_default()
+    }
+
     /// Selects the declared authored text root or the retained layout for legacy manifests.
     fn corpus_text_root(&self) -> knowledge_core::manifest::TextRoot {
         self.text_root
@@ -2232,6 +2294,7 @@ impl KnowledgeBase {
             name: name.to_owned(),
             text_root: Some(knowledge_core::manifest::TextRoot::Pages),
             index_exclude: Vec::new(),
+            index_text_limit: None,
             library_id: Some(uuid::Uuid::new_v4().to_string()),
             embedding: None,
             whisper_executable: None,
@@ -2535,6 +2598,7 @@ impl KnowledgeBase {
         child_rss_bytes: Option<u64>,
     ) -> Result<IndexReport> {
         let config = storage::read_config(&self.root)?;
+        let text_limit = config.index_text_limit();
         admitted::memory_funded(
             self,
             // Use one current manifest for the memory quote and the actual index walk.
@@ -2623,8 +2687,11 @@ impl KnowledgeBase {
                     } else {
                         String::new()
                     };
-                    let dependency_hash =
-                        format!("{}:{dependency_hash}", admitted::processor_identity());
+                    let prefix = text_limit.prefix(&original);
+                    let dependency_hash = format!(
+                        "{}:{prefix:?}:{dependency_hash}",
+                        admitted::processor_identity()
+                    );
                     let mut record = if !options.force
                         && previous.get(relative.as_str()).is_some_and(|r| {
                             r.sha256 == hash && r.dependency_hash == dependency_hash
@@ -2632,10 +2699,11 @@ impl KnowledgeBase {
                         report.reused += 1;
                         (*previous[relative.as_str()]).clone()
                     } else {
-                        let extraction = knowledge_processing::extract::extract_file_funded(
+                        let extraction = knowledge_processing::extract::extract_index_file_funded(
                             &stage.file,
                             &path,
                             MAX_TEXT_BYTES,
+                            prefix,
                             child_rss_bytes,
                             funding,
                         );
@@ -3342,6 +3410,8 @@ pub mod native_service {
             text_root: Option<knowledge_core::manifest::TextRoot>,
             #[serde(default)]
             index_exclude: Vec<String>,
+            #[serde(default)]
+            index_text_limit: Option<IndexTextLimit>,
         }
         let mut bytes = Vec::new();
         open_marker(root)
@@ -3355,7 +3425,9 @@ pub mod native_service {
         );
         let settings: Settings = serde_json::from_slice(&bytes)?;
         anyhow::ensure!(
-            settings.library_id == config.library_id && settings.text_root == config.text_root,
+            settings.library_id == config.library_id
+                && settings.text_root == config.text_root
+                && settings.index_text_limit == config.index_text_limit,
             "selected library identity changed",
         );
         let filter = knowledge_local::CorpusFilter::compile(
@@ -3373,6 +3445,7 @@ pub mod native_service {
         selection: Selection,
         library: wire::Id,
         corpus_filter: knowledge_local::CorpusFilter,
+        index_text_limit: IndexTextLimit,
         runtime: Runtime,
         host: Mutex<LibraryHost>,
     }
@@ -3455,6 +3528,7 @@ pub mod native_service {
             };
             let service = Self {
                 corpus_filter,
+                index_text_limit: current.config.index_text_limit(),
                 runtime: Runtime::new(authority.clone()),
                 authority,
                 selection: selection.clone(),

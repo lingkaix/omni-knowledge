@@ -3,7 +3,6 @@
 mod corpus;
 use super::*;
 use crate::native_service::source::{refused_error, selected_context};
-pub(in crate::native_service) use corpus::parse_frontmatter_fields;
 pub use corpus::{
     EncodedResponse, NativeBm25Run, NativeCorpusCoverage, NativeCorpusDraft, NativeCorpusError,
     NativeCorpusProgress, NativeCorpusRetirement, NativeMetadataRun, NativePartitionResult,
@@ -14,6 +13,7 @@ pub use corpus::{
     NativeScanOccurrence, NativeScanRun, NativeSemanticRun, NativeTupleQuery, NativeTupleRead,
     NativeWholeSemanticRun,
 };
+pub(in crate::native_service) use corpus::{QueryBudgetExhausted, parse_frontmatter_fields};
 use knowledge_core::admission::Account;
 use knowledge_core::jobs::{Claim, Key, Submission, Submitted};
 
@@ -61,6 +61,7 @@ pub(in crate::native_service) struct RefreshCause {
     processor: knowledge_core::data::ContentDigest,
     inventory: NativeInventory,
     model: Option<NativeEmbeddingSelection>,
+    index_text_limit: crate::IndexTextLimit,
     // Actual descriptor/context/model fields die before known-settled metadata credit.
     _funding: InventoryCredit,
 }
@@ -333,6 +334,7 @@ impl NativeLibraryService {
             command,
             model_facts,
             receiver.as_ref().map(|d| d.as_str()),
+            &self.index_text_limit,
         ))?;
         let version =
             knowledge_core::data::ContentDigest::new(hex::encode(Sha256::digest(&descriptor)))?;
@@ -356,6 +358,7 @@ impl NativeLibraryService {
             processor,
             inventory,
             model,
+            index_text_limit: self.index_text_limit.clone(),
             _funding: funding,
         });
         cause.check()?;

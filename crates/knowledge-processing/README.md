@@ -6,6 +6,10 @@ The unchanged mature `embedding::EmbeddingClient` is a compatibility/protocol DA
 [Processing](../../docs/specs/processing.md) owns formats and clocks; [storage](../../docs/specs/storage.md#effective-resource-accounting) owns resource accounting.
 There is no second queue, resource pool, fabricated content digest, disabled processor, or metadata-only substitute for an admission failure.
 
+The funded index extractor can read a bounded direct-text prefix from a verified original descriptor.
+A prefix limit drops an incomplete final UTF-8 code point and reports partial coverage.
+Opaque formats keep their independent parser limits.
+
 ## Fund the actual call
 
 Production reuses `knowledge_core::admission::Account::current()` from Core P1 `d51cdde` / local prerequisite `e6b7f0c`.

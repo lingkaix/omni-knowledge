@@ -1052,8 +1052,8 @@ impl NativeWholeSemanticRun {
         )
     }
     fn note_failure(&mut self, error: anyhow::Error) {
-        let error = if self.query.cause.reads.check().is_err() {
-            error.context(QueryBudgetExhausted)
+        let error = if let Some(reason) = self.query.cause.reads.refusal() {
+            error.context(reason)
         } else {
             error
         };
@@ -1071,7 +1071,7 @@ impl NativeWholeSemanticRun {
             .map(|error| format!("{error:#}"))
             .unwrap_or_else(|| "actual native embedding refused".to_owned());
         let recorded = if exhausted {
-            anyhow::Error::msg(message).context(QueryBudgetExhausted)
+            anyhow::Error::msg(message).context(QueryBudgetExhausted::Other)
         } else {
             anyhow::Error::msg(message)
         };

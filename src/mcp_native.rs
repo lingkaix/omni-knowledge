@@ -60,9 +60,7 @@ const LEGACY_MAX_MILLIS: u64 = 600_000;
 /// shard members and repeated observations, so an independent object ceiling would vary with
 /// partitioning. The byte, clock, and memory ceilings still apply, as do explicit Query budgets.
 const QUERY_MAX_FILES: u64 = wire::MAX_SAFE_INTEGER;
-/// MiniZip on that corpus exhausted 64 MiB (67_108_788 bytes), 96 MiB
-/// (100_653_358 bytes), and 256 MiB (268_435_316 bytes, 1494 objects).
-/// 384 MiB finished the same walk.
+/// Foreground Query admits 2 GiB of aggregate reads independently of its memory envelope.
 const QUERY_MAX_BYTES: u64 = 2 * 1024 * MIB;
 /// A 60_000 ms query claim stopped inside the walk. The deadline matches the
 /// 90 s watch limit. MiniZip then finished in 68.6 s.
@@ -162,7 +160,7 @@ impl NativeQueryHost {
                     .connect_selected(&selection, TransportFacts::OwnerStdio)
                     .map_err(refusal)?;
                 let deadline = refresh_deadline(LEGACY_MAX_MILLIS)?;
-                run_refresh(&service, &owner, &session, deadline, true)?;
+                run_refresh(&service, &owner, &session, deadline, true, false)?;
                 owner
                     .set_policy(&selection, policy(read_only))
                     .map_err(refusal)?;
@@ -689,25 +687,9 @@ pub struct LexicalRefresh {
 /// Refreshes one local library within the caller's wall-time budget using the native owner.
 /// A budget refusal or incomplete inventory returns an incomplete result with the previous selector.
 pub fn refresh_lexical(root: &Path, max_millis: u64) -> Result<LexicalRefresh> {
-    let deadline = refresh_deadline(max_millis)?;
-    let library = KnowledgeBase::open(root)?;
-    require_native_library(&library)?;
-    let result = (|| {
-        remaining_refresh_millis(deadline, Instant::now())?;
-        let _foreground = FOREGROUND
-            .lock()
-            .map_err(|_| refusal(wire::ErrorCode::Internal))?;
-        remaining_refresh_millis(deadline, Instant::now())?;
-        let (_, owner) = NativeAuthority::new();
-        let (service, selection) =
-            NativeLibraryService::ordinary_local_owned(library, policy(false), &owner)?;
-        let session = service
-            .connect_selected(&selection, TransportFacts::OwnerStdio)
-            .map_err(refusal)?;
-        run_refresh(&service, &owner, &session, deadline, false)
-    })();
+    let result = index_local(root, max_millis, false);
     let complete = match result {
-        Ok(()) => true,
+        Ok(_) => true,
         Err(error) if refresh_budget_refused(&error) || error.is::<IncompleteInventory>() => false,
         Err(error) => return Err(error),
     };
@@ -715,6 +697,109 @@ pub fn refresh_lexical(root: &Path, max_millis: u64) -> Result<LexicalRefresh> {
         complete,
         embeddings: false,
     })
+}
+
+/// Indexes the selected CLI library through its existing lexical or embedding owner.
+pub fn index_cli(
+    library: &KnowledgeBase,
+    options: &crate::IndexOptions,
+) -> Result<crate::IndexReport> {
+    if options.embeddings {
+        run_governed(library, GovernedOperation::Refresh, &mut io::sink())?;
+        return library.index(options);
+    }
+    // Reuse the explicit marker upgrade for older editable version-2 libraries.
+    if library.config.library_id.is_none() {
+        let _lock = library.writer_lock()?;
+        crate::storage::identity_for_index(library)?;
+    }
+    let current = KnowledgeBase::open(&library.root)?;
+    run_governed(&current, GovernedOperation::Refresh, &mut io::sink())?;
+    index_local(&current.root, LEGACY_MAX_MILLIS, true)
+}
+
+/// Uses the governed library's current path restrictions for local index operations.
+fn local_index_policy(library: &KnowledgeBase, read_only: bool) -> Result<LocalPolicy> {
+    let mut local = policy(read_only);
+    if crate::publication::LocalHistory::governs(library)? {
+        local.excluded_paths = crate::publication::LocalHistory::exclusions(library)?;
+    }
+    Ok(local)
+}
+
+/// Opens the existing native index for local metadata inspection with no refresh or original read.
+pub fn open_index_metadata(
+    library: &KnowledgeBase,
+) -> Result<Option<crate::native_service::NativeTupleRead>> {
+    if library.config.version != 2 || library.config.library_id.is_none() {
+        return Ok(None);
+    }
+    let (service, owner, selection) =
+        NativeLibraryService::ordinary_local(library.clone(), local_index_policy(library, true)?)?;
+    let session = service
+        .connect_selected(&selection, TransportFacts::OwnerStdio)
+        .map_err(refusal)?;
+    let request = foreground_query(
+        &[service.library_id().clone()],
+        "",
+        "files",
+        &[],
+        1,
+        false,
+        false,
+    )?;
+    let permit = service
+        .native_scope(&session, &request.command, None)
+        .map_err(refusal)?;
+    let tuple = match service.open_corpus_tuple(
+        &owner,
+        permit,
+        work(crate::native_service::NativeTupleRead::requirement())?,
+    ) {
+        Ok(tuple) => tuple,
+        Err(error)
+            if error.chain().any(|cause| {
+                cause
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|error| error.kind() == io::ErrorKind::NotFound)
+            }) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    if let Ok(modified) =
+        std::fs::metadata(library.root.join(".omni/current.json")).and_then(|meta| meta.modified())
+        && modified.duration_since(std::time::UNIX_EPOCH)?.as_millis()
+            > u128::from(tuple.indexed_at()?)
+    {
+        return Ok(None);
+    }
+    Ok(Some(tuple))
+}
+
+/// Opens the same selected-root owner for direct index and reader refresh.
+fn index_local(root: &Path, max_millis: u64, explicit: bool) -> Result<crate::IndexReport> {
+    let deadline = refresh_deadline(max_millis)?;
+    let library = KnowledgeBase::open(root)?;
+    require_native_library(&library)?;
+    remaining_refresh_millis(deadline, Instant::now())?;
+    let _foreground = FOREGROUND
+        .lock()
+        .map_err(|_| refusal(wire::ErrorCode::Internal))?;
+    remaining_refresh_millis(deadline, Instant::now())?;
+    let (_, owner) = NativeAuthority::new();
+    let local = if explicit {
+        local_index_policy(&library, false)?
+    } else {
+        policy(false)
+    };
+    let (service, selection) = NativeLibraryService::ordinary_local_owned(library, local, &owner)?;
+    let session = service
+        .connect_selected(&selection, TransportFacts::OwnerStdio)
+        .map_err(refusal)?;
+    run_refresh(&service, &owner, &session, deadline, false, explicit)?
+        .context("explicit index did not publish a generation")
 }
 
 /// Converts the caller's finite wall allowance into the shared monotonic deadline.
@@ -751,16 +836,24 @@ fn run_refresh(
     session: &Session,
     deadline: Instant,
     skip_if_current: bool,
-) -> Result<()> {
+    explicit: bool,
+) -> Result<Option<crate::IndexReport>> {
+    // Explicit index streams all admitted originals under the same fixed working memory.
+    // Implicit foreground refresh keeps its existing workload ceilings.
+    let (max_files, max_bytes) = if explicit {
+        (wire::MAX_SAFE_INTEGER, u64::MAX)
+    } else {
+        (LEGACY_MAX_FILES, LEGACY_MAX_BYTES)
+    };
     let max_millis = remaining_refresh_millis(deadline, Instant::now())?;
     let request = wire::decode_request(&serde_json::to_vec(
-        &serde_json::json!({"wire_version":1,"request_id":"native-refresh","command":{"op":"refresh","library_id":service.library_id(),"mount_ids":[],"verification":"full_hash","embeddings":false,"operation_id":"native-refresh","budget":{"max_files":LEGACY_MAX_FILES,"max_bytes":LEGACY_MAX_BYTES.to_string(),"max_millis":max_millis,"max_memory_bytes":"536870912"}}}),
+        &serde_json::json!({"wire_version":1,"request_id":"native-refresh","command":{"op":"refresh","library_id":service.library_id(),"mount_ids":[],"verification":"full_hash","embeddings":false,"operation_id":"native-refresh","budget":{"max_files":max_files,"max_bytes":max_bytes.to_string(),"max_millis":max_millis,"max_memory_bytes":"536870912"}}}),
     )?)?;
     let permit = service
         .native_scope(session, &request.command, None)
         .map_err(refusal)?;
     if skip_if_current && service.published_corpus_current(&permit) {
-        return Ok(());
+        return Ok(None);
     }
     let max_millis = remaining_refresh_millis(deadline, Instant::now())?;
     let mut scratch = holding(reservation(4 * MIB, 16 * MIB))?;
@@ -779,8 +872,8 @@ fn run_refresh(
         &Preflight {
             holding: &scratch,
             budget: Budget {
-                max_files: LEGACY_MAX_FILES,
-                max_bytes: LEGACY_MAX_BYTES,
+                max_files,
+                max_bytes,
                 max_millis,
                 max_memory_bytes: 4 * MIB,
             },
@@ -804,8 +897,8 @@ fn run_refresh(
             operation_id: "native-refresh",
             job_id: "native-refresh",
             budget: Budget {
-                max_files: LEGACY_MAX_FILES,
-                max_bytes: LEGACY_MAX_BYTES,
+                max_files,
+                max_bytes,
                 max_millis,
                 max_memory_bytes: 512 * MIB,
             },
@@ -834,8 +927,16 @@ fn run_refresh(
             }
         }
     };
+    let report = if failure.is_none() {
+        Some(draft.index_report())
+    } else {
+        None
+    };
     draft.finish_foreground(outcome)?;
-    failure.map_or(Ok(()), Err)
+    match failure {
+        Some(error) => Err(error),
+        None => report.transpose(),
+    }
 }
 
 /// A borrowed search result whose actual input owners recheck delivery.
@@ -1051,8 +1152,7 @@ impl<'a> NativeQueryReply<'a> {
                 code,
                 method,
             } => {
-                let _owning_error = cause;
-                let response = error_response(self.request_id.clone(), *code, *method);
+                let response = query_error_response(self.request_id.clone(), *code, *method, cause);
                 serde_json::to_writer(&mut *output, &response)?;
                 output.flush()?;
             }
@@ -1103,8 +1203,7 @@ impl<'a> NativeQueryReply<'a> {
                 code,
                 method,
             } => {
-                let _owning_error = cause;
-                let response = error_response(self.request_id.clone(), *code, *method);
+                let response = query_error_response(self.request_id.clone(), *code, *method, cause);
                 serde_json::to_writer(
                     &mut *output,
                     &serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":serde_json::to_string(&response)?}],"structuredContent":response,"isError":true}}),
@@ -1181,6 +1280,27 @@ pub fn legacy_request(
     case_sensitive: bool,
     image: bool,
 ) -> Result<wire::Request> {
+    foreground_query(
+        &host.library_ids(),
+        query,
+        mode,
+        tags,
+        limit,
+        case_sensitive,
+        image,
+    )
+}
+
+/// Encodes the local CLI Query defaults for the selected library IDs.
+fn foreground_query(
+    libraries: &[wire::Id],
+    query: &str,
+    mode: &str,
+    tags: &[String],
+    limit: usize,
+    case_sensitive: bool,
+    image: bool,
+) -> Result<wire::Request> {
     let methods = match mode {
         "bm25" => vec!["bm25"],
         "literal" => vec!["literal"],
@@ -1200,7 +1320,7 @@ pub fn legacy_request(
     } else {
         vec![query]
     };
-    wire::decode_request(&serde_json::to_vec(&serde_json::json!({"wire_version":1,"request_id":"foreground-query","command":{"op":"query","query":{"library_ids":host.library_ids(),"keywords":keywords,"methods":methods,"required_tags":tags,"case_sensitive":case_sensitive,"limit":limit,"image_query":null,"budget":{"max_files":QUERY_MAX_FILES,"max_bytes":QUERY_MAX_BYTES.to_string(),"max_millis":QUERY_MAX_MILLIS,"max_memory_bytes":"536870912"}}}}))?).map_err(Into::into)
+    wire::decode_request(&serde_json::to_vec(&serde_json::json!({"wire_version":1,"request_id":"foreground-query","command":{"op":"query","query":{"library_ids":libraries,"keywords":keywords,"methods":methods,"required_tags":tags,"case_sensitive":case_sensitive,"limit":limit,"image_query":null,"budget":{"max_files":QUERY_MAX_FILES,"max_bytes":QUERY_MAX_BYTES.to_string(),"max_millis":QUERY_MAX_MILLIS,"max_memory_bytes":"536870912"}}}}))?).map_err(Into::into)
 }
 
 /// Run a local published-corpus operation under the same selected read authority as Query.
@@ -1232,6 +1352,22 @@ pub fn run_governed(
         .native_scope(&host.session, &request.command, None)
         .map_err(refusal)?;
     governed_query::rules::execute(kb, permit, query, service.library_id(), operation, output)
+}
+
+/// Projects a fixed data-budget reason into either local Query response.
+fn query_error_response(
+    request_id: wire::Id,
+    code: wire::ErrorCode,
+    method: Option<wire::SearchMethod>,
+    cause: &anyhow::Error,
+) -> wire::Response {
+    let mut response = error_response(request_id, code, method);
+    if let wire::Result::Error { error } = &mut response.result
+        && let Some(message) = NativeTupleQuery::data_budget_message(cause)
+    {
+        error.message = message.into();
+    }
+    response
 }
 
 /// Fixed public error metadata; original owning failures remain with the synchronous reply.

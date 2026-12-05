@@ -390,12 +390,14 @@ fn run(arguments: &Arguments) -> Result<()> {
             }
             let mut reports = vec![];
             for library in libraries {
-                omni_knowledge::mcp_native::run_governed(
+                let report = omni_knowledge::mcp_native::index_cli(
                     &library,
-                    omni_knowledge::mcp_native::GovernedOperation::Refresh,
-                    &mut std::io::sink(),
+                    &IndexOptions {
+                        embeddings: *embeddings,
+                        force: *force,
+                    },
                 )?;
-                reports.push(serde_json::json!({"root":library.root,"report":library.index(&IndexOptions {embeddings:*embeddings,force:*force})?}));
+                reports.push(serde_json::json!({"root":library.root,"report":report}));
             }
             print(&reports, arguments.json)
         }
@@ -486,14 +488,25 @@ fn run(arguments: &Arguments) -> Result<()> {
                 Ok(())
             })
         }
-        Operation::List => print(
-            &kb.list()?
-                .iter()
-                .map(omni_knowledge::FileRecord::metadata_summary)
-                .collect::<Vec<_>>(),
-            arguments.json,
-        ),
-        Operation::Status => print(&kb.status()?, arguments.json),
+        Operation::List => {
+            if let Some(index) = omni_knowledge::mcp_native::open_index_metadata(&kb)? {
+                return print_index_list(&index, arguments.json);
+            }
+            print(
+                &kb.list()?
+                    .iter()
+                    .map(omni_knowledge::FileRecord::metadata_summary)
+                    .collect::<Vec<_>>(),
+                arguments.json,
+            )
+        }
+        Operation::Status => {
+            let status = match omni_knowledge::mcp_native::open_index_metadata(&kb)? {
+                Some(index) => index.index_status(&kb)?,
+                None => kb.status()?,
+            };
+            print(&status, arguments.json)
+        }
         Operation::Metadata {
             path,
             tags,
@@ -627,6 +640,35 @@ fn publication_command(operation: &Operation) -> Result<omni_knowledge::publicat
         },
         _ => bail!("invalid publication command"),
     })
+}
+
+/// Writes the local index list one source at a time under its tuple reader lease.
+fn print_index_list(
+    index: &omni_knowledge::native_service::NativeTupleRead,
+    compact: bool,
+) -> Result<()> {
+    let mut output = std::io::stdout().lock();
+    output.write_all(b"[")?;
+    let mut first = true;
+    index.visit_indexed_files(|row| {
+        if !first {
+            output.write_all(b",")?;
+        }
+        first = false;
+        if compact {
+            serde_json::to_writer(&mut output, &row)?;
+        } else {
+            output.write_all(b"\n")?;
+            serde_json::to_writer_pretty(&mut output, &row)?;
+        }
+        Ok(())
+    })?;
+    if !compact && !first {
+        output.write_all(b"\n")?;
+    }
+    output.write_all(b"]\n")?;
+    output.flush()?;
+    Ok(())
 }
 
 /// Prints serializable values as structured JSON or readable indented JSON.

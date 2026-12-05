@@ -267,25 +267,36 @@ impl NativeProcessing {
         max_bytes: usize,
         child_rss_bytes: Option<u64>,
     ) -> std::result::Result<NativeIndexInput, NativeExtractionError> {
-        self.extract_indexed_mode(claim, max_bytes, child_rss_bytes, false)
+        self.extract_indexed_mode(claim, max_bytes, None, child_rss_bytes, false)
     }
+    /// Extracts one corpus source with the selected library's direct-text prefix policy.
     pub(super) fn extract_corpus_input(
         self,
         claim: Claim,
         max_bytes: usize,
-        child_rss_bytes: Option<u64>,
+        text_prefix: Option<usize>,
     ) -> std::result::Result<NativeIndexInput, NativeExtractionError> {
-        self.extract_indexed_mode(claim, max_bytes, child_rss_bytes, true)
+        self.extract_indexed_mode(claim, max_bytes, text_prefix, None, true)
     }
+
+    /// Keeps actual extraction and representation facts under the same funded input owner.
     fn extract_indexed_mode(
         self,
         claim: Claim,
         max_bytes: usize,
+        text_prefix: Option<usize>,
         child_rss_bytes: Option<u64>,
         metadata: bool,
     ) -> std::result::Result<NativeIndexInput, NativeExtractionError> {
         let mut owner = self.run(claim, Inputs::default(), |processing, claim, inputs| {
-            indexed_value(processing, claim, inputs, max_bytes, child_rss_bytes)
+            indexed_value(
+                processing,
+                claim,
+                inputs,
+                max_bytes,
+                text_prefix,
+                child_rss_bytes,
+            )
         })?;
         let facts = (|| -> Result<_> {
             let processing = owner.processing.as_ref().expect("native processing owner");
@@ -394,7 +405,7 @@ impl NativeProcessing {
                     &mut processing.funding(claim)?,
                 )?;
                 let extracted =
-                    indexed_value(processing, claim, inputs, max_bytes, child_rss_bytes)?;
+                    indexed_value(processing, claim, inputs, max_bytes, None, child_rss_bytes)?;
                 Ok(Admitted {
                     value: NativeEmbeddingState {
                         provider: Some(provider),
@@ -617,6 +628,7 @@ fn indexed_value(
     claim: &mut Claim,
     inputs: &mut Inputs,
     max_bytes: usize,
+    text_prefix: Option<usize>,
     child_rss_bytes: Option<u64>,
 ) -> Result<Admitted<Extraction>> {
     processing
@@ -636,10 +648,11 @@ fn indexed_value(
         claim,
         expected: processing.key(),
     };
-    knowledge_processing::extract::extract_file_funded(
+    knowledge_processing::extract::extract_index_file_funded(
         processing.source().file()?,
         processing.source().hint(),
         max_bytes,
+        text_prefix,
         child_rss_bytes,
         &mut funding,
     )

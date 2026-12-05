@@ -52,6 +52,16 @@ Omni keeps the originals and prunes matched files from indexing. In the declared
 Run `omni --root LIBRARY --json index` to rebuild and see the `excluded` count.
 See the [corpus exclusion rules](docs/specs/storage.md#library-corpus-exclusions) for the pattern syntax and counting rules.
 
+## Limit Indexed Text From Generated Files
+
+Omni indexes up to 16 KiB of direct UTF-8 text per JSON, JSONL, or NDJSON file by default.
+The original stays listed with its full path, size, and digest.
+A truncated representation reports partial extraction coverage.
+Set `index_text_limit` in the library manifest to change the byte limit or its extensions.
+For a library whose generated reports also use Markdown, include `"md"` in the extension list.
+Run `omni --root LIBRARY --json index` to publish the searchable generation.
+See the [text prefix policy](docs/specs/storage.md#library-index-text-limit) for the manifest format.
+
 ## Connect An MCP Client
 
 Launch the canonical stdio server:
@@ -175,9 +185,11 @@ See the [rule push and health contract](docs/specs/search.md#governed-rule-push-
 
 ## Known Limits And Open Items
 
-- Native foreground refresh is bounded to 1,000 sources, 2 GiB of original input, and 512 MiB of memory per invocation.
+- Automatic foreground refresh is bounded to 1,000 sources, 2 GiB of original input, and 512 MiB of working memory per invocation.
+Explicit local lexical indexing streams the inventory and bounded text shards under the same working-memory ceiling.
+Query has a separate 2 GiB aggregate read budget.
 Text extraction uses an independent 8 MiB input and decoded-text limit.
-The index report lists files that exceed the extraction limit, and canonical search reports metadata-only coverage.
+The index report includes a bounded summary of extraction warnings, and canonical search carries source coverage.
 - There is no persistent CLI watch daemon; the native FSEvents API still needs Mac acceptance.
 - libraries created before 7852835 are pre-release format: re-run init and re-import.
 Initialize a new empty library and re-import the originals; the old library remains untouched and readable for inventory/preview.

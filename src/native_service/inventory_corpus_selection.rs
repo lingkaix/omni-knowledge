@@ -494,6 +494,7 @@ impl NativeLibraryService {
             || header.stage_root != pointer.stage_root
             || header.machinery != crate::admitted::build_identity()
             || header.index_filter.as_deref() != self.corpus_filter.fingerprint()
+            || header.index_text_limit != self.index_text_limit.fingerprint()
         {
             return Ok(false);
         }

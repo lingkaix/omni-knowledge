@@ -112,7 +112,7 @@ impl<'a> NativeQueryInputs<'a> {
     fn check(&self) -> Result<()> {
         self.reads.check()?;
         self.permit.check().map_err(refused_error)?;
-        anyhow::ensure!(Instant::now() < self.deadline, QueryBudgetExhausted);
+        anyhow::ensure!(Instant::now() < self.deadline, QueryBudgetExhausted::Other);
         Ok(())
     }
     fn begin(&mut self) -> Result<()> {
@@ -194,7 +194,7 @@ impl<'a> NativeQueryInputs<'a> {
                 >= (self.plans.len() as u64)
                     .checked_mul(2)
                     .context("input object overflow")?,
-            QueryBudgetExhausted
+            QueryBudgetExhausted::Other
         );
         // Quote every ACTUAL selected policy before the FIRST input FD. A late library with
         // larger exclusions must not discover an unpaid context after earlier reads.
@@ -265,7 +265,7 @@ impl<'a> NativeQueryInputs<'a> {
                             as u64,
                         max_memory_bytes: 4 * 1024 * 1024,
                     };
-                    anyhow::ensure!(limits.max_millis > 0, QueryBudgetExhausted);
+                    anyhow::ensure!(limits.max_millis > 0, QueryBudgetExhausted::Other);
                     let inventory = plan.service.inventory_for_query(
                         plan.owner,
                         &self.permit,

@@ -5,7 +5,8 @@ mod input;
 pub use input::{NativeQueryInputs, NativeQueryLibraryInput};
 #[path = "inventory_corpus_query_budget.rs"]
 mod budget;
-pub(super) use budget::{DataAmount, QueryBudgetExhausted, ReadAllowance};
+pub(in crate::native_service) use budget::QueryBudgetExhausted;
+pub(super) use budget::{DataAmount, ReadAllowance};
 #[path = "inventory_corpus_controller.rs"]
 mod controller;
 pub use controller::{
@@ -573,16 +574,20 @@ impl NativeTupleQuery {
         let spent = inputs.libraries.iter().try_fold(0u64, |n, scope| {
             n.checked_add(scope.reader.physical.input_reads.used())
                 .and_then(|n| n.checked_add(scope.inventory.owner.input_bytes))
-                .ok_or(QueryBudgetExhausted)
+                .ok_or(QueryBudgetExhausted::Bytes)
         })?;
         let objects = inputs.libraries.iter().try_fold(0u64, |n, scope| {
             n.checked_add(scope.inventory.owner.input_objects)
                 .and_then(|n| n.checked_add(scope.reader.physical.input_reads.amount().objects))
-                .ok_or(QueryBudgetExhausted)
+                .ok_or(QueryBudgetExhausted::Objects)
         })?;
         anyhow::ensure!(
-            spent <= query.budget.max_bytes.get() && objects <= query.budget.max_files.get(),
-            QueryBudgetExhausted
+            spent <= query.budget.max_bytes.get(),
+            QueryBudgetExhausted::Bytes
+        );
+        anyhow::ensure!(
+            objects <= query.budget.max_files.get(),
+            QueryBudgetExhausted::Objects
         );
         Ok(Self {
             cause: Arc::new(QueryCause {
@@ -745,10 +750,11 @@ impl NativeTupleQuery {
                         }
                     }
                     let page = retained.as_ref().expect("actual decoder page");
-                    if page.issue() == Some(&knowledge_storage::Error::Budget)
-                        || (!page.complete() && page.next_offset() == offset)
-                    {
-                        return Err(QueryBudgetExhausted.into());
+                    if page.issue() == Some(&knowledge_storage::Error::Budget) {
+                        return Err(QueryBudgetExhausted::Bytes.into());
+                    }
+                    if !page.complete() && page.next_offset() == offset {
+                        return Err(QueryBudgetExhausted::Other.into());
                     }
                     // Corpus pages stop on the 2MiB replay bound. A smaller leftover
                     // allowance stops earlier and hides rows that are on the real page.
@@ -759,7 +765,7 @@ impl NativeTupleQuery {
                         && allowed < budget.max_files
                         && page.read_objects() >= allowed
                     {
-                        return Err(QueryBudgetExhausted.into());
+                        return Err(QueryBudgetExhausted::Objects.into());
                     }
                     let spent = DataAmount {
                         bytes: page.read_bytes(),
@@ -770,16 +776,21 @@ impl NativeTupleQuery {
                 })
         })();
         result.map_err(|cause| {
-            let budget = cause.is::<QueryBudgetExhausted>()
-                || cause.downcast_ref::<knowledge_storage::Error>()
-                    == Some(&knowledge_storage::Error::Budget);
+            let budget = cause
+                .downcast_ref::<QueryBudgetExhausted>()
+                .copied()
+                .or_else(|| {
+                    (cause.downcast_ref::<knowledge_storage::Error>()
+                        == Some(&knowledge_storage::Error::Budget))
+                    .then_some(QueryBudgetExhausted::Other)
+                });
             let loan = match retained {
                 Some(page) => NativeQueryPageLoan::Page(page),
                 None => NativeQueryPageLoan::Funding(funding.expect("actual refused page credit")),
             };
             let error = anyhow::Error::new(NativeQueryPageRefusal { cause, loan });
-            if budget {
-                error.context(QueryBudgetExhausted)
+            if let Some(reason) = budget {
+                error.context(reason)
             } else {
                 error
             }

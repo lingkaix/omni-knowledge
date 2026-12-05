@@ -1,13 +1,34 @@
 //! Data ceilings within ACTUAL already prepaid scope/Claim resources.
 //! No Core account/queue/promise/refund/source grant or permission cache is constructed here.
 use super::*;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 /// Fixed typed refusal, never source absence/empty success or an admission grant.
-#[derive(Debug)]
-pub(in crate::native_service) struct QueryBudgetExhausted;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::native_service) enum QueryBudgetExhausted {
+    /// Another applicable limit stopped the stage.
+    Other,
+    /// The aggregate admitted read bytes reached their ceiling.
+    Bytes,
+    /// The aggregate admitted object examinations reached their ceiling.
+    Objects,
+}
+impl QueryBudgetExhausted {
+    /// Fixed public diagnostic for an exhausted data counter.
+    pub(super) fn data_message(self) -> Option<&'static str> {
+        match self {
+            Self::Bytes => Some("actual Query byte budget exhausted"),
+            Self::Objects => Some("actual Query object budget exhausted"),
+            Self::Other => None,
+        }
+    }
+}
+
 impl std::fmt::Display for QueryBudgetExhausted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("actual Query data budget exhausted")
+        f.write_str(
+            self.data_message()
+                .unwrap_or("actual Query budget exhausted"),
+        )
     }
 }
 impl std::error::Error for QueryBudgetExhausted {}
@@ -23,7 +44,7 @@ pub(in crate::native_service) struct DataAmount {
 pub(in crate::native_service) struct ReadAllowance {
     used: AtomicU64,
     objects: AtomicU64,
-    denied: AtomicBool,
+    denied: AtomicU8,
     io: std::sync::Mutex<()>,
 }
 impl ReadAllowance {
@@ -37,7 +58,7 @@ impl ReadAllowance {
         Self {
             used: AtomicU64::new(amount.bytes),
             objects: AtomicU64::new(amount.objects),
-            denied: AtomicBool::new(false),
+            denied: AtomicU8::new(0),
             io: std::sync::Mutex::new(()),
         }
     }
@@ -50,14 +71,42 @@ impl ReadAllowance {
             objects: self.objects.load(Ordering::Relaxed),
         }
     }
+    /// Returns the first terminal data refusal, including on later reads.
     pub(in crate::native_service) fn check(&self) -> Result<()> {
-        if self.denied.load(Ordering::Relaxed) {
-            Err(QueryBudgetExhausted.into())
-        } else {
-            Ok(())
+        self.refusal().map_or(Ok(()), |reason| Err(reason.into()))
+    }
+
+    /// Supplies the original data reason after a downstream adapter maps its error.
+    pub(super) fn refusal(&self) -> Option<QueryBudgetExhausted> {
+        match self.denied.load(Ordering::Relaxed) {
+            0 => None,
+            1 => Some(QueryBudgetExhausted::Bytes),
+            2 => Some(QueryBudgetExhausted::Objects),
+            _ => unreachable!("only a data ceiling can stop the allowance"),
         }
     }
-    fn add(&self, counter: &AtomicU64, amount: u64, limit: u64) -> Result<()> {
+
+    /// Records a terminal refusal while the caller holds the I/O lock.
+    fn refuse(&self, reason: QueryBudgetExhausted) -> anyhow::Error {
+        self.denied.store(
+            match reason {
+                QueryBudgetExhausted::Bytes => 1,
+                QueryBudgetExhausted::Objects => 2,
+                QueryBudgetExhausted::Other => unreachable!("not a data ceiling"),
+            },
+            Ordering::Relaxed,
+        );
+        reason.into()
+    }
+
+    /// Charges one of the two data counters against its own ceiling.
+    fn add(
+        &self,
+        counter: &AtomicU64,
+        amount: u64,
+        limit: u64,
+        reason: QueryBudgetExhausted,
+    ) -> Result<()> {
         self.check()?;
         if counter
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
@@ -65,8 +114,7 @@ impl ReadAllowance {
             })
             .is_err()
         {
-            self.denied.store(true, Ordering::Relaxed);
-            return Err(QueryBudgetExhausted.into());
+            return Err(self.refuse(reason));
         }
         Ok(())
     }
@@ -75,14 +123,14 @@ impl ReadAllowance {
             .io
             .lock()
             .map_err(|_| anyhow::anyhow!("actual Query read allowance poisoned"))?;
-        self.add(&self.used, bytes, limit)
+        self.add(&self.used, bytes, limit, QueryBudgetExhausted::Bytes)
     }
     pub(in crate::native_service) fn admit_object(&self, limit: u64) -> Result<()> {
         let _io = self
             .io
             .lock()
             .map_err(|_| anyhow::anyhow!("actual Query read allowance poisoned"))?;
-        self.add(&self.objects, 1, limit)
+        self.add(&self.objects, 1, limit, QueryBudgetExhausted::Objects)
     }
     /// Exclude competing admissions while the existing synchronous M1 decoder owns its complete
     /// possible byte/object span. Only known unconsumed DATA returns; Core holdings never change.
@@ -101,22 +149,22 @@ impl ReadAllowance {
             bytes: limit
                 .bytes
                 .checked_sub(before.bytes)
-                .ok_or(QueryBudgetExhausted)?,
+                .filter(|n| *n > 0)
+                .ok_or_else(|| self.refuse(QueryBudgetExhausted::Bytes))?,
             objects: limit
                 .objects
                 .checked_sub(before.objects)
-                .ok_or(QueryBudgetExhausted)?,
+                .filter(|n| *n > 0)
+                .ok_or_else(|| self.refuse(QueryBudgetExhausted::Objects))?,
         };
-        if left.bytes == 0 || left.objects == 0 {
-            self.denied.store(true, Ordering::Relaxed);
-            return Err(QueryBudgetExhausted.into());
-        }
         self.used.store(limit.bytes, Ordering::Relaxed);
         self.objects.store(limit.objects, Ordering::Relaxed);
         let (value, spent) = call(left)?;
-        if spent.bytes > left.bytes || spent.objects > left.objects {
-            self.denied.store(true, Ordering::Relaxed);
-            return Err(QueryBudgetExhausted.into());
+        if spent.bytes > left.bytes {
+            return Err(self.refuse(QueryBudgetExhausted::Bytes));
+        }
+        if spent.objects > left.objects {
+            return Err(self.refuse(QueryBudgetExhausted::Objects));
         }
         self.used
             .store(before.bytes + spent.bytes, Ordering::Relaxed);
@@ -128,27 +176,37 @@ impl ReadAllowance {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A terminal byte refusal survives later attempts to admit objects.
     #[test]
     fn exact_read_ceiling_is_terminal_and_never_a_fresh_counter() {
         let budget = ReadAllowance::new(0);
         budget.admit(4, 4).unwrap();
         assert_eq!(budget.used(), 4);
-        assert!(budget.admit(1, 4).unwrap_err().is::<QueryBudgetExhausted>());
-        assert!(budget.admit(0, 1000).is_err());
+        assert_eq!(
+            budget.admit(1, 4).unwrap_err().downcast_ref(),
+            Some(&QueryBudgetExhausted::Bytes)
+        );
+        assert_eq!(
+            budget.admit_object(1000).unwrap_err().downcast_ref(),
+            Some(&QueryBudgetExhausted::Bytes)
+        );
     }
+    /// A terminal object refusal survives later attempts to admit bytes.
     #[test]
     fn object_examinations_including_unavailable_are_terminal_work() {
         let budget = ReadAllowance::new(0);
         budget.admit_object(1).unwrap();
         assert_eq!(budget.amount().objects, 1);
-        assert!(
-            budget
-                .admit_object(1)
-                .unwrap_err()
-                .is::<QueryBudgetExhausted>()
+        assert_eq!(
+            budget.admit_object(1).unwrap_err().downcast_ref(),
+            Some(&QueryBudgetExhausted::Objects)
         );
-        assert!(budget.admit(0, 1000).is_err());
+        assert_eq!(
+            budget.admit(0, 1000).unwrap_err().downcast_ref(),
+            Some(&QueryBudgetExhausted::Objects)
+        );
     }
+    /// A failed opaque decoder retains its possible reads under the same allowance.
     #[test]
     fn opaque_sync_read_keeps_whole_span_until_known_cursor_returns() {
         let budget = ReadAllowance::from_amount(DataAmount {

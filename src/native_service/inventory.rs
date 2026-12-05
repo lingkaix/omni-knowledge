@@ -508,9 +508,10 @@ impl NativeLibraryService {
                         + replay.checkpoints.len()
                         + replay.event_cursors.len()) as u64,
             );
+            anyhow::ensure!(Instant::now() < deadline, knowledge_storage::Error::Budget);
             anyhow::ensure!(
-                Instant::now() < deadline && replay.issue != Some(knowledge_storage::Error::Budget),
-                knowledge_storage::Error::Budget
+                replay.issue != Some(knowledge_storage::Error::Budget),
+                job::QueryBudgetExhausted::Bytes
             );
             anyhow::ensure!(
                 replay.issue.is_none(),

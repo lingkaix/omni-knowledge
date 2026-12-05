@@ -82,6 +82,19 @@ pub fn extract_file_funded(
     child_rss_bytes: Option<u64>,
     funding: &mut Funding<'_>,
 ) -> Result<Admitted<Extraction>> {
+    extract_index_file_funded(file, hint, max_bytes, None, child_rss_bytes, funding)
+}
+
+/// Extract an indexed file, limiting direct UTF-8 input to a prefix when requested.
+/// Opaque formats retain their independent parser limits. The caller verifies the full original.
+pub fn extract_index_file_funded(
+    file: &File,
+    hint: &Path,
+    max_bytes: usize,
+    text_prefix: Option<usize>,
+    child_rss_bytes: Option<u64>,
+    funding: &mut Funding<'_>,
+) -> Result<Admitted<Extraction>> {
     admission::current()?;
     funding.checkpoint()?;
     if max_bytes == 0 {
@@ -99,18 +112,7 @@ pub fn extract_file_funded(
         .unwrap_or("")
         .to_ascii_lowercase();
     let format = classify(&extension);
-    if metadata.len() > max_bytes as u64 {
-        return Ok(Admitted {
-            value: metadata_only(
-                &format,
-                format!("Source exceeds the {max_bytes}-byte extraction limit"),
-            ),
-            retained: Vec::new(),
-        });
-    }
-    let capacity = usize::try_from(metadata.len())?
-        .checked_add(1)
-        .context("Source size overflow")?;
+    // Keep the normal input limit for opaque parsers, including a PDF with a misleading suffix.
     let mut magic = [0u8; 5];
     #[cfg(unix)]
     {
@@ -123,12 +125,29 @@ pub fn extract_file_funded(
         format
     };
     let child_needed = opaque_mode(&detected) || matches!(detected.as_str(), "doc" | "rtf");
+    let prefix = text_prefix
+        .filter(|_| !child_needed)
+        .map(|n| n.min(max_bytes));
+    if metadata.len() > max_bytes as u64 && prefix.is_none() {
+        return Ok(Admitted {
+            value: metadata_only(
+                &detected,
+                format!("Source exceeds the {max_bytes}-byte extraction limit"),
+            ),
+            retained: Vec::new(),
+        });
+    }
+    let extent = metadata.len().min(prefix.unwrap_or(max_bytes) as u64);
+    let limited = extent < metadata.len();
+    let capacity = usize::try_from(extent)?
+        .checked_add(usize::from(!limited))
+        .context("Source size overflow")?;
     let cap = crate::opaque::transport_cap(max_bytes);
     let output = if child_needed {
         cap.checked_mul(8)
             .ok_or(admission::AdmitError::TooLargeMemory)?
     } else {
-        metadata.len()
+        extent
     };
     let mut credits = Credits::new(
         funding,
@@ -185,6 +204,8 @@ pub fn extract_file_funded(
                 warnings: vec![format!("{error:#}")],
             },
         }
+    } else if limited {
+        parse_text_prefix(&detected, &extension, &bytes, extent as usize)?
     } else {
         parse_loaded(&detected, &extension, &bytes, max_bytes)?
     };
@@ -196,6 +217,30 @@ pub fn extract_file_funded(
         value: extraction,
         retained,
     })
+}
+
+/// Decodes only the capped bytes and drops an incomplete trailing UTF-8 code point.
+fn parse_text_prefix(
+    format: &str,
+    extension: &str,
+    bytes: &[u8],
+    limit: usize,
+) -> Result<Extraction> {
+    let warning = format!("Indexed text was limited to the first {limit} bytes");
+    if limit == 0 {
+        return Ok(metadata_only(format, warning));
+    }
+    let end = match std::str::from_utf8(bytes) {
+        Ok(_) => bytes.len(),
+        Err(error) if error.error_len().is_none() => error.valid_up_to(),
+        Err(_) => return Ok(metadata_only(format, "Indexed prefix is not UTF-8".into())),
+    };
+    let mut extraction = parse_loaded(format, extension, &bytes[..end], limit)?;
+    if !extraction.text.is_empty() {
+        extraction.status = "partial".into();
+    }
+    extraction.warnings.push(warning);
+    Ok(extraction)
 }
 
 /// Parse bytes that are already in memory. The parser worker calls this.
