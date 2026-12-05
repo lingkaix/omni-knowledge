@@ -420,13 +420,6 @@ fn finite_zero_score_does_not_encode_as_null() {
 fn ungoverned_source_label_round_trips() {
     let hit = FileHit {
         governance: Some(omni_service::HitGovernance::UngovernedSource),
-        page_id: None,
-        notebook_revision: None,
-        content_digest: None,
-        representation_digest: None,
-        source_refs: None,
-        superseded_by: None,
-        stale_review: None,
         source: source(),
         rank: pos(1),
         score: None,

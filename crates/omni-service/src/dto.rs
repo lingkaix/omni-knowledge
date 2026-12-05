@@ -663,41 +663,6 @@ pub struct FileHit {
     pub useful_location_count: U64,
 }
 
-/// CLI notebook listing at one verified local publication.
-#[derive(Debug, Serialize)]
-pub struct NotebookPages {
-    /// Selected library identity.
-    pub library_id: Id,
-    /// Immutable accepted History revision.
-    pub notebook_revision: Id,
-    /// Pages admitted by the current governed view, in logical path order.
-    pub pages: Vec<NotebookPageEntry>,
-}
-
-/// One eligible page in a CLI notebook listing.
-#[derive(Debug, Serialize)]
-pub struct NotebookPageEntry {
-    /// Library-relative logical page ID, without the bundle root or file extension.
-    pub page_id: RelativePath,
-    /// Authored display title.
-    pub title: String,
-}
-
-/// An exact admitted Markdown page at one verified local publication.
-#[derive(Debug, Serialize)]
-pub struct NotebookPageRead {
-    /// Selected library identity.
-    pub library_id: Id,
-    /// Immutable accepted History revision of the returned bytes.
-    pub notebook_revision: Id,
-    /// Library-relative logical page ID, without the bundle root or file extension.
-    pub page_id: RelativePath,
-    /// SHA-256 of the returned Markdown bytes.
-    pub content_digest: Digest,
-    /// Exact UTF-8 Markdown as published, including front matter and line endings.
-    pub content: String,
-}
-
 /// Classification of a match included as source evidence outside the governed notebook.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

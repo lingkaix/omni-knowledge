@@ -8,7 +8,6 @@ use knowledge_core::{
     data::{ContentDigest, RelativePath as BackendPath},
     jobs::{Claim, Key, Outcome, Priority, Reservation, Submission},
 };
-use knowledge_history::Oid;
 use knowledge_local::{
     CurrentAdmission, LocalMount, LocalReadPolicy, LocalityPremise, ReadDecision,
 };
@@ -18,7 +17,7 @@ use knowledge_retrieval::{
 use knowledge_storage::{AcceptedSnapshot, Scope, okf};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{Read, Write},
+    io::Read,
     sync::Arc,
     time::Instant,
 };
@@ -82,9 +81,14 @@ struct PublishedJob {
 }
 
 impl PublishedJob {
-    /// Quote kernel work before submitting the bounded published query.
+    /// Submit the bounded published query to the existing process queue.
     fn start(request: &wire::SearchRequest, library: &wire::Id) -> Result<Self> {
         KernelAdapter::initialize_runtime()?;
+        let encoded = serde_json::to_vec(request)?;
+        let descriptor = ContentDigest::new(hex::encode(Sha256::digest(&encoded)))?;
+        let id = Uuid::new_v4().to_string();
+        let library = library.as_str().to_owned();
+        let key = Self::job_key(&library, &descriptor, &id);
         let budget = Budget {
             max_files: request.budget.max_files.get().min(MAX_OBJECTS),
             max_bytes: request.budget.max_bytes.get().min(MAX_INPUT),
@@ -95,25 +99,6 @@ impl PublishedJob {
         if budget.max_memory_bytes < kernel.memory_bytes + STORAGE_SCRATCH + 16 * MIB {
             return Err(refused_error(wire::ErrorCode::BudgetExhausted));
         }
-        Self::submit(
-            library,
-            &serde_json::to_vec(request)?,
-            budget,
-            kernel.temporary_bytes,
-        )
-    }
-
-    /// Submit one selected operation with the History envelope and any extra kernel scratch.
-    fn submit(
-        library: &wire::Id,
-        request: &[u8],
-        budget: Budget,
-        temporary_bytes: u64,
-    ) -> Result<Self> {
-        let descriptor = ContentDigest::new(hex::encode(Sha256::digest(request)))?;
-        let id = Uuid::new_v4().to_string();
-        let library = library.as_str().to_owned();
-        let key = Self::job_key(&library, &descriptor, &id);
         let account = Account::current()?;
         let usage = account.queue().usage()?;
         if usage.pending != 0 || usage.unsettled != 0 {
@@ -127,7 +112,7 @@ impl PublishedJob {
             budget,
             reservation: Reservation {
                 memory_bytes: budget.max_memory_bytes,
-                temporary_bytes: proof.temporary_bytes + temporary_bytes,
+                temporary_bytes: proof.temporary_bytes + kernel.temporary_bytes,
             },
             priority: Priority::Normal,
             max_attempts: 1,
@@ -294,32 +279,21 @@ struct InputSpend {
 
 impl InputSpend {
     /// Compute the remaining aggregate body and enumeration allowance before an immutable read.
-    fn remaining(&self, scope: &Scope<'_>) -> u64 {
-        scope.claim.budget().max_bytes.saturating_sub(self.bytes)
+    fn remaining(&self, job: &PublishedJob) -> u64 {
+        job.claim.budget().max_bytes.saturating_sub(self.bytes)
     }
 
-    /// Charge an observed upper bound against the selected operation's original ceiling.
-    fn add(&mut self, scope: &Scope<'_>, objects: u64, bytes: u64) -> Result<()> {
-        check_scope(scope)?;
+    /// Charge an observed upper bound against the selected query's original ceiling.
+    fn add(&mut self, job: &PublishedJob, objects: u64, bytes: u64) -> Result<()> {
+        job.check()?;
         self.objects = self.objects.saturating_add(objects);
         self.bytes = self.bytes.saturating_add(bytes);
-        let budget = scope.claim.budget();
+        let budget = job.claim.budget();
         if self.objects > budget.max_files || self.bytes > budget.max_bytes {
             return Err(refused_error(wire::ErrorCode::BudgetExhausted));
         }
         Ok(())
     }
-}
-
-/// Check the prepaid claim's deadline and cooperative cancellation before reading immutable input.
-fn check_scope(scope: &Scope<'_>) -> Result<()> {
-    if Instant::now() >= scope.claim.deadline() {
-        return Err(refused_error(wire::ErrorCode::BudgetExhausted));
-    }
-    if let Some(stop) = scope.claim.stop_requested(scope.key)? {
-        return Err(crate::admitted::Stopped(stop).into());
-    }
-    Ok(())
 }
 
 /// Read the selected revision and rank its admitted projection using the same lexical kernel.
@@ -408,19 +382,18 @@ fn refresh_pages(
     snapshot: &AcceptedSnapshot<'_, LocalHistoryPolicy>,
     permit: &Permit,
     library: &wire::Id,
-    scope: &Scope<'_>,
+    job: &PublishedJob,
     spend: &mut InputSpend,
     now: time::OffsetDateTime,
     search: Option<&wire::SearchRequest>,
-    current_visible: Option<&BTreeSet<String>>,
 ) -> Result<PublishedProjection> {
     permit.check_library(library).map_err(refused_error)?;
     permit
         .check_path(library, &wire::RelativePath::new(okf::SCHEMA_PATH)?)
         .map_err(refused_error)?;
-    let schema = snapshot.scope_schema_bounded(spend.remaining(scope))?;
+    let schema = snapshot.scope_schema_bounded(spend.remaining(job))?;
     spend.add(
-        scope,
+        job,
         0,
         schema.as_ref().map_or(0, |schema| schema.len() as u64),
     )?;
@@ -434,24 +407,21 @@ fn refresh_pages(
             view.paths.insert(path);
         }
     }
-    let mut holds = snapshot.hidden_conflict_targets(
-        &view.paths,
-        spend.remaining(scope),
-        |objects, bytes| {
+    let mut holds =
+        snapshot.hidden_conflict_targets(&view.paths, spend.remaining(job), |objects, bytes| {
             spend
-                .add(scope, objects, bytes)
+                .add(job, objects, bytes)
                 .map_err(|_| knowledge_storage::Error::Budget)
-        },
-    )?;
+        })?;
     let mut conforming = BTreeMap::new();
     let mut subjects = Vec::new();
     let mut rows = Vec::new();
     for path in &view.paths {
-        spend.add(scope, 1, 0)?;
+        spend.add(job, 1, 0)?;
         let content = snapshot
-            .page_bounded(path, spend.remaining(scope))?
+            .page_bounded(path, spend.remaining(job))?
             .context("accepted page is missing")?;
-        spend.add(scope, 0, content.len() as u64)?;
+        spend.add(job, 0, content.len() as u64)?;
         let Some(relative) = path.strip_prefix(&prefix) else {
             continue;
         };
@@ -493,19 +463,15 @@ fn refresh_pages(
             holds.insert(target.path);
         }
     }
-    let mut reference_pages = conforming.clone();
-    if let Some(visible) = current_visible {
-        reference_pages.retain(|path, _| visible.contains(path));
-    }
     let mut resolver = ReferenceResolver {
         permit,
         library,
         workspace: &workspace,
         text_root,
-        pages: &reference_pages,
+        pages: &conforming,
         registered: BTreeMap::new(),
         reference_paths: BTreeSet::new(),
-        scope,
+        job,
         spend,
     };
     for (path, row, eligible) in rows {
@@ -568,11 +534,10 @@ fn project(
         &snapshot,
         permit,
         library,
-        &scope,
+        job,
         &mut spend,
         time::OffsetDateTime::now_utc(),
         Some(request),
-        None,
     )?;
     let mut eligible = view
         .pages
@@ -615,254 +580,6 @@ fn project(
     })
 }
 
-/// Return the accepted body of an existing editable page using the shared current eligibility gate.
-pub(crate) fn editable_body(
-    snapshot: &AcceptedSnapshot<'_, LocalHistoryPolicy>,
-    permit: &Permit,
-    library: &wire::Id,
-    scope: &Scope<'_>,
-    path: &wire::RelativePath,
-) -> Result<Option<String>> {
-    let mut spend = InputSpend::default();
-    let view = refresh_pages(
-        snapshot,
-        permit,
-        library,
-        scope,
-        &mut spend,
-        time::OffsetDateTime::now_utc(),
-        None,
-        None,
-    )?;
-    Ok(view
-        .pages
-        .into_iter()
-        .find(|(candidate, _)| candidate == path.as_str())
-        .map(|(_, row)| row.content))
-}
-
-/// The standalone notebook CLI operations, available only through native library selection.
-#[derive(serde::Serialize)]
-pub enum NotebookCommand<'a> {
-    /// List currently eligible pages at the selected accepted revision.
-    List,
-    /// Return exact published bytes by logical page ID and optional accepted revision.
-    Read {
-        /// Logical page ID relative to the notebook bundle.
-        page_id: &'a str,
-        /// Full lowercase OID in this library's accepted History.
-        revision: Option<&'a str>,
-    },
-}
-
-/// Fully encoded notebook output plus the exact dependencies that must remain admitted.
-struct NotebookOutput {
-    bytes: Vec<u8>,
-    paths: Vec<String>,
-    reference_paths: BTreeSet<String>,
-}
-
-/// Encode the current eligible notebook listing in path order.
-fn notebook_listing(
-    view: PublishedProjection,
-    snapshot: &AcceptedSnapshot<'_, LocalHistoryPolicy>,
-    library: &wire::Id,
-    json: bool,
-) -> Result<NotebookOutput> {
-    let text_root = snapshot.text_root();
-    let prefix = format!("{text_root}/");
-    let mut entries = Vec::new();
-    let mut paths = Vec::new();
-    for (path, row) in view.pages {
-        let id = path
-            .strip_prefix(&prefix)
-            .and_then(|id| id.strip_suffix(".md"))
-            .ok_or_else(|| refused_error(wire::ErrorCode::Internal))?
-            .to_owned();
-        paths.push(path);
-        entries.push(wire::NotebookPageEntry {
-            page_id: wire::RelativePath::new(id.as_str())
-                .map_err(|_| refused_error(wire::ErrorCode::InvalidRequest))?,
-            title: row.facts.title,
-        });
-    }
-    let listing = wire::NotebookPages {
-        library_id: library.clone(),
-        notebook_revision: wire::Id::new(snapshot.revision().as_str())?,
-        pages: entries,
-    };
-    let bytes = if json {
-        let mut bytes = serde_json::to_vec(&listing)?;
-        bytes.push(b'\n');
-        bytes
-    } else {
-        let mut bytes = Vec::new();
-        for page in &listing.pages {
-            writeln!(&mut bytes, "{}\t{}", page.page_id.as_str(), page.title)?;
-        }
-        bytes
-    };
-    Ok(NotebookOutput {
-        bytes,
-        paths,
-        reference_paths: view.reference_paths,
-    })
-}
-
-/// Encode one exact page from a revision-bound projection.
-fn notebook_read(
-    view: PublishedProjection,
-    snapshot: &AcceptedSnapshot<'_, LocalHistoryPolicy>,
-    library: &wire::Id,
-    page_id: &str,
-    json: bool,
-) -> Result<NotebookOutput> {
-    let id = wire::RelativePath::new(page_id)
-        .map_err(|_| refused_error(wire::ErrorCode::InvalidRequest))?;
-    let path = format!("{}/{}.md", snapshot.text_root(), id.as_str());
-    let Some((path, row)) = view
-        .pages
-        .into_iter()
-        .find(|(candidate, _)| candidate == &path)
-    else {
-        return Err(refused_error(wire::ErrorCode::NotExposed));
-    };
-    let bytes = if json {
-        let mut bytes = serde_json::to_vec(&wire::NotebookPageRead {
-            library_id: library.clone(),
-            notebook_revision: wire::Id::new(snapshot.revision().as_str())?,
-            page_id: id,
-            content_digest: row.digest,
-            content: row.content,
-        })?;
-        bytes.push(b'\n');
-        bytes
-    } else {
-        row.content.into_bytes()
-    };
-    Ok(NotebookOutput {
-        bytes,
-        paths: vec![path],
-        reference_paths: view.reference_paths,
-    })
-}
-
-/// Deliver the admitted notebook view while the selected owner, permit and job are still held.
-pub(crate) fn write_notebook(
-    kb: &KnowledgeBase,
-    permit: &Permit,
-    library: &wire::Id,
-    command: NotebookCommand<'_>,
-    json: bool,
-    output: &mut impl Write,
-) -> Result<()> {
-    let mut job = PublishedJob::submit(
-        library,
-        &serde_json::to_vec(&command)?,
-        Budget {
-            max_files: 2 * MAX_OBJECTS,
-            max_bytes: 2 * MAX_INPUT,
-            max_millis: 180_000,
-            max_memory_bytes: 256 * MIB,
-        },
-        0,
-    )?;
-    let result = (|| {
-        let scope = job.scope();
-        let history = LocalHistory::open(kb, &job.claim)
-            .inspect_err(collect_history_error)
-            .map_err(|_| refused_error(wire::ErrorCode::Offline))?
-            .ok_or_else(|| refused_error(wire::ErrorCode::NotFound))?;
-        let current = history
-            .accepted_snapshot(&scope)?
-            .ok_or_else(|| refused_error(wire::ErrorCode::NotFound))?;
-        let current_revision = current.revision().clone();
-        let now = time::OffsetDateTime::now_utc();
-        let mut spend = InputSpend::default();
-        let current_view = refresh_pages(
-            &current, permit, library, &scope, &mut spend, now, None, None,
-        )?;
-        let response = match command {
-            NotebookCommand::List => notebook_listing(current_view, &current, library, json)?,
-            NotebookCommand::Read { page_id, revision } => {
-                let revision = revision
-                    .map(Oid::parse)
-                    .transpose()
-                    .map_err(|_| refused_error(wire::ErrorCode::InvalidRequest))?;
-                if revision
-                    .as_ref()
-                    .is_none_or(|revision| revision == current.revision())
-                {
-                    notebook_read(current_view, &current, library, page_id, json)?
-                } else {
-                    let pinned_revision = revision
-                        .as_ref()
-                        .ok_or_else(|| refused_error(wire::ErrorCode::InvalidRequest))?;
-                    let pinned = history
-                        .accepted_snapshot_at(&scope, pinned_revision)?
-                        .ok_or_else(|| refused_error(wire::ErrorCode::NotFound))?;
-                    let visible: BTreeSet<String> = current_view
-                        .pages
-                        .iter()
-                        .map(|(path, _)| path.clone())
-                        .collect();
-                    let pinned_view = refresh_pages(
-                        &pinned,
-                        permit,
-                        library,
-                        &scope,
-                        &mut spend,
-                        now,
-                        None,
-                        Some(&visible),
-                    )?;
-                    notebook_read(pinned_view, &pinned, library, page_id, json)?
-                }
-            }
-        };
-        let check = |snapshot: &AcceptedSnapshot<'_, LocalHistoryPolicy>| {
-            job.check()?;
-            permit.check().map_err(refused_error)?;
-            snapshot.check()?;
-            history.check_published_path(okf::SCHEMA_PATH, &scope)?;
-            for path in &response.paths {
-                history.check_published_path(path, &scope)?;
-                permit
-                    .check_path(
-                        library,
-                        &wire::RelativePath::new(path.as_str())
-                            .map_err(|_| refused_error(wire::ErrorCode::InvalidRequest))?,
-                    )
-                    .map_err(refused_error)?;
-            }
-            for path in &response.reference_paths {
-                history.check_published_path(path, &scope)?;
-            }
-            if !history.check_accepted_head(&scope, &current_revision)? {
-                return Err(refused_error(wire::ErrorCode::Changed));
-            }
-            Ok(())
-        };
-        check(&current)?;
-        for (index, chunk) in response.bytes.chunks(64 * 1024).enumerate() {
-            if index != 0 {
-                check(&current)?;
-            }
-            output.write_all(chunk)?;
-        }
-        check(&current)?;
-        output.flush()?;
-        Ok(())
-    })();
-    if let Err(error) = &result {
-        collect_history_error(error);
-    }
-    if result.is_ok() {
-        job.completed = true;
-    }
-    result
-}
-
 /// Apply the owner's native current path admission without exposing denied paths.
 fn readable(permit: &Permit, library: &wire::Id, path: &wire::RelativePath) -> Result<bool> {
     match permit.check_path(library, path) {
@@ -881,7 +598,7 @@ struct ReferenceResolver<'a> {
     pages: &'a BTreeMap<String, wire::Digest>,
     registered: BTreeMap<String, Option<okf::LocalSourcePointer>>,
     reference_paths: BTreeSet<String>,
-    scope: &'a Scope<'a>,
+    job: &'a PublishedJob,
     spend: &'a mut InputSpend,
 }
 
@@ -931,7 +648,7 @@ impl ReferenceResolver<'_> {
         if !stat.is_file() || stat.len() > okf::MAX_YAML_BYTES as u64 {
             return Ok(None);
         }
-        self.spend.add(self.scope, 1, stat.len())?;
+        self.spend.add(self.job, 1, stat.len())?;
         let mut bytes = Vec::new();
         (&pointer).take(stat.len() + 1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 != stat.len() {
@@ -953,7 +670,7 @@ impl ReferenceResolver<'_> {
         if !original_stat.is_file() {
             return Ok(None);
         }
-        self.spend.add(self.scope, 1, 0)?;
+        self.spend.add(self.job, 1, 0)?;
         LibraryHost::track_version(self.library, path.as_str(), &pointer, &stat, self.permit)
             .map_err(refused_error)?;
         LibraryHost::track_version(
@@ -1073,7 +790,6 @@ fn add_bucket(
         },
     )?;
     let budget = job.claim.budget();
-    let spend_scope = job.scope();
     let listing = mount.list(
         None,
         Budget {
@@ -1104,7 +820,7 @@ fn add_bucket(
             return Err(refused_error(code).context("explicit source listing was incomplete"));
         }
     };
-    spend.add(&spend_scope, progress.examined, progress.bytes_read)?;
+    spend.add(job, progress.examined, progress.bytes_read)?;
     for entry in entries {
         if entry.kind != EntryKind::File {
             continue;
@@ -1148,7 +864,7 @@ fn add_bucket(
         drop(scope);
         let file = source.file()?;
         let size = file.metadata()?.len();
-        spend.add(&spend_scope, 0, size.saturating_mul(2))?;
+        spend.add(job, 0, size.saturating_mul(2))?;
         let mut bytes = Vec::new();
         file.take(size + 1).read_to_end(&mut bytes)?;
         source.check()?;

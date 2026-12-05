@@ -16,7 +16,6 @@ The [M1 native consumer freeze](m1-interface.md) gives compatible compiled calls
 `okf` checks caller-supplied page and schema bytes against the [local OKF contract](../../docs/specs/storage.md#local-okf-validation).
 The caller supplies selected bundle link checks.
 The validator reports conformance and never installs or rewrites bytes.
-The body editor uses `okf::authored_header` to compare exact front matter, including delimiters and line endings.
 
 ## Durable Encodings And Safe Boundary
 

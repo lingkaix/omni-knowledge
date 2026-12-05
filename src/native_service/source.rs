@@ -486,26 +486,6 @@ pub(super) fn refused_error(code: wire::ErrorCode) -> anyhow::Error {
     NativeRefusal(code).into()
 }
 
-/// Owner class for a shell read. `Unclassified` is not a code the shell may invent.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AccessClass {
-    /// History could not be opened.
-    Offline,
-    /// Eligibility withheld the page.
-    Withheld,
-    /// No typed offline or withheld code on this error.
-    Unclassified,
-}
-
-/// Read the typed refusal. Diagnostic text is not a code.
-pub fn access_class(error: &anyhow::Error) -> AccessClass {
-    match super::NativeTupleQuery::failure_code(error) {
-        wire::ErrorCode::Offline => AccessClass::Offline,
-        wire::ErrorCode::NotExposed => AccessClass::Withheld,
-        _ => AccessClass::Unclassified,
-    }
-}
-
 /// Real queued-work key bound to its selected source, not another executor/account or numeric grant.
 /// Queued jobs must retain this owner. A returned funding view does not itself allocate anything.
 pub struct NativeProcessing {

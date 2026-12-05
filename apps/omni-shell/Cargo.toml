@@ -1,3 +1,0 @@
-[workspace]
-members = ["page", "shell", "harness"]
-resolver = "3"

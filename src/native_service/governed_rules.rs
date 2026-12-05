@@ -95,10 +95,9 @@ fn run(
         &snapshot,
         permit,
         library,
-        &scope,
+        job,
         &mut InputSpend::default(),
         now,
-        None,
         None,
     )?;
     let payload = match operation {
