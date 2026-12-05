@@ -8,7 +8,11 @@ The handler reads the exact bundle bytes embedded in the binary and can serve on
 
 The download directory contains both archives, `LICENSE`, `NOTICES.txt`, `LAUNCH.txt`, and `SHA256SUMS`. Check it from that directory with `sha256sum -c SHA256SUMS`. The launch line names one library root: `OmniKnowledge --root /absolute/path/to/library`. This reader hides Import and Edit.
 
-`OmniKnowledge --root` selects that root for the packaged shell. The page reads `raw/hello.md` and shows it as `ungoverned_source`. A file under the declared text root is not read and is not labeled published. `linux-packaged-bridge` launches the Linux ELF under Xvfb. `OMNI_BRIDGE_DISCONNECT` makes that job fail.
+`OmniKnowledge --root` selects that root for that launch. Without `--root` or `OMNI_LIBRARY`, the shell reopens the library last chosen in its native folder picker. If none is remembered or it cannot be loaded, the shell shows an Open library screen. The File menu's Open Library item and the page's Switch library button open the picker again. Picker choices are remembered in `library.json` under the platform application-support configuration directory (`~/Library/Application Support/dev.omniknowledge.shell/` on macOS, `$XDG_CONFIG_HOME/dev.omniknowledge.shell/` or `~/.config/dev.omniknowledge.shell/` on Linux). A load failure names the path and whether it is missing, is not an Omni library, or has no permission.
+
+The shell supplies the semantic color variables and system font required by the shared knowledge component stylesheet. The packaged Linux bridge proves from the running WebView that `reader.css` computed the shared grid and control styles; a missing stylesheet or missing host variables fails that job.
+
+The page reads `raw/hello.md` and shows it as `ungoverned_source` when a library is open. A file under the declared text root is not read and is not labeled published. `linux-packaged-bridge` launches the Linux ELF under Xvfb. `OMNI_BRIDGE_DISCONNECT` makes that job fail.
 
 Grep and tag intersection call native search for this library. A hit is a native grep file that has every requested tag. The reply reports the native limit and coverage. The reader does not scan bodies or parse tags. The lifecycle field filter stays off the page until the query projection exists, and only then does it call the query owner.
 
