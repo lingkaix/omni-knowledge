@@ -533,6 +533,44 @@ fn proposals_list_excludes_accepted_ancestors() {
     assert!(page["next"].is_null());
 }
 
+/// Continue past an accepted proposal and advance the cursor only through pending proposals.
+#[test]
+fn proposals_cursor_skips_accepted_ancestors() {
+    let library = Library::init("pages");
+    let base = library.bind("pages");
+    let text = rule(library.id, "Synthetic proposal", "enforced_by: [none]\n");
+    let accepted = library.draft("b-accepted", RULE, &base, &text);
+    let head = accepted.publish(&library, "publish-b-accepted");
+    assert_eq!(
+        line(library.git(&[
+            "rev-parse",
+            "--verify",
+            "refs/heads/omni-proposals/b-accepted"
+        ])),
+        accepted.candidate
+    );
+    for id in ["a-pending", "c-pending", "d-pending"] {
+        library.draft(id, LATER, &head, &text);
+    }
+
+    let first = library.call(&["proposals", "--limit", "1"]);
+    assert_eq!(first["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(first["entries"][0]["proposal_id"], "a-pending");
+    assert_eq!(first["next"], "a-pending");
+
+    let cursor = first["next"].as_str().unwrap();
+    let second = library.call(&["proposals", "--limit", "1", "--after", cursor]);
+    assert_eq!(second["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(second["entries"][0]["proposal_id"], "c-pending");
+    assert_eq!(second["next"], "c-pending");
+
+    let cursor = second["next"].as_str().unwrap();
+    let last = library.call(&["proposals", "--limit", "1", "--after", cursor]);
+    assert_eq!(last["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(last["entries"][0]["proposal_id"], "d-pending");
+    assert_eq!(last.get("next"), Some(&Value::Null));
+}
+
 /// Bind, draft, inspect and publish actual proposals, preserving the approved operation and bytes.
 #[test]
 fn curator_publication_roundtrip() {
