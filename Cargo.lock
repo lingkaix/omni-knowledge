@@ -8701,6 +8701,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "ui-bridge"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "knowledge-core",
+ "knowledge-history",
+ "knowledge-storage",
+ "omni-knowledge",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+]
+
+[[package]]
+name = "ui-filters"
+version = "0.1.0"
+dependencies = [
+ "omni-knowledge",
+ "serde_json",
+ "ui-bridge",
+]
+
+[[package]]
+name = "ui-settings"
+version = "0.1.0"
+dependencies = [
+ "omni-knowledge",
+ "serde_json",
+ "ui-bridge",
+]
+
+[[package]]
 name = "unicase"
 version = "2.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
