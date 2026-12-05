@@ -524,8 +524,8 @@ fn published_page_governance_predicates_are_independent() {
         ("openkit_status", "active", "draft", false, true),
         ("openkit_status", "active", "archived", false, true),
         ("openkit_status", "active", "superseded", false, true),
-        ("openkit_status", "active", "invalid", false, true),
-        ("openkit_status", "active", "deleted", false, true),
+        ("openkit_status", "active", "invalid", false, false),
+        ("openkit_status", "active", "deleted", false, false),
     ] {
         let new_state = if field == "openkit_status" {
             let status = if value == "draft" {

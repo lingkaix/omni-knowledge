@@ -3293,6 +3293,9 @@ pub mod native_service {
     #[cfg(test)]
     mod embedding_tests;
     mod extraction;
+    pub mod reader_filters;
+    pub mod reader_settings;
+    pub mod scoped_read;
     pub use activation::{
         NativeFrozenReadPlan, NativeSnapshotError, NativeSnapshotPolicy, NativeSnapshotRequest,
         NativeTrustedArchive,
@@ -3305,7 +3308,6 @@ pub mod native_service {
     mod models;
     #[cfg(test)]
     mod publication_tests;
-    pub mod reader_settings;
     mod source;
     use super::*;
     use base64::Engine;
@@ -3333,7 +3335,7 @@ pub mod native_service {
     use knowledge_retrieval::Work;
     pub use models::NativeEmbeddingSelection;
     use omni_service as wire;
-    pub use source::{NativeJobPlan, NativeProcessing, NativeSource};
+    pub use source::{AccessClass, NativeJobPlan, NativeProcessing, NativeSource, access_class};
     use std::os::unix::fs::MetadataExt;
     use std::sync::Mutex;
     use std::time::{Duration, Instant};

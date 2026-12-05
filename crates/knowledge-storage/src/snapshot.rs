@@ -22,10 +22,35 @@ impl<P: WritePolicy> Store<P> {
         history: &'a History,
         scope: &'a Scope<'a>,
     ) -> Result<Option<AcceptedSnapshot<'a, P>>, Error> {
+        self.select_snapshot(history, scope, None)
+    }
+
+    /// Reopen a specific accepted publication under the current native library and claim.
+    /// A supplied OID does not authorize reading proposal, adopted baseline or foreign objects.
+    pub fn accepted_snapshot_at<'a>(
+        &'a self,
+        history: &'a History,
+        scope: &'a Scope<'a>,
+        revision: &Oid,
+    ) -> Result<Option<AcceptedSnapshot<'a, P>>, Error> {
+        self.select_snapshot(history, scope, Some(revision))
+    }
+
+    /// Require the same synchronized publication proof for both current and historical selection.
+    fn select_snapshot<'a>(
+        &'a self,
+        history: &'a History,
+        scope: &'a Scope<'a>,
+        revision: Option<&Oid>,
+    ) -> Result<Option<AcceptedSnapshot<'a, P>>, Error> {
         let work = self.work(scope)?;
         let context = self.context()?;
         history.check_home(&self.path)?;
-        let Some(revision) = history.head(scope.claim)? else {
+        let revision = match revision {
+            Some(revision) => Some(revision.clone()),
+            None => history.head(scope.claim)?,
+        };
+        let Some(revision) = revision else {
             return Ok(None);
         };
         let commit = history.version(&revision, scope.claim)?;

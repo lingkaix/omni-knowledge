@@ -1,0 +1,12 @@
+[package]
+name = "ui-filters"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Reader grep and tag intersection for the Omni shell."
+license = "Apache-2.0"
+
+[dependencies]
+omni-knowledge = { path = "../.." }
+serde_json = "1"
+ui-bridge = { path = "../ui-bridge" }

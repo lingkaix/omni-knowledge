@@ -1,5 +1,8 @@
 //! Local owner selection for proposal commands and revision-bound readers.
 
+mod curator;
+pub use curator::{CuratorSave, CuratorSaveError, CuratorSaveOutcome};
+
 use crate::{KnowledgeBase, admitted};
 use anyhow::{Context, Result, bail, ensure};
 use knowledge_core::{
@@ -65,7 +68,7 @@ pub struct LocalHistory {
 impl LocalHistory {
     /// Detect governed search through the publication journal or a History repository for this library.
     /// A scope schema alone leaves the library in ordinary search.
-    pub(crate) fn governs(kb: &KnowledgeBase) -> Result<bool> {
+    pub fn governs(kb: &KnowledgeBase) -> Result<bool> {
         let library = kb
             .config
             .library_id
@@ -112,6 +115,22 @@ impl LocalHistory {
         scope: &'a Scope<'a>,
     ) -> Result<Option<AcceptedSnapshot<'a, LocalHistoryPolicy>>> {
         Ok(self.store.accepted_snapshot(&self.history, scope)?)
+    }
+
+    /// Reopen an exact earlier publication under the same selected owner and live claim.
+    pub(crate) fn accepted_snapshot_at<'a>(
+        &'a self,
+        scope: &'a Scope<'a>,
+        revision: &Oid,
+    ) -> Result<Option<AcceptedSnapshot<'a, LocalHistoryPolicy>>> {
+        Ok(self
+            .store
+            .accepted_snapshot_at(&self.history, scope, revision)?)
+    }
+
+    /// Detect an accepted-head advance after checking the current eligibility view.
+    pub(crate) fn check_accepted_head(&self, scope: &Scope<'_>, revision: &Oid) -> Result<bool> {
+        Ok(self.history.head(scope.claim)?.as_ref() == Some(revision))
     }
 
     /// Compose the same configured Git owner with the held native Storage root.
@@ -174,17 +193,40 @@ impl LocalHistory {
             text.len() <= CANDIDATE_LIMIT,
             "candidate exceeds the local History limit"
         );
-        self.validate_draft(draft.path, &text, &draft.base, scope)?;
+        self.publish_text_draft(
+            TextDraft {
+                operation: draft.operation,
+                proposal: draft.proposal,
+                base: &draft.base,
+                path: draft.path,
+                text,
+                check: okf::Check::Authoring,
+            },
+            scope,
+        )
+    }
+
+    /// Publish an isolated proposal under the caller's exact selected base and draft bytes.
+    fn publish_text_draft(
+        &self,
+        draft: TextDraft<'_>,
+        scope: &Scope<'_>,
+    ) -> Result<knowledge_history::Prepared> {
+        self.store.check_path(draft.path, scope)?;
+        if self.history.head(scope.claim)?.as_ref() != Some(draft.base) {
+            return Err(Error::Conflict.into());
+        }
+        self.validate_draft(draft.path, &draft.text, draft.base, scope, draft.check)?;
         let prepared = self.history.prepare(
             &Request {
                 operation_id: draft.operation.to_owned(),
-                base: Some(draft.base),
+                base: Some(draft.base.clone()),
                 destination: Destination::Proposal {
                     proposal_id: draft.proposal.to_owned(),
                 },
                 changes: vec![Change {
                     path: draft.path.to_owned(),
-                    text: Some(text),
+                    text: Some(draft.text),
                 }],
             },
             scope.claim,
@@ -200,7 +242,14 @@ impl LocalHistory {
     }
 
     /// Apply the existing OKF authoring validator to the exact candidate and selected Git base.
-    fn validate_draft(&self, path: &str, text: &str, base: &Oid, scope: &Scope<'_>) -> Result<()> {
+    fn validate_draft(
+        &self,
+        path: &str,
+        text: &str,
+        base: &Oid,
+        scope: &Scope<'_>,
+        check: okf::Check,
+    ) -> Result<()> {
         let library = Uuid::parse_str(scope.key.library)?;
         let report = if path == okf::SCHEMA_PATH {
             okf::validate_scope_schema(library, text)
@@ -216,22 +265,15 @@ impl LocalHistory {
             if schema.is_some() {
                 self.store.check_path(okf::SCHEMA_PATH, scope)?;
             }
-            okf::validate(
-                library,
-                page,
-                text,
-                schema.as_deref(),
-                okf::Check::Authoring,
-                |target| {
-                    let target = format!("{}/{target}", self.text_root);
-                    self.store.check_path(&target, scope).is_ok()
-                        && (target == path
-                            || self
-                                .history
-                                .read_optional_text(base, &target, scope.claim)
-                                .is_ok_and(|body| body.is_some()))
-                },
-            )
+            okf::validate(library, page, text, schema.as_deref(), check, |target| {
+                let target = format!("{}/{target}", self.text_root);
+                self.store.check_path(&target, scope).is_ok()
+                    && (target == path
+                        || self
+                            .history
+                            .read_optional_text(base, &target, scope.claim)
+                            .is_ok_and(|body| body.is_some()))
+            })
         };
         ensure!(
             report.conformance != okf::Conformance::Invalid,
@@ -287,6 +329,28 @@ impl LocalHistory {
         }
         Ok(())
     }
+
+    /// Use Storage's confirmed integration as the sole accepted-page publisher.
+    fn apply_confirmed(
+        &self,
+        operation: &str,
+        confirmation: &Confirmation,
+        scope: &Scope<'_>,
+    ) -> Result<knowledge_storage::Inspection> {
+        Ok(self
+            .store
+            .apply_confirmation(&self.history, operation, confirmation, scope)?)
+    }
+}
+
+/// Already held candidate bytes and exact proposal coordinates for the local History owner.
+struct TextDraft<'a> {
+    operation: &'a str,
+    proposal: &'a str,
+    base: &'a Oid,
+    path: &'a str,
+    text: String,
+    check: okf::Check,
 }
 
 /// One draft request read from a bounded local candidate file.
@@ -352,7 +416,7 @@ pub fn run_cli(kb: &KnowledgeBase, command: Command<'_>, output: &mut impl Write
     } else {
         None
     };
-    with_cli_claim(kb, |policy, repo, scope| {
+    with_history_claim(kb, "omni-history-cli", |policy, repo, scope| {
         if terminal.is_some() {
             ensure!(
                 policy.current()?.writable,
@@ -575,10 +639,11 @@ fn write_json(output: &mut impl Write, value: &impl Serialize) -> Result<()> {
 }
 
 /// Borrow the one process account for a foreground command and collect before settling its claim.
-fn with_cli_claim(
+fn with_history_claim<T>(
     kb: &KnowledgeBase,
-    run: impl FnOnce(LocalHistoryPolicy, &Path, &Scope<'_>) -> Result<()>,
-) -> Result<()> {
+    context: &'static str,
+    run: impl FnOnce(LocalHistoryPolicy, &Path, &Scope<'_>) -> Result<T>,
+) -> Result<T> {
     admitted::start_for_home(&kb.root)?;
     let account = Account::current()?;
     let Decision::Ready(mut startup) = account.reserve(
@@ -601,7 +666,7 @@ fn with_cli_claim(
     );
     let recipe = marker_digest(b"omni local History foreground operation");
     let key = Key {
-        context: "omni-history-cli",
+        context,
         library: &library,
         mount: None,
         source: MARKER,
@@ -616,7 +681,12 @@ fn with_cli_claim(
         max_memory_bytes: 96 * 1024 * 1024,
     };
     let job = Uuid::new_v4().to_string();
-    account.submit(Submission {
+    let queue = account.queue();
+    let usage = queue.usage()?;
+    if usage.pending != 0 || usage.unsettled != 0 {
+        return Err(CuratorSaveError::Busy.into());
+    }
+    let submitted = account.submit(Submission {
         key,
         operation_id: &job,
         job_id: &job,
@@ -625,10 +695,21 @@ fn with_cli_claim(
         priority: Priority::Normal,
         max_attempts: 1,
     })?;
-    let claim = account
-        .queue()
-        .claim(Instant::now())?
-        .context("local History job is waiting")?;
+    let Some(claim) = queue.claim(Instant::now())? else {
+        queue.cancel(submitted.job, key)?;
+        queue.retire(submitted.job, key)?;
+        return Err(CuratorSaveError::Busy.into());
+    };
+    if claim.job() != submitted.job {
+        let retained = crate::mcp_native::retain_unexpected_claim(claim);
+        if let Err(error) = queue
+            .cancel(submitted.job, key)
+            .and_then(|_| queue.retire(submitted.job, key))
+        {
+            return Err(retained.context(error));
+        }
+        return Err(retained);
+    }
     let scope = Scope {
         claim: &claim,
         key,
@@ -652,7 +733,7 @@ fn with_cli_claim(
             }
         }
     }
-    account.queue().settle(
+    queue.settle(
         &claim,
         key,
         if result.is_ok() {
@@ -661,6 +742,7 @@ fn with_cli_claim(
             Outcome::Failed
         },
     )?;
+    queue.retire(submitted.job, key)?;
     startup.finish()?;
     result
 }

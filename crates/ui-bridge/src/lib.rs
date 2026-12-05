@@ -1,0 +1,760 @@
+//! Scoped reads and exact native-approved notebook saves for one selected library.
+//!
+//! [`governed_body`] is where U2 eligibility and the U3 revision-bound read plug in.
+//! The reader still withholds governed bodies while the native save port is tested independently.
+
+mod publish;
+pub use publish::bind_curator;
+
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
+
+macro_rules! owner_error {
+    ($error:expr) => {{
+        match omni_knowledge::native_service::access_class($error) {
+            omni_knowledge::native_service::AccessClass::Offline => Error::Offline,
+            omni_knowledge::native_service::AccessClass::Withheld => Error::NotLanded,
+            omni_knowledge::native_service::AccessClass::Unclassified => unclassified($error),
+        }
+    }};
+}
+
+/// Largest browse page. Native browse uses the same ceiling.
+pub const BROWSE_LIMIT_MAX: u32 = 1_000;
+/// Largest read. Native `ReadRange` uses the same ceiling.
+pub const READ_LIMIT_MAX: u64 = 524_288;
+
+/// One opened library and the text root declared in its marker.
+#[derive(Debug)]
+pub struct Library {
+    root: PathBuf,
+    approval: Mutex<Option<omni_knowledge::publication::CuratorSave>>,
+    /// `pages` or `wiki`.
+    pub text_root: String,
+}
+
+/// One browsed node. `limit` is the limit the caller asked for.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Node {
+    pub path: String,
+    pub kind: NodeKind,
+    pub limit: u32,
+}
+
+/// What a path is inside the declared root.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NodeKind {
+    /// A file under `raw/`.
+    Original,
+    /// A `sources/<id>.md` pointer. Not a page.
+    Pointer,
+    /// A file under the declared text root. Its body is not read here.
+    Governed,
+    /// Reserved `index.md` or `log.md` under the text root.
+    Reserved,
+    /// Text outside the declared root.
+    Ungoverned,
+    /// A directory.
+    Directory,
+}
+
+/// Bytes from a raw original or other ungoverned text.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Body {
+    pub path: String,
+    pub label: &'static str,
+    pub text: String,
+    pub truncated: bool,
+    pub limit: u64,
+    /// Accepted snapshot revision. Absent for a raw or ungoverned read.
+    pub version: Option<String>,
+    /// Logical page id. Absent for a raw or ungoverned read.
+    pub page_id: Option<String>,
+    /// Library that owns the accepted page. Absent for a raw or ungoverned read.
+    pub library_id: Option<String>,
+}
+
+/// A scoped read failed closed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    UnsupportedCursor,
+    BudgetExhausted {
+        limit: u32,
+    },
+    NotLanded,
+    NotAPage,
+    Invalid,
+    NotFound,
+    /// A governed library has no openable accepted History.
+    Offline,
+    /// Fixed refusal from the native notebook writer.
+    Publish(omni_knowledge::publication::CuratorSaveError),
+}
+
+/// Open the selected library and read its declared text root.
+pub fn open(root: &Path) -> Result<Library, Error> {
+    let root = root.canonicalize().map_err(|_| Error::NotFound)?;
+    let marker = fs::read(root.join("omni-knowledge.json")).map_err(|_| Error::NotFound)?;
+    let value: serde_json::Value = serde_json::from_slice(&marker).map_err(|_| Error::Invalid)?;
+    let text_root = value
+        .get("text_root")
+        .and_then(|item| item.as_str())
+        .unwrap_or("wiki");
+    if !matches!(text_root, "pages" | "wiki") {
+        return Err(Error::Invalid);
+    }
+    Ok(Library {
+        root,
+        approval: Mutex::new(None),
+        text_root: text_root.to_owned(),
+    })
+}
+
+/// The selected library root. Callers pass it to the native search owner.
+pub fn root(library: &Library) -> &Path {
+    &library.root
+}
+
+/// U2 and U3 plug in here. Part 1 returns [`Error::NotLanded`] and does not open `relative_path`.
+pub fn governed_body(relative_path: &str) -> Result<Body, Error> {
+    let _ = relative_path;
+    Err(Error::NotLanded)
+}
+
+/// List files under the selected library. A cursor is unsupported. Over the limit is explicit.
+pub fn browse(
+    library: &Library,
+    path: &str,
+    cursor: Option<&str>,
+    limit: u32,
+) -> Result<Vec<Node>, Error> {
+    if cursor.is_some() {
+        return Err(Error::UnsupportedCursor);
+    }
+    if limit == 0 || limit > BROWSE_LIMIT_MAX {
+        return Err(Error::Invalid);
+    }
+    let _ = relative(path)?;
+    if let Some(kb) = governed_library(library)? {
+        if text_root_path(path, &library.text_root) {
+            return bounded(history_entries(kb, path, limit)?, limit);
+        }
+        let found = omni_knowledge::native_service::scoped_read::browse_outside(
+            root(library),
+            path,
+            None,
+            BROWSE_LIMIT_MAX,
+            Some(library.text_root.as_str()),
+        )
+        .map_err(|error| native_error(error, limit))?;
+        let mut entries = working_nodes(library, found, limit);
+        entries.retain(|node| !text_root_path(&node.path, &library.text_root));
+        entries.extend(history_entries(kb, path, limit)?);
+        return bounded(entries, limit);
+    }
+    let found =
+        omni_knowledge::native_service::scoped_read::browse(root(library), path, None, limit)
+            .map_err(|error| native_error(error, limit))?;
+    Ok(working_nodes(library, found, limit))
+}
+
+fn working_nodes(
+    library: &Library,
+    found: Vec<omni_knowledge::native_service::scoped_read::Entry>,
+    limit: u32,
+) -> Vec<Node> {
+    found
+        .into_iter()
+        .map(|entry| Node {
+            kind: if entry.directory {
+                NodeKind::Directory
+            } else {
+                classify(&library.text_root, &entry.path)
+            },
+            path: entry.path,
+            limit,
+        })
+        .collect()
+}
+
+fn history_entries(
+    kb: omni_knowledge::KnowledgeBase,
+    path: &str,
+    limit: u32,
+) -> Result<Vec<Node>, Error> {
+    let mut entries = Vec::new();
+    for page in admitted_pages(kb)? {
+        let in_scope = path.is_empty() || page == path || page.starts_with(&format!("{path}/"));
+        if in_scope {
+            entries.push(Node {
+                path: page,
+                kind: NodeKind::Governed,
+                limit,
+            });
+        }
+    }
+    Ok(entries)
+}
+
+fn bounded(entries: Vec<Node>, limit: u32) -> Result<Vec<Node>, Error> {
+    if entries.len() > limit as usize {
+        return Err(Error::BudgetExhausted { limit });
+    }
+    Ok(entries)
+}
+
+fn text_root_path(path: &str, text_root: &str) -> bool {
+    path == text_root || path.starts_with(&format!("{text_root}/"))
+}
+
+/// Read one raw original or ungoverned text file. Governed and reserved paths stop at [`governed_body`].
+pub fn read(library: &Library, path: &str, offset: u64, length: u64) -> Result<Body, Error> {
+    if length == 0 || length > READ_LIMIT_MAX {
+        return Err(Error::Invalid);
+    }
+    let relative_path = relative(path)?;
+    let kind = classify(&library.text_root, path);
+    match kind {
+        NodeKind::Governed | NodeKind::Reserved => {
+            if let Some(kb) = governed_library(library)? {
+                accepted_body(kb, path, length)
+            } else {
+                governed_body(path)
+            }
+        }
+        NodeKind::Pointer => Err(Error::NotAPage),
+        NodeKind::Directory => Err(Error::Invalid),
+        NodeKind::Original | NodeKind::Ungoverned => {
+            let range = omni_knowledge::native_service::scoped_read::read_range(
+                root(library),
+                relative_path.to_str().ok_or(Error::Invalid)?,
+                offset,
+                length,
+            )
+            .map_err(|error| native_error(error, 0))?;
+            Ok(Body {
+                path: path.to_owned(),
+                label: "ungoverned_source",
+                text: String::from_utf8_lossy(&range.bytes).into_owned(),
+                truncated: range.truncated,
+                limit: length,
+                version: None,
+                page_id: None,
+                library_id: None,
+            })
+        }
+    }
+}
+
+/// Answer one page message. `None` leaves the shell's other replies alone.
+pub fn answer(library: &Library, message: &str) -> Option<String> {
+    if message.len() > publish::MAX_MESSAGE_BYTES {
+        return Some(error_json(
+            &Error::Publish(omni_knowledge::publication::CuratorSaveError::BudgetExhausted),
+            "",
+        ));
+    }
+    let value: serde_json::Value = serde_json::from_str(message).ok()?;
+    let op = value.get("op").and_then(|item| item.as_str())?;
+    match op {
+        "saveText" => Some(publish::save(library, &value)),
+        "read" => {
+            let path = value
+                .get("path")
+                .and_then(|item| item.as_str())
+                .unwrap_or("");
+            let length = value
+                .get("length")
+                .and_then(|item| item.as_u64())
+                .unwrap_or(READ_LIMIT_MAX);
+            Some(match read(library, path, 0, length) {
+                Ok(body) => {
+                    let mut reply = serde_json::json!({
+                        "op": "read",
+                        "label": body.label,
+                        "path": body.path,
+                        "text": body.text,
+                        "truncated": body.truncated,
+                        "limit": body.limit,
+                        "text_root": library.text_root,
+                    });
+                    if let Some(version) = body.version {
+                        reply["version"] = serde_json::Value::String(version);
+                    }
+                    if let Some(page_id) = body.page_id {
+                        reply["page_id"] = serde_json::Value::String(page_id);
+                    }
+                    if let Some(library_id) = body.library_id {
+                        reply["library_id"] = serde_json::Value::String(library_id);
+                    }
+                    reply.to_string()
+                }
+                Err(error) => error_json(&error, path),
+            })
+        }
+        "search" => {
+            let query = value
+                .get("query")
+                .and_then(|item| item.as_str())
+                .unwrap_or("");
+            Some(match search(library, query) {
+                Ok(hits) => serde_json::json!({
+                    "op": "search",
+                    "hits": hits.iter().map(|hit| serde_json::json!({
+                        "path": hit.path,
+                        "text": hit.text,
+                    })).collect::<Vec<_>>(),
+                })
+                .to_string(),
+                Err(error) => error_json(&error, ""),
+            })
+        }
+        "browse" => {
+            let path = value
+                .get("path")
+                .and_then(|item| item.as_str())
+                .unwrap_or("");
+            let limit = value
+                .get("limit")
+                .and_then(|item| item.as_u64())
+                .unwrap_or(50);
+            let cursor = value.get("cursor").and_then(|item| item.as_str());
+            let limit = u32::try_from(limit).unwrap_or(0);
+            Some(match browse(library, path, cursor, limit) {
+                Ok(entries) => serde_json::json!({
+                    "op": "browse",
+                    "text_root": library.text_root,
+                    "history": matches!(governed_library(library), Ok(Some(_))),
+                    "limit": limit,
+                    "entries": entries.iter().map(|node| serde_json::json!({
+                        "path": node.path,
+                        "kind": kind_name(node.kind_ref()),
+                    })).collect::<Vec<_>>(),
+                })
+                .to_string(),
+                Err(error) => error_json(&error, path),
+            })
+        }
+        _ => None,
+    }
+}
+
+impl Node {
+    fn kind_ref(&self) -> &NodeKind {
+        &self.kind
+    }
+}
+
+fn kind_name(kind: &NodeKind) -> &'static str {
+    match kind {
+        NodeKind::Original => "original",
+        NodeKind::Pointer => "pointer",
+        NodeKind::Governed => "governed",
+        NodeKind::Reserved => "reserved",
+        NodeKind::Ungoverned => "ungoverned",
+        NodeKind::Directory => "directory",
+    }
+}
+
+fn error_json(error: &Error, path: &str) -> String {
+    match error {
+        Error::UnsupportedCursor => {
+            serde_json::json!({"op":"error","code":"unsupported_cursor"}).to_string()
+        }
+        Error::BudgetExhausted { limit } => {
+            serde_json::json!({"op":"error","code":"budget_exhausted","limit":limit}).to_string()
+        }
+        Error::NotLanded => {
+            serde_json::json!({"op":"error","code":"not_landed","path":path}).to_string()
+        }
+        Error::NotAPage => {
+            serde_json::json!({"op":"error","code":"not_a_page","path":path}).to_string()
+        }
+        Error::Invalid => {
+            serde_json::json!({"op":"error","code":"invalid","path":path}).to_string()
+        }
+        Error::NotFound => {
+            serde_json::json!({"op":"error","code":"not_found","path":path}).to_string()
+        }
+        Error::Offline => {
+            serde_json::json!({"op":"error","code":"offline","path":path}).to_string()
+        }
+        Error::Publish(error) => serde_json::json!({"op":"error","code":error.code()}).to_string(),
+    }
+}
+
+fn classify(text_root: &str, path: &str) -> NodeKind {
+    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    if parts.first() == Some(&"sources") {
+        return NodeKind::Pointer;
+    }
+    if let Some(name) = parts.last()
+        && parts.first() == Some(&text_root)
+        && matches!(*name, "index.md" | "log.md")
+    {
+        return NodeKind::Reserved;
+    }
+    if parts.first() == Some(&text_root) {
+        return NodeKind::Governed;
+    }
+    if parts.first() == Some(&"raw") {
+        return NodeKind::Original;
+    }
+    NodeKind::Ungoverned
+}
+
+fn relative(path: &str) -> Result<PathBuf, Error> {
+    if path.is_empty() {
+        return Ok(PathBuf::new());
+    }
+    let parsed = Path::new(path);
+    if parsed.is_absolute() {
+        return Err(Error::Invalid);
+    }
+    for component in parsed.components() {
+        match component {
+            Component::Normal(name)
+                if name != ".omni" && name != ".git" && name != "omni-knowledge.json" => {}
+            _ => return Err(Error::Invalid),
+        }
+    }
+    Ok(parsed.to_path_buf())
+}
+
+struct SearchHit {
+    path: String,
+    text: String,
+}
+
+/// Governed libraries are the ones the history owner already recognizes.
+fn governed_library(library: &Library) -> Result<Option<omni_knowledge::KnowledgeBase>, Error> {
+    let kb = omni_knowledge::KnowledgeBase::open(root(library)).map_err(|_| Error::Invalid)?;
+    match omni_knowledge::publication::LocalHistory::governs(&kb) {
+        Ok(true) => Ok(Some(kb)),
+        Ok(false) => Ok(None),
+        Err(_) => Err(Error::Offline),
+    }
+}
+
+/// Eligible page paths from the notebook listing. Missing History is offline, not an empty list.
+fn admitted_pages(kb: omni_knowledge::KnowledgeBase) -> Result<Vec<String>, Error> {
+    let mut output = Vec::new();
+    omni_knowledge::mcp_native::NativeQueryHost::write_notebook_cli(
+        kb,
+        omni_knowledge::mcp_native::NotebookCommand::List,
+        true,
+        &mut output,
+    )
+    .map_err(|error| owner_error!(&error))?;
+    let output = String::from_utf8(output).map_err(|_| Error::Invalid)?;
+    let value: serde_json::Value =
+        serde_json::from_str(output.trim()).map_err(|_| Error::Invalid)?;
+    let pages = value
+        .get("pages")
+        .and_then(|item| item.as_array())
+        .ok_or(Error::Invalid)?;
+    let mut paths = Vec::new();
+    for page in pages {
+        let id = page
+            .get("page_id")
+            .and_then(|item| item.as_str())
+            .ok_or(Error::Invalid)?;
+        paths.push(format!("pages/{id}.md"));
+    }
+    Ok(paths)
+}
+
+/// Accepted bytes for one page. This reads the pinned revision, not the working file.
+fn accepted_body(
+    kb: omni_knowledge::KnowledgeBase,
+    path: &str,
+    length: u64,
+) -> Result<Body, Error> {
+    let id = path
+        .strip_prefix("pages/")
+        .and_then(|page| page.strip_suffix(".md"))
+        .ok_or(Error::NotAPage)?;
+    let mut output = Vec::new();
+    omni_knowledge::mcp_native::NativeQueryHost::write_notebook_cli(
+        kb,
+        omni_knowledge::mcp_native::NotebookCommand::Read {
+            page_id: id,
+            revision: None,
+        },
+        true,
+        &mut output,
+    )
+    .map_err(|error| owner_error!(&error))?;
+    let output = String::from_utf8(output).map_err(|_| Error::Invalid)?;
+    let value: serde_json::Value =
+        serde_json::from_str(output.trim()).map_err(|_| Error::Invalid)?;
+    let mut text = value
+        .get("content")
+        .and_then(|item| item.as_str())
+        .ok_or(Error::Invalid)?
+        .to_owned();
+    let version = value
+        .get("notebook_revision")
+        .and_then(|item| item.as_str())
+        .ok_or(Error::Invalid)?
+        .to_owned();
+    let page_id = value
+        .get("page_id")
+        .and_then(|item| item.as_str())
+        .ok_or(Error::Invalid)?
+        .to_owned();
+    let library_id = value
+        .get("library_id")
+        .and_then(|item| item.as_str())
+        .ok_or(Error::Invalid)?
+        .to_owned();
+    let truncated = text.len() as u64 > length;
+    if truncated {
+        let mut end = length as usize;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    Ok(Body {
+        path: path.to_owned(),
+        label: "accepted",
+        text,
+        truncated,
+        limit: length,
+        version: Some(version),
+        page_id: Some(page_id),
+        library_id: Some(library_id),
+    })
+}
+
+/// Governed hits come from the history query. Raw hits are the owner's ungoverned rows.
+fn search(library: &Library, query: &str) -> Result<Vec<SearchHit>, Error> {
+    if query.is_empty() {
+        return Err(Error::Invalid);
+    }
+    let governed = governed_library(library)?.is_some();
+    let native = if governed {
+        omni_knowledge::native_service::reader_filters::query(root(library), query, "bm25", &[])
+    } else {
+        omni_knowledge::native_service::reader_filters::grep(root(library), query, &[])
+    }
+    .map_err(|error| owner_error!(&error))?;
+    let mut hits = Vec::new();
+    if governed {
+        match omni_knowledge::native_service::reader_filters::query_including_sources(
+            root(library),
+            query,
+            "bm25",
+            &[],
+        ) {
+            Ok(raw) => {
+                for hit in raw.hits {
+                    if !hit.ungoverned {
+                        continue;
+                    }
+                    hits.push(SearchHit {
+                        path: hit.path,
+                        text: hit.text,
+                    });
+                }
+            }
+            Err(error) => {
+                let classified = owner_error!(&error);
+                if !matches!(classified, Error::Invalid) {
+                    return Err(classified);
+                }
+            }
+        }
+    }
+    for hit in native.hits {
+        if !governed && governed_path(&library.text_root, &hit.path) {
+            hits.push(SearchHit {
+                path: hit.path,
+                text: String::new(),
+            });
+            continue;
+        }
+        hits.push(SearchHit {
+            path: hit.path,
+            text: hit.text,
+        });
+    }
+    Ok(hits)
+}
+
+fn governed_path(text_root: &str, path: &str) -> bool {
+    path == text_root || path.starts_with(&format!("{text_root}/"))
+}
+
+fn unclassified(error: &impl std::fmt::Display) -> Error {
+    let text = error.to_string();
+    if text.contains("Offline") || text.contains("NotFound") {
+        Error::Offline
+    } else if text.contains("NotExposed") {
+        Error::NotLanded
+    } else {
+        Error::Invalid
+    }
+}
+
+fn native_error(error: omni_knowledge::native_service::scoped_read::Error, limit: u32) -> Error {
+    match error {
+        omni_knowledge::native_service::scoped_read::Error::UnsupportedCursor => {
+            Error::UnsupportedCursor
+        }
+        omni_knowledge::native_service::scoped_read::Error::BudgetExhausted => {
+            Error::BudgetExhausted { limit }
+        }
+        omni_knowledge::native_service::scoped_read::Error::NotFound => Error::NotFound,
+        omni_knowledge::native_service::scoped_read::Error::Invalid => Error::Invalid,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_original_is_readable_and_home_bytes_are_not() {
+        let dir = tempfile_dir();
+        omni_knowledge::KnowledgeBase::init(&dir, "Bridge").unwrap();
+        std::fs::write(dir.join("raw/hello.md"), "bridge raw hello\n").unwrap();
+        std::fs::write(dir.join("pages/home.md"), "GOVERNED-BODY-B\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut blocked = std::fs::metadata(dir.join("pages/home.md"))
+                .unwrap()
+                .permissions();
+            blocked.set_mode(0o000);
+            std::fs::set_permissions(dir.join("pages/home.md"), blocked).unwrap();
+        }
+        std::fs::write(dir.join("sources/ks_1.md"), "pointer body\n").unwrap();
+        std::fs::write(dir.join("loose.md"), "loose ungoverned\n").unwrap();
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+        std::fs::write(dir.join("nested/omni-knowledge.json"), "{}\n").unwrap();
+        std::fs::write(dir.join("nested/secret.md"), "NESTED-SECRET\n").unwrap();
+
+        let library = open(&dir).unwrap();
+        assert_eq!(library.text_root, "pages");
+        let raw = read(&library, "raw/hello.md", 0, 524_288).unwrap();
+        assert_eq!(raw.label, "ungoverned_source");
+        assert_eq!(raw.text, "bridge raw hello\n");
+        assert!(!raw.truncated);
+        assert_eq!(raw.limit, 524_288);
+
+        let home_read = read(&library, "pages/home.md", 0, 524_288);
+        assert!(matches!(home_read, Err(Error::NotLanded)));
+        let pointer = read(&library, "sources/ks_1.md", 0, 524_288);
+        assert!(matches!(pointer, Err(Error::NotAPage)));
+        let loose = read(&library, "loose.md", 0, 524_288).unwrap();
+        assert_eq!(loose.text, "loose ungoverned\n");
+        assert_eq!(loose.label, "ungoverned_source");
+
+        let reply = answer(&library, r#"{"op":"read","path":"raw/hello.md"}"#).unwrap();
+        assert!(reply.contains("bridge raw hello"));
+        assert!(!reply.contains("GOVERNED-BODY-B"));
+        assert!(!reply.contains("published"));
+        let hidden = answer(&library, r#"{"op":"read","path":"pages/home.md"}"#).unwrap();
+        assert!(hidden.contains("not_landed"));
+        assert!(!hidden.contains("GOVERNED-BODY-B"));
+        assert!(!hidden.contains("published"));
+
+        assert!(matches!(
+            browse(&library, "", Some("cursor"), 50),
+            Err(Error::UnsupportedCursor)
+        ));
+        assert!(matches!(
+            browse(&library, "", None, 1),
+            Err(Error::BudgetExhausted { limit: 1 })
+        ));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let home = dir.join("pages/home.md");
+            let mut open_mode = std::fs::metadata(&home).unwrap().permissions();
+            open_mode.set_mode(0o644);
+            std::fs::set_permissions(&home, open_mode).unwrap();
+        }
+        let listed = browse(&library, "", None, 50).unwrap();
+        assert!(
+            listed
+                .iter()
+                .any(|node| { node.path == "raw/hello.md" && node.kind == NodeKind::Original })
+        );
+        assert!(
+            listed
+                .iter()
+                .any(|node| { node.path == "sources/ks_1.md" && node.kind == NodeKind::Pointer })
+        );
+        assert!(
+            listed
+                .iter()
+                .any(|node| { node.path == "pages/home.md" && node.kind == NodeKind::Governed })
+        );
+        assert_eq!(listed[0].limit, 50);
+        assert_eq!(governed_body("pages/home.md"), Err(Error::NotLanded));
+        assert!(
+            listed.iter().all(|node| !node.path.contains("nested/")),
+            "native browse omits a nested library: {listed:?}"
+        );
+        let nested = read(&library, "nested/secret.md", 0, 64);
+        assert!(
+            !matches!(nested, Ok(ref body) if body.text.contains("NESTED-SECRET")),
+            "a nested library file is not a raw read: {nested:?}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut open_mode = std::fs::metadata(dir.join("pages/home.md"))
+                .unwrap()
+                .permissions();
+            open_mode.set_mode(0o644);
+            std::fs::set_permissions(dir.join("pages/home.md"), open_mode).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_initializer_reads_raw_and_a_hand_written_marker_does_not() {
+        let handwritten = tempfile_dir();
+        std::fs::create_dir_all(handwritten.join("raw")).unwrap();
+        std::fs::write(
+            handwritten.join("omni-knowledge.json"),
+            "{\"version\":2,\"name\":\"Bridge\",\"text_root\":\"pages\"}\n",
+        )
+        .unwrap();
+        std::fs::write(handwritten.join("raw/hello.md"), "bridge raw hello\n").unwrap();
+        let opened = open(&handwritten).unwrap();
+        let refused = answer(&opened, r#"{"op":"read","path":"raw/hello.md"}"#).unwrap();
+        assert!(refused.contains("not_found"), "{refused}");
+        assert!(!refused.contains("bridge raw hello"), "{refused}");
+
+        let dir = tempfile_dir();
+        omni_knowledge::KnowledgeBase::init(&dir, "Bridge").unwrap();
+        std::fs::write(dir.join("raw/hello.md"), "bridge raw hello\n").unwrap();
+        let library = open(&dir).unwrap();
+        let reply = answer(&library, r#"{"op":"read","path":"raw/hello.md"}"#).unwrap();
+        assert!(reply.contains("bridge raw hello"), "{reply}");
+        assert!(reply.contains("ungoverned_source"), "{reply}");
+        assert!(!reply.contains("published"), "{reply}");
+        let _ = std::fs::remove_dir_all(&handwritten);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn tempfile_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ui-bridge-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+}

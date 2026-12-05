@@ -1,0 +1,1522 @@
+//! Chromium runs the shell page and drives it the way a person would.
+//!
+//! Replies are computed after the page posts. The harness reads rendered nodes,
+//! not the script that delivered them.
+
+use std::env;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+fn main() {
+    let mut args = env::args().skip(1);
+    match args.next().as_deref() {
+        Some("--init-fixture") => {
+            let dir = PathBuf::from(args.next().expect("fixture path"));
+            omni_knowledge::KnowledgeBase::init(&dir, "Bridge").expect("init");
+            return;
+        }
+        Some("--accepted") => {
+            show_accepted_revision();
+            return;
+        }
+        Some("--edit") => {
+            show_fixture_edit();
+            return;
+        }
+        Some("--endings") => {
+            show_line_endings();
+            return;
+        }
+        _ => {}
+    }
+    let work = env::temp_dir().join(format!("omni-shell-harness-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work);
+    let dir = work.join("library");
+    fs::create_dir_all(&dir).expect("harness dir");
+    omni_knowledge::KnowledgeBase::init(&dir, "Filters").expect("library");
+    fs::write(dir.join("raw/hello.md"), "bridge raw hello\n").expect("raw");
+    fs::write(dir.join("pages/home.md"), "GOVERNED-BODY-B\n").expect("home");
+    note(&dir, "raw/yes.md", "alpha, beta", "positive needle\n");
+    note(&dir, "raw/missing-tag.md", "alpha", "positive needle\n");
+    note(&dir, "raw/missing-needle.md", "alpha, beta", "quiet line\n");
+    note(
+        &dir,
+        "pages/change.md",
+        "alpha, beta",
+        "positive needle GOVERNED-SNIPPET-B\n",
+    );
+    let kb = omni_knowledge::KnowledgeBase::open(&dir).expect("open fixture");
+    omni_knowledge::mcp_native::index_cli(&kb, &omni_knowledge::IndexOptions::default())
+        .expect("publish native fixture corpus");
+    fs::write(
+        work.join("reader.js"),
+        include_str!("../../reader/dist/reader.js"),
+    )
+    .expect("reader.js");
+    fs::write(
+        work.join("reader.css"),
+        include_str!("../../reader/dist/reader.css"),
+    )
+    .expect("reader.css");
+
+    let library = ui_bridge::open(&dir).expect("open");
+    let shown = drive(&work, &library, false);
+    assert_shown(&shown);
+    let hidden = drive(&work, &library, true);
+    if hidden.ready.contains("bridge raw hello") || hidden.hits.contains("raw/yes.md") {
+        eprintln!("disconnected rendering still showed the replies\n{hidden:?}");
+        std::process::exit(1);
+    }
+    println!("chromium harness showed the raw original");
+    println!("chromium harness showed the positive filter hits");
+    println!("chromium harness showed the ungoverned pages");
+    println!("chromium harness showed the search hit");
+    let _ = fs::remove_dir_all(&work);
+    let accepted = Command::new(env::current_exe().expect("harness"))
+        .arg("--accepted")
+        .status()
+        .expect("accepted revision harness");
+    if !accepted.success() {
+        std::process::exit(accepted.code().unwrap_or(1));
+    }
+    let edit = Command::new(env::current_exe().expect("harness"))
+        .arg("--edit")
+        .status()
+        .expect("fixture edit harness");
+    if !edit.success() {
+        std::process::exit(edit.code().unwrap_or(1));
+    }
+    let endings = Command::new(env::current_exe().expect("harness"))
+        .arg("--endings")
+        .status()
+        .expect("line ending harness");
+    if !endings.success() {
+        std::process::exit(endings.code().unwrap_or(1));
+    }
+}
+
+#[derive(Debug)]
+struct Shown {
+    ready: String,
+    hits: String,
+    reader: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    List,
+    Body,
+    Hits,
+    Search,
+}
+
+fn drive(dir: &Path, library: &ui_bridge::Library, disconnect: bool) -> Shown {
+    let mut page = omni_shell_page::document();
+    if disconnect {
+        page = page.replace(
+            "window.addEventListener('message'",
+            "window.addEventListener('message-disconnected'",
+        );
+    }
+    let stub = "<head><script>window.__posts=[];window.nsh={postMessage:function(data){window.__posts.push(String(data));}};</script>";
+    page = page.replacen("<head>", stub, 1);
+    let html = dir.join(if disconnect {
+        "disconnected.html"
+    } else {
+        "page.html"
+    });
+    fs::write(&html, page).expect("html");
+
+    let profile = dir.join(if disconnect { "profile-off" } else { "profile" });
+    let _ = fs::remove_dir_all(&profile);
+    fs::create_dir_all(&profile).expect("profile");
+    let chromium = env::var("CHROMIUM").unwrap_or_else(|_| chromium_bin());
+    let user_data = format!("--user-data-dir={}", profile.display());
+    let mut browser = Command::new(&chromium)
+        .args([
+            "--headless=new",
+            "--disable-gpu",
+            "--no-sandbox",
+            "--window-size=1280,800",
+            "--remote-debugging-port=0",
+            "--remote-allow-origins=*",
+            user_data.as_str(),
+            "about:blank",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap_or_else(|error| {
+            eprintln!("chromium failed to start: {error}");
+            std::process::exit(2);
+        });
+    let port_file = profile.join("DevToolsActivePort");
+    let started = Instant::now();
+    while !port_file.exists() {
+        if started.elapsed() > Duration::from_secs(30) {
+            let _ = browser.kill();
+            let _ = browser.wait();
+            eprintln!("chromium did not open a debugging port");
+            std::process::exit(2);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let node = env::var("NODE").unwrap_or_else(|_| "node".into());
+    let driver = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("drive.mjs");
+    let mut drive = Command::new(node)
+        .arg(driver)
+        .arg(&port_file)
+        .arg(html_url(&html))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap_or_else(|error| {
+            eprintln!("node failed to start: {error}");
+            std::process::exit(2);
+        });
+    let mut input = drive.stdin.take().expect("stdin");
+    let output = drive.stdout.take().expect("stdout");
+    let mut lines = BufReader::new(output).lines();
+    let mut snap = read_snap(&mut lines);
+    let mut seen = 0usize;
+    let mut stage = Stage::List;
+    let deadline = Instant::now();
+    loop {
+        if deadline.elapsed() > Duration::from_secs(40) {
+            let _ = browser.kill();
+            let _ = browser.wait();
+            eprintln!("harness timed out before the reader finished\n{snap:?}");
+            std::process::exit(1);
+        }
+        while seen < snap.posts.len() {
+            let post = snap.posts[seen].clone();
+            seen += 1;
+            if let Some(reply) = reply_for(library, &post) {
+                writeln!(input, "{}", serde_json::json!({"deliver": reply})).expect("deliver");
+                snap = read_snap(&mut lines);
+            }
+        }
+        if disconnect
+            && seen >= snap.posts.len()
+            && snap
+                .posts
+                .iter()
+                .any(|post| post.contains("\"op\":\"read\""))
+            && !snap.shown.ready.contains("bridge raw hello")
+            && !snap.shown.hits.contains("raw/yes.md")
+        {
+            break;
+        }
+        match stage {
+            Stage::List if listed(&snap.shown) => {
+                writeln!(input, "{}", serde_json::json!({"click": "raw/hello.md"})).expect("click");
+                snap = read_snap(&mut lines);
+                stage = Stage::Body;
+            }
+            Stage::Body if snap.shown.reader.contains("bridge raw hello") => {
+                writeln!(
+                    input,
+                    "{}",
+                    serde_json::json!({"key": {"selector": "#omni-grep", "text": "positive needle", "enter": false}})
+                )
+                .expect("grep");
+                let _ = read_snap(&mut lines);
+                writeln!(
+                    input,
+                    "{}",
+                    serde_json::json!({"key": {"selector": "#omni-tags", "text": "alpha, beta", "enter": true}})
+                )
+                .expect("tags");
+                snap = read_snap(&mut lines);
+                stage = Stage::Hits;
+            }
+            Stage::Hits if form_hits(&snap.shown) => {
+                writeln!(
+                    input,
+                    "{}",
+                    serde_json::json!({"key": {"selector": "#knowledge-ui input", "text": "positive needle", "enter": true}})
+                )
+                .expect("search");
+                snap = read_snap(&mut lines);
+                stage = Stage::Search;
+            }
+            Stage::Search if search_hit(&snap.shown) && form_hits(&snap.shown) => break,
+            _ => {
+                std::thread::sleep(Duration::from_millis(50));
+                writeln!(input, "{}", serde_json::json!({"snap": true})).expect("snap");
+                snap = read_snap(&mut lines);
+            }
+        }
+    }
+    writeln!(input, "{}", serde_json::json!({"exit": true})).expect("exit");
+    let _ = drive.wait();
+    let _ = browser.kill();
+    let _ = browser.wait();
+    snap.shown
+}
+
+fn assert_shown(shown: &Shown) {
+    if !shown.ready.contains("bridge raw hello")
+        || !shown.ready.contains("ungoverned_source")
+        || shown.ready.contains("GOVERNED-BODY-B")
+        || shown.ready.contains("published")
+        || !shown.reader.contains("Search pages")
+        || !shown.reader.contains("raw/yes.md")
+        || !shown.reader.contains("positive needle")
+        || !shown.reader.contains("missing-tag")
+        || !form_hits(shown)
+        || shown.reader.contains("GOVERNED-SNIPPET-B")
+        || shown.reader.contains("GOVERNED-BODY-B")
+        || shown.reader.contains("Import file")
+        || shown.reader.contains("published")
+    {
+        eprintln!("rendered nodes did not show the reader\n{shown:?}");
+        std::process::exit(1);
+    }
+}
+
+#[derive(Debug)]
+struct Snap {
+    posts: Vec<String>,
+    shown: Shown,
+    draft: String,
+}
+
+fn read_snap(lines: &mut impl Iterator<Item = std::io::Result<String>>) -> Snap {
+    let line = lines.next().transpose().expect("line").expect("snapshot");
+    let value: serde_json::Value = serde_json::from_str(&line).unwrap_or(serde_json::Value::Null);
+    Snap {
+        posts: posts_of(&line),
+        shown: Shown {
+            ready: text_at(&value, "/nodes/ready"),
+            hits: text_at(&value, "/nodes/hits"),
+            reader: text_at(&value, "/nodes/reader"),
+        },
+        draft: text_at(&value, "/nodes/draft"),
+    }
+}
+
+fn text_at(value: &serde_json::Value, pointer: &str) -> String {
+    value
+        .pointer(pointer)
+        .and_then(|item| item.as_str())
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn reply_for(library: &ui_bridge::Library, post: &str) -> Option<String> {
+    let reply = ui_filters::answer(library, post).or_else(|| ui_bridge::answer(library, post))?;
+    Some(omni_shell_page::with_request_id(post, reply))
+}
+
+fn listed(shown: &Shown) -> bool {
+    shown.reader.contains("raw/hello.md")
+        && shown.reader.contains("raw/yes.md")
+        && !shown.reader.contains("GOVERNED-BODY-B")
+        && !shown.reader.contains("pages/home.md")
+}
+
+fn form_hits(shown: &Shown) -> bool {
+    shown.hits.contains("raw/yes.md")
+        && shown.hits.contains("positive needle")
+        && !shown.hits.contains("missing-tag")
+        && !shown.hits.contains("missing-needle")
+        && !shown.hits.contains("GOVERNED-BODY-B")
+        && !shown.hits.contains("GOVERNED-SNIPPET-B")
+        && !shown.hits.contains("published")
+}
+
+fn search_hit(shown: &Shown) -> bool {
+    shown.reader.contains("raw/yes.md")
+        && shown.reader.contains("missing-tag")
+        && shown.reader.contains("positive needle")
+        && shown.reader.contains("Search pages")
+        && !shown.reader.contains("GOVERNED-SNIPPET-B")
+        && !shown.reader.contains("Import file")
+}
+
+fn posts_of(line: &str) -> Vec<String> {
+    let value: serde_json::Value = serde_json::from_str(line).unwrap_or(serde_json::Value::Null);
+    value
+        .get("posts")
+        .and_then(|item| item.as_array())
+        .map(|posts| {
+            posts
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Publish body A, replace the working file with B, and require the page to show A.
+fn show_accepted_revision() {
+    let work = env::temp_dir().join(format!("omni-shell-accepted-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work);
+    fs::create_dir_all(&work).expect("accepted dir");
+    for name in ["cache", "history", "home", "scratch"] {
+        let path = work.join(name);
+        fs::create_dir(&path).expect("private dir");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("mode");
+    }
+    let work = work.canonicalize().expect("canonical");
+    unsafe {
+        env::set_var("OMNI_CACHE_DIR", work.join("cache"));
+        env::set_var("OMNI_HISTORY_ROOT", work.join("history"));
+    }
+    let dir = work.join("library");
+    let kb = omni_knowledge::KnowledgeBase::init(&dir, "Accepted").expect("library");
+    let library_id = kb.config.library_id.clone().expect("library id");
+    let repo = work.join("history").join(&library_id);
+    publish_accepted(&dir, &repo, &library_id);
+    fs::write(dir.join("pages/home.md"), "WORKING-BODY-B\n").expect("working bytes");
+    fs::write(
+        work.join("reader.js"),
+        include_str!("../../reader/dist/reader.js"),
+    )
+    .expect("reader");
+    fs::write(
+        work.join("reader.css"),
+        include_str!("../../reader/dist/reader.css"),
+    )
+    .expect("css");
+    let library = ui_bridge::open(&dir).expect("open");
+    let shown = render_click(&work, &library, "pages/home.md");
+    if !shown.reader.contains("ACCEPTED-BODY-A")
+        || shown.reader.contains("WORKING-BODY-B")
+        || shown.reader.contains("published")
+        || shown.reader.contains("Import file")
+    {
+        eprintln!("accepted revision was not the rendered page\n{shown:?}");
+        std::process::exit(1);
+    }
+    println!("chromium harness showed the accepted revision");
+    let _ = fs::remove_dir_all(&work);
+}
+
+fn publish_accepted(home: &Path, repo: &Path, library_id: &str) {
+    use knowledge_core::{
+        admission::{Account, Configuration, Scheduling},
+        backend::Budget,
+        data::ContentDigest,
+        jobs::{Key, Outcome, Priority, Submission},
+    };
+    use knowledge_history::{Change, Destination, History, Mode, OwnerContext, Request};
+    use knowledge_storage::{Expected, Phase, Scope, Store, WriteContext, WritePolicy, okf};
+    struct Policy(String);
+    impl WritePolicy for Policy {
+        fn current(&self) -> Result<WriteContext, knowledge_storage::Error> {
+            Ok(WriteContext {
+                library_id: self.0.clone(),
+                revision: 0,
+                text_root: "pages".into(),
+                writable: true,
+                raw_original_writes: false,
+                outside_scope: Vec::new(),
+            })
+        }
+    }
+    let cache = std::fs::File::open(std::env::var_os("OMNI_CACHE_DIR").expect("cache")).unwrap();
+    let account = Account::start(
+        cache,
+        Configuration {
+            memory_bytes: Some(2048 * 1024 * 1024),
+            storage_bytes: None,
+        },
+        Scheduling {
+            max_pending: 8,
+            max_records: 64,
+            max_descriptor_bytes: 128 * 1024,
+            per_mount: 1,
+        },
+    )
+    .unwrap();
+    let owner = OwnerContext {
+        name: "Accepted fixture".into(),
+        email: "fixture@example.invalid".into(),
+        agent: None,
+        tool: None,
+        session: None,
+        mode: Mode::UnsignedExplicit,
+    };
+    let workspace = okf::workspace_id(library_id.parse().unwrap());
+    let body = format!(
+        "---\ntype: Decision\ntitle: Home\nschema_version: openkit-scope-knowledge-schema-v1\n\
+         openkit_status: active\nreview_state: user-authored\nsensitivity: normal\nfreshness: current\n\
+         created_at: 2024-01-01T00:00:00Z\nupdated_at: 2024-01-01T00:00:00Z\n\
+         scope: {{kind: workspace, workspaceId: {workspace}}}\n\
+         required_features: [openkit.knowledge-owner-scope.v1, openkit.knowledge-git-notebook.v1]\n\
+         source_refs: []\n---\nACCEPTED-BODY-A\n"
+    );
+    let id = "accepted-baseline";
+    let descriptor = ContentDigest::new(hex_sha(id.as_bytes())).unwrap();
+    let key = Key {
+        context: "accepted-harness",
+        library: library_id,
+        source: "pages/home.md",
+        mount: None,
+        version: &descriptor,
+        recipe: &descriptor,
+        processor: &descriptor,
+    };
+    let budget = Budget {
+        max_files: 192,
+        max_bytes: 8 * 1024 * 1024,
+        max_millis: 120_000,
+        max_memory_bytes: 96 * 1024 * 1024,
+    };
+    let submission = account
+        .submit(Submission {
+            key,
+            operation_id: id,
+            job_id: id,
+            budget,
+            reservation: History::required_resources(&budget).unwrap(),
+            priority: Priority::Normal,
+            max_attempts: 1,
+        })
+        .unwrap();
+    let claim = account.queue().claim(Instant::now()).unwrap().unwrap();
+    assert_eq!(claim.job(), submission.job);
+    let scope = Scope {
+        claim: &claim,
+        key,
+        scratch_bytes: 16 * 1024 * 1024,
+    };
+    let history = History::init(repo, home, "pages", owner, scope.claim).unwrap();
+    fs::set_permissions(repo, fs::Permissions::from_mode(0o700)).unwrap();
+    let store = Store::open(home, library_id, "history", Policy(library_id.to_owned())).unwrap();
+    let paths = ["pages/home.md", "pages/index.md", "pages/log.md"];
+    let expected: Vec<_> = paths
+        .into_iter()
+        .map(|path| Expected {
+            path: path.into(),
+            version: store.observe(path, &scope).unwrap(),
+        })
+        .collect();
+    let index = "---\nokf_version: \"0.2\"\n---\n# Fixture navigation\n";
+    let log = "# Fixture update log\n";
+    let result = store
+        .apply(
+            &history,
+            &Request {
+                operation_id: id.into(),
+                base: None,
+                destination: Destination::Accepted,
+                changes: vec![
+                    Change {
+                        path: "pages/home.md".into(),
+                        text: Some(body),
+                    },
+                    Change {
+                        path: "pages/index.md".into(),
+                        text: Some(index.into()),
+                    },
+                    Change {
+                        path: "pages/log.md".into(),
+                        text: Some(log.into()),
+                    },
+                ],
+            },
+            &expected,
+            &scope,
+        )
+        .unwrap();
+    assert_eq!(result.phase, Phase::SavedLocal);
+    account
+        .queue()
+        .settle(&claim, key, Outcome::Completed)
+        .unwrap();
+    account.queue().retire(claim.job(), key).unwrap();
+}
+
+fn hex_sha(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn render_click(dir: &Path, library: &ui_bridge::Library, target: &str) -> Shown {
+    let page = omni_shell_page::document();
+    let stub = "<head><script>window.__posts=[];window.nsh={postMessage:function(data){window.__posts.push(String(data));}};</script>";
+    let page = page.replacen("<head>", stub, 1);
+    let html = dir.join("accepted.html");
+    fs::write(&html, page).expect("html");
+    let profile = dir.join("profile-accepted");
+    fs::create_dir_all(&profile).expect("profile");
+    let chromium = env::var("CHROMIUM").unwrap_or_else(|_| chromium_bin());
+    let user_data = format!("--user-data-dir={}", profile.display());
+    let mut browser = Command::new(&chromium)
+        .args([
+            "--headless=new",
+            "--disable-gpu",
+            "--no-sandbox",
+            "--window-size=1280,800",
+            "--remote-debugging-port=0",
+            "--remote-allow-origins=*",
+            user_data.as_str(),
+            "about:blank",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap_or_else(|error| {
+            eprintln!("chromium failed to start: {error}");
+            std::process::exit(2);
+        });
+    let port_file = profile.join("DevToolsActivePort");
+    let started = Instant::now();
+    while !port_file.exists() {
+        if started.elapsed() > Duration::from_secs(30) {
+            let _ = browser.kill();
+            let _ = browser.wait();
+            eprintln!("chromium did not open a debugging port");
+            std::process::exit(2);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let node = env::var("NODE").unwrap_or_else(|_| "node".into());
+    let driver = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("drive.mjs");
+    let mut drive = Command::new(node)
+        .arg(driver)
+        .arg(&port_file)
+        .arg(html_url(&html))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("node");
+    let mut input = drive.stdin.take().expect("stdin");
+    let output = drive.stdout.take().expect("stdout");
+    let mut lines = BufReader::new(output).lines();
+    let mut snap = read_snap(&mut lines);
+    let mut seen = 0usize;
+    let mut clicked = false;
+    let deadline = Instant::now();
+    loop {
+        if deadline.elapsed() > Duration::from_secs(40) {
+            let _ = browser.kill();
+            let _ = browser.wait();
+            eprintln!("harness timed out before the accepted page finished\n{snap:?}");
+            std::process::exit(1);
+        }
+        while seen < snap.posts.len() {
+            let post = snap.posts[seen].clone();
+            seen += 1;
+            if let Some(reply) = reply_for(library, &post) {
+                writeln!(input, "{}", serde_json::json!({"deliver": reply})).expect("deliver");
+                snap = read_snap(&mut lines);
+            }
+        }
+        if !clicked && snap.shown.reader.contains(target) {
+            writeln!(input, "{}", serde_json::json!({"click": target})).expect("click");
+            snap = read_snap(&mut lines);
+            clicked = true;
+        } else if clicked && snap.shown.reader.contains("ACCEPTED-BODY-A") {
+            break;
+        } else {
+            std::thread::sleep(Duration::from_millis(50));
+            writeln!(input, "{}", serde_json::json!({"snap": true})).expect("snap");
+            snap = read_snap(&mut lines);
+        }
+    }
+    writeln!(input, "{}", serde_json::json!({"exit": true})).expect("exit");
+    let _ = drive.wait();
+    let _ = browser.kill();
+    let _ = browser.wait();
+    snap.shown
+}
+
+/// The acceptance page, plus the fields the existing owner requires before it will save.
+fn fixture_text(library_id: &str) -> String {
+    let workspace = knowledge_storage::okf::workspace_id(library_id.parse().unwrap());
+    format!(
+        "---\ntype: Decision\ntitle: One\nschema_version: openkit-scope-knowledge-schema-v1\n\
+         openkit_status: active\nreview_state: user-authored\nsensitivity: normal\nfreshness: current\n\
+         created_at: 2024-01-01T00:00:00Z\nupdated_at: 2024-01-01T00:00:00Z\n\
+         scope: {{kind: workspace, workspaceId: {workspace}}}\n\
+         required_features: [openkit.knowledge-owner-scope.v1, openkit.knowledge-git-notebook.v1]\n\
+         source_refs: []\nx-kept: yes\n---\n# Section\nsecond line\n"
+    )
+}
+
+struct EditWorld {
+    home: PathBuf,
+    repo: PathBuf,
+    library_id: String,
+    original: String,
+    winner: String,
+}
+
+/// Publish `pages/one.md`, append `!`, reopen, then show a stale typed conflict. Both widths.
+fn show_fixture_edit() {
+    let work = env::temp_dir().join(format!("omni-shell-edit-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work);
+    fs::create_dir_all(&work).expect("edit dir");
+    for name in ["cache", "history", "home", "scratch"] {
+        let path = work.join(name);
+        fs::create_dir(&path).expect("private dir");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("mode");
+    }
+    let work = work.canonicalize().expect("canonical");
+    unsafe {
+        env::set_var("OMNI_CACHE_DIR", work.join("cache"));
+        env::set_var("OMNI_HISTORY_ROOT", work.join("history"));
+    }
+    let dir = work.join("library");
+    let kb = omni_knowledge::KnowledgeBase::init(&dir, "Edit").expect("library");
+    let library_id = kb.config.library_id.clone().expect("library id");
+    let repo = work.join("history").join(&library_id);
+    let original = fixture_text(&library_id);
+    let winner = original.replace("second line\n", "winner line\n");
+    let index = "---\nokf_version: \"0.2\"\n---\n# Fixture navigation\n";
+    let log = "# Fixture update log\n";
+    let account = edit_account();
+    publish_changes(
+        account,
+        &dir,
+        &repo,
+        &library_id,
+        "edit-init",
+        true,
+        &[
+            ("pages/one.md", original.as_str()),
+            ("pages/index.md", index),
+            ("pages/log.md", log),
+        ],
+    );
+    fs::write(dir.join("raw/note.md"), "raw original line\n").expect("raw");
+    fs::write(
+        work.join("reader.js"),
+        include_str!("../../reader/dist/editor.js"),
+    )
+    .expect("editor");
+    fs::write(
+        work.join("reader.css"),
+        include_str!("../../reader/dist/reader.css"),
+    )
+    .expect("css");
+    let world = EditWorld {
+        home: dir,
+        repo,
+        library_id,
+        original,
+        winner,
+    };
+    let mut library = ui_bridge::open(&world.home).expect("open");
+    for width in [1100_u32, 600] {
+        if width == 600 {
+            publish_changes(
+                account,
+                &world.home,
+                &world.repo,
+                &world.library_id,
+                "edit-reset-600",
+                false,
+                &[("pages/one.md", world.original.as_str())],
+            );
+        }
+        edit_at_width(&work, &world, account, &mut library, width);
+    }
+    println!("chromium harness showed the typed conflict");
+    let _ = fs::remove_dir_all(&work);
+}
+
+fn edit_account() -> &'static knowledge_core::admission::Account {
+    use knowledge_core::admission::{Account, Configuration, Scheduling};
+    let cache = std::fs::File::open(std::env::var_os("OMNI_CACHE_DIR").expect("cache")).unwrap();
+    Account::start(
+        cache,
+        Configuration {
+            memory_bytes: Some(2048 * 1024 * 1024),
+            storage_bytes: None,
+        },
+        Scheduling {
+            max_pending: 8,
+            max_records: 64,
+            max_descriptor_bytes: 128 * 1024,
+            per_mount: 1,
+        },
+    )
+    .unwrap()
+}
+
+fn publish_changes(
+    account: &knowledge_core::admission::Account,
+    home: &Path,
+    repo: &Path,
+    library_id: &str,
+    job: &str,
+    init: bool,
+    files: &[(&str, &str)],
+) {
+    use knowledge_core::{
+        backend::Budget,
+        data::ContentDigest,
+        jobs::{Key, Outcome, Priority, Submission},
+    };
+    use knowledge_history::{Change, Destination, History, Mode, OwnerContext, Request};
+    use knowledge_storage::{Expected, Phase, Scope, Store, WriteContext, WritePolicy};
+    struct Policy(String);
+    impl WritePolicy for Policy {
+        fn current(&self) -> Result<WriteContext, knowledge_storage::Error> {
+            Ok(WriteContext {
+                library_id: self.0.clone(),
+                revision: 0,
+                text_root: "pages".into(),
+                writable: true,
+                raw_original_writes: false,
+                outside_scope: Vec::new(),
+            })
+        }
+    }
+    let owner = OwnerContext {
+        name: "Edit fixture".into(),
+        email: "fixture@example.invalid".into(),
+        agent: None,
+        tool: None,
+        session: None,
+        mode: Mode::UnsignedExplicit,
+    };
+    let descriptor = ContentDigest::new(hex_sha(job.as_bytes())).unwrap();
+    let key = Key {
+        context: "edit-harness",
+        library: library_id,
+        source: "pages/one.md",
+        mount: None,
+        version: &descriptor,
+        recipe: &descriptor,
+        processor: &descriptor,
+    };
+    let budget = Budget {
+        max_files: 192,
+        max_bytes: 8 * 1024 * 1024,
+        max_millis: 120_000,
+        max_memory_bytes: 96 * 1024 * 1024,
+    };
+    let submission = account
+        .submit(Submission {
+            key,
+            operation_id: job,
+            job_id: job,
+            budget,
+            reservation: History::required_resources(&budget).unwrap(),
+            priority: Priority::Normal,
+            max_attempts: 1,
+        })
+        .unwrap();
+    let claim = account.queue().claim(Instant::now()).unwrap().unwrap();
+    assert_eq!(claim.job(), submission.job);
+    let scope = Scope {
+        claim: &claim,
+        key,
+        scratch_bytes: 16 * 1024 * 1024,
+    };
+    let history = if init {
+        let history = History::init(repo, home, "pages", owner, scope.claim).unwrap();
+        fs::set_permissions(repo, fs::Permissions::from_mode(0o700)).unwrap();
+        history
+    } else {
+        History::open(repo, home, "pages", owner, scope.claim).unwrap()
+    };
+    let store = Store::open(home, library_id, "history", Policy(library_id.to_owned())).unwrap();
+    let expected: Vec<_> = files
+        .iter()
+        .map(|(path, _)| Expected {
+            path: (*path).into(),
+            version: store.observe(path, &scope).unwrap(),
+        })
+        .collect();
+    let result = store
+        .apply(
+            &history,
+            &Request {
+                operation_id: job.into(),
+                base: if init {
+                    None
+                } else {
+                    history.head(scope.claim).unwrap()
+                },
+                destination: Destination::Accepted,
+                changes: files
+                    .iter()
+                    .map(|(path, text)| Change {
+                        path: (*path).into(),
+                        text: Some((*text).to_owned()),
+                    })
+                    .collect(),
+            },
+            &expected,
+            &scope,
+        )
+        .unwrap();
+    assert_eq!(result.phase, Phase::SavedLocal);
+    account
+        .queue()
+        .settle(&claim, key, Outcome::Completed)
+        .unwrap();
+    account.queue().retire(claim.job(), key).unwrap();
+}
+
+fn edit_at_width(
+    dir: &Path,
+    world: &EditWorld,
+    account: &knowledge_core::admission::Account,
+    library: &mut ui_bridge::Library,
+    width: u32,
+) {
+    let page = omni_shell_page::document();
+    let stub = "<head><script>window.__posts=[];window.nsh={postMessage:function(data){window.__posts.push(String(data));}};</script>";
+    let page = page.replacen("<head>", stub, 1);
+    let html = dir.join(format!("edit-{width}.html"));
+    fs::write(&html, page).expect("html");
+    let profile = dir.join(format!("profile-{width}"));
+    fs::create_dir_all(&profile).expect("profile");
+    let chromium = env::var("CHROMIUM").unwrap_or_else(|_| chromium_bin());
+    let user_data = format!("--user-data-dir={}", profile.display());
+    let window = format!("--window-size={width},800");
+    let mut browser = Command::new(&chromium)
+        .args([
+            "--headless=new",
+            "--disable-gpu",
+            "--no-sandbox",
+            "--remote-debugging-port=0",
+            "--remote-allow-origins=*",
+            window.as_str(),
+            user_data.as_str(),
+            "about:blank",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap_or_else(|error| {
+            eprintln!("chromium failed to start: {error}");
+            std::process::exit(2);
+        });
+    let port_file = profile.join("DevToolsActivePort");
+    let started = Instant::now();
+    while !port_file.exists() {
+        if started.elapsed() > Duration::from_secs(30) {
+            let _ = browser.kill();
+            let _ = browser.wait();
+            eprintln!("chromium did not open a debugging port");
+            std::process::exit(2);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let node = env::var("NODE").unwrap_or_else(|_| "node".into());
+    let driver = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("drive.mjs");
+    let mut drive = Command::new(node)
+        .arg(driver)
+        .arg(&port_file)
+        .arg(html_url(&html))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("node");
+    let mut input = drive.stdin.take().expect("stdin");
+    let output = drive.stdout.take().expect("stdout");
+    let mut lines = BufReader::new(output).lines();
+    let mut snap = read_snap(&mut lines);
+    let mut seen = 0usize;
+    let mut stale = false;
+    let deadline = Instant::now();
+    let saved = format!("{}!", world.original);
+    let losing = format!("{saved}?");
+    let mut phase = 0u8;
+    loop {
+        if deadline.elapsed() > Duration::from_secs(90) {
+            let _ = browser.kill();
+            let _ = browser.wait();
+            eprintln!("edit harness timed out at {width}px phase {phase}\n{snap:?}");
+            std::process::exit(1);
+        }
+        while seen < snap.posts.len() {
+            let post = snap.posts[seen].clone();
+            seen += 1;
+            let armed = stale && post.contains("\"op\":\"saveText\"");
+            if armed {
+                stale = false;
+            }
+            if let Some(reply) = reply_edit(library, &post, world, account, armed, width) {
+                writeln!(input, "{}", serde_json::json!({"deliver": reply})).expect("deliver");
+                snap = read_snap(&mut lines);
+            }
+        }
+        let reader = snap.shown.reader.as_str();
+        let command_phase = matches!(phase, 0 | 2 | 4 | 6 | 8 | 10 | 12 | 14 | 16 | 18 | 20);
+        let advance = match phase {
+            0 => {
+                writeln!(
+                    input,
+                    "{}",
+                    serde_json::json!({"viewport": {"width": width, "height": 800}})
+                )
+                .expect("viewport");
+                true
+            }
+            1 => reader.contains("pages/one.md") && reader.contains("raw/note.md"),
+            2 => {
+                writeln!(input, "{}", serde_json::json!({"click": "raw/note.md"})).expect("click");
+                true
+            }
+            3 => reader.contains("raw original line") && !reader.contains("Edit"),
+            4 => {
+                writeln!(input, "{}", serde_json::json!({"click": "pages/one.md"})).expect("click");
+                true
+            }
+            5 => {
+                reader.contains("# Section")
+                    && reader.contains("second line")
+                    && reader.contains("x-kept: yes")
+                    && reader.contains("Edit")
+                    && !reader.contains("Import file")
+            }
+            6 => {
+                writeln!(input, "{}", serde_json::json!({"click": "Edit"})).expect("click");
+                true
+            }
+            7 => snap.draft == world.original,
+            8 => {
+                writeln!(
+                    input,
+                    "{}",
+                    serde_json::json!({"append": {"selector": "textarea[aria-label=\"Page body\"]", "text": "!"}})
+                )
+                .expect("append");
+                true
+            }
+            9 => snap.draft == saved,
+            10 => {
+                writeln!(input, "{}", serde_json::json!({"click": "Save"})).expect("save");
+                true
+            }
+            11 => reader.contains("second line\n!"),
+            12 => {
+                let bytes = fs::read(world.home.join("pages/one.md")).unwrap_or_default();
+                if bytes != saved.as_bytes() {
+                    eprintln!("saved bytes diverged at {width}px");
+                    std::process::exit(1);
+                }
+                println!("chromium harness showed the fixture edit at {width}");
+                writeln!(input, "{}", serde_json::json!({"click": "raw/note.md"})).expect("leave");
+                true
+            }
+            13 => reader.contains("raw original line") && !reader.contains("second line\n!"),
+            14 => {
+                writeln!(input, "{}", serde_json::json!({"click": "pages/one.md"}))
+                    .expect("reopen");
+                true
+            }
+            15 => reader.contains("second line\n!") && reader.contains("x-kept: yes"),
+            16 => {
+                writeln!(input, "{}", serde_json::json!({"click": "Edit"})).expect("edit");
+                true
+            }
+            17 => snap.draft == saved,
+            18 => {
+                writeln!(
+                    input,
+                    "{}",
+                    serde_json::json!({"append": {"selector": "textarea[aria-label=\"Page body\"]", "text": "?"}})
+                )
+                .expect("append");
+                true
+            }
+            19 => snap.draft == losing,
+            20 => {
+                stale = true;
+                writeln!(input, "{}", serde_json::json!({"click": "Save"})).expect("stale save");
+                true
+            }
+            21 => reader.contains("This page changed. Current version") && snap.draft == losing,
+            _ => false,
+        };
+        if advance {
+            phase += 1;
+            if phase > 21 {
+                let bytes = fs::read(world.home.join("pages/one.md")).unwrap_or_default();
+                if bytes != world.winner.as_bytes() || snap.draft != losing {
+                    eprintln!("stale draft was not kept at {width}px");
+                    std::process::exit(1);
+                }
+                println!("chromium harness showed the typed conflict at {width}");
+                break;
+            }
+            if command_phase {
+                snap = read_snap(&mut lines);
+            }
+            continue;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        writeln!(input, "{}", serde_json::json!({"snap": true})).expect("snap");
+        snap = read_snap(&mut lines);
+    }
+    writeln!(input, "{}", serde_json::json!({"exit": true})).expect("exit");
+    let _ = drive.wait();
+    let _ = browser.kill();
+    let _ = browser.wait();
+}
+
+fn reply_edit(
+    library: &mut ui_bridge::Library,
+    post: &str,
+    world: &EditWorld,
+    account: &knowledge_core::admission::Account,
+    stale: bool,
+    width: u32,
+) -> Option<String> {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(post)
+        && value.get("op").and_then(|op| op.as_str()) == Some("saveText")
+    {
+        if stale {
+            publish_changes(
+                account,
+                &world.home,
+                &world.repo,
+                &world.library_id,
+                &format!("edit-winner-{width}"),
+                false,
+                &[("pages/one.md", world.winner.as_str())],
+            );
+        }
+        if let Err(error) = ui_bridge::bind_curator(library, post) {
+            eprintln!("save bind failed: {error:?}");
+            return None;
+        }
+    }
+    let reply = ui_filters::answer(library, post).or_else(|| ui_bridge::answer(library, post))?;
+    Some(omni_shell_page::with_request_id(post, reply))
+}
+
+/// LF front matter, with CRLF only on the two body lines.
+fn mixed_fixture(library_id: &str) -> String {
+    let text = fixture_text(library_id);
+    let close = text.rfind("---\n").expect("closing front matter");
+    let header = &text[..close + 4];
+    let body = text[close + 4..].replace('\n', "\r\n");
+    format!("{header}{body}")
+}
+
+fn crlf_count(bytes: &[u8]) -> usize {
+    bytes.windows(2).filter(|pair| pair == b"\r\n").count()
+}
+
+fn lf_view(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+struct EndingCase {
+    path: &'static str,
+    original: String,
+    expected: String,
+    marker: &'static str,
+    op: &'static str,
+    label: &'static str,
+}
+
+fn require_shape(label: &str, bytes: &str, len: usize, crlfs: usize) {
+    let found = crlf_count(bytes.as_bytes());
+    if bytes.len() != len || found != crlfs {
+        eprintln!(
+            "{label} shape drifted: {} bytes and {found} CRLFs",
+            bytes.len()
+        );
+        std::process::exit(1);
+    }
+}
+
+fn edited_view(op: &str, view: &str) -> String {
+    match op {
+        "bang" => format!("{view}!"),
+        "third" => format!("{view}\nthird line"),
+        "drop" => view.strip_suffix('\n').expect("final break").to_string(),
+        "repeat" => view.replacen("repeat\n", "", 1),
+        "paste" => view.replacen("second line", "added line\nadded line\nsecond line", 1),
+        "undo" => view.to_string(),
+        other => panic!("unknown ending op {other}"),
+    }
+}
+
+fn ending_command(op: &str) -> serde_json::Value {
+    let area = "textarea[aria-label=\"Page body\"]";
+    match op {
+        "bang" => serde_json::json!({"append": {"selector": area, "text": "!"}}),
+        "third" => serde_json::json!({"append": {"selector": area, "text": "\nthird line"}}),
+        "drop" => serde_json::json!({"backspace": true}),
+        "repeat" => serde_json::json!({"deleteText": "repeat\n"}),
+        "paste" => {
+            serde_json::json!({"insertBefore": {"selector": area, "before": "second line", "text": "added line\nadded line\n"}})
+        }
+        "undo" => serde_json::json!({"undoDelete": "second line\n"}),
+        other => panic!("unknown ending op {other}"),
+    }
+}
+
+/// Publish the line-ending pages and require each saved byte string.
+fn show_line_endings() {
+    let work = env::temp_dir().join(format!("omni-shell-endings-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work);
+    fs::create_dir_all(&work).expect("endings dir");
+    for name in ["cache", "history", "home", "scratch"] {
+        let path = work.join(name);
+        fs::create_dir(&path).expect("private dir");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("mode");
+    }
+    let work = work.canonicalize().expect("canonical");
+    unsafe {
+        env::set_var("OMNI_CACHE_DIR", work.join("cache"));
+        env::set_var("OMNI_HISTORY_ROOT", work.join("history"));
+    }
+    let dir = work.join("library");
+    let kb = omni_knowledge::KnowledgeBase::init(&dir, "Endings").expect("library");
+    let library_id = kb.config.library_id.clone().expect("library id");
+    let repo = work.join("history").join(&library_id);
+    let crlf = mixed_fixture(&library_id);
+    let mixed = mixed_fixture(&library_id);
+    if crlf_count(crlf.as_bytes()) != 2 || crlf_count(mixed.as_bytes()) != 2 {
+        eprintln!(
+            "fixture delimiters drifted: crlf {} mixed {}",
+            crlf_count(crlf.as_bytes()),
+            crlf_count(mixed.as_bytes())
+        );
+        std::process::exit(1);
+    }
+    let unterminated = mixed
+        .strip_suffix("\r\n")
+        .expect("mixed ends with a CRLF")
+        .to_string();
+    let extended = format!("{unterminated}\r\nthird line");
+    let section = mixed.rfind("# Section\r\n").expect("section");
+    let header = &mixed[..section];
+    let repeat = format!("{header}# Section\r\nrepeat\nrepeat\r\nthird line\r\n");
+    let repeat_kept = format!("{header}# Section\r\nrepeat\r\nthird line\r\n");
+    let crlf_saved = format!("{crlf}!");
+    let mixed_saved = format!("{mixed}!");
+    require_shape("crlf saved", &crlf_saved, 461, 2);
+    require_shape("mixed saved", &mixed_saved, 461, 2);
+    require_shape("extended", &extended, 470, 2);
+    require_shape("trimmed", &unterminated, 458, 1);
+    require_shape("repeat kept", &repeat_kept, 467, 3);
+    let mixed_undo = format!("{header}# Section\r\nsecond line\nthird line\r\n");
+    let pasted = crlf.replacen(
+        "# Section\r\nsecond line",
+        "# Section\r\nadded line\r\nadded line\r\nsecond line",
+        1,
+    );
+    require_shape("mixed undo", &mixed_undo, 471, 2);
+    require_shape("crlf page", &crlf, 460, 2);
+    require_shape("crlf paste", &pasted, 484, 4);
+    let index = "---\nokf_version: \"0.2\"\n---\n# Fixture navigation\n";
+    let log = "# Fixture update log\n";
+    let account = edit_account();
+    publish_changes(
+        account,
+        &dir,
+        &repo,
+        &library_id,
+        "endings-init",
+        true,
+        &[
+            ("pages/crlf.md", crlf.as_str()),
+            ("pages/mixed.md", mixed.as_str()),
+            ("pages/extend.md", unterminated.as_str()),
+            ("pages/trim.md", mixed.as_str()),
+            ("pages/repeat.md", repeat.as_str()),
+            ("pages/paste.md", crlf.as_str()),
+            ("pages/crlf-undo.md", crlf.as_str()),
+            ("pages/mixed-undo.md", mixed_undo.as_str()),
+            ("pages/index.md", index),
+            ("pages/log.md", log),
+        ],
+    );
+    fs::write(
+        work.join("reader.js"),
+        include_str!("../../reader/dist/editor.js"),
+    )
+    .expect("editor");
+    fs::write(
+        work.join("reader.css"),
+        include_str!("../../reader/dist/reader.css"),
+    )
+    .expect("css");
+    let world = EditWorld {
+        home: dir,
+        repo,
+        library_id,
+        original: crlf.clone(),
+        winner: crlf.clone(),
+    };
+    let mut library = ui_bridge::open(&world.home).expect("open");
+    let cases = [
+        EndingCase {
+            path: "pages/crlf.md",
+            original: crlf.clone(),
+            expected: crlf_saved,
+            marker: "second line",
+            op: "bang",
+            label: "chromium harness kept every CRLF",
+        },
+        EndingCase {
+            path: "pages/mixed.md",
+            original: mixed.clone(),
+            expected: mixed_saved,
+            marker: "second line",
+            op: "bang",
+            label: "chromium harness kept the body CRLFs",
+        },
+        EndingCase {
+            path: "pages/extend.md",
+            original: unterminated.clone(),
+            expected: extended,
+            marker: "second line",
+            op: "third",
+            label: "chromium harness kept the inserted break",
+        },
+        EndingCase {
+            path: "pages/trim.md",
+            original: mixed,
+            expected: unterminated,
+            marker: "second line",
+            op: "drop",
+            label: "chromium harness dropped the final break",
+        },
+        EndingCase {
+            path: "pages/repeat.md",
+            original: repeat,
+            expected: repeat_kept,
+            marker: "repeat",
+            op: "repeat",
+            label: "chromium harness kept the surviving CRLF",
+        },
+        EndingCase {
+            path: "pages/paste.md",
+            original: crlf.clone(),
+            expected: pasted,
+            marker: "second line",
+            op: "paste",
+            label: "chromium harness kept the pasted CRLFs",
+        },
+        EndingCase {
+            path: "pages/crlf-undo.md",
+            original: crlf.clone(),
+            expected: crlf,
+            marker: "second line",
+            op: "undo",
+            label: "chromium harness undid the all-CRLF deletion",
+        },
+        EndingCase {
+            path: "pages/mixed-undo.md",
+            original: mixed_undo.clone(),
+            expected: mixed_undo,
+            marker: "third line",
+            op: "undo",
+            label: "chromium harness undid the mixed deletion",
+        },
+    ];
+    prove_line_endings(&work, &world, account, &mut library, &cases);
+    println!("chromium harness kept the original line endings");
+    let _ = fs::remove_dir_all(&work);
+}
+
+fn prove_line_endings(
+    dir: &Path,
+    world: &EditWorld,
+    account: &knowledge_core::admission::Account,
+    library: &mut ui_bridge::Library,
+    cases: &[EndingCase],
+) {
+    let page = omni_shell_page::document();
+    let stub = "<head><script>window.__posts=[];window.nsh={postMessage:function(data){window.__posts.push(String(data));}};</script>";
+    let page = page.replacen("<head>", stub, 1);
+    let html = dir.join("endings.html");
+    fs::write(&html, page).expect("html");
+    let profile = dir.join("profile-endings");
+    fs::create_dir_all(&profile).expect("profile");
+    let chromium = env::var("CHROMIUM").unwrap_or_else(|_| chromium_bin());
+    let user_data = format!("--user-data-dir={}", profile.display());
+    let mut browser = Command::new(&chromium)
+        .args([
+            "--headless=new",
+            "--disable-gpu",
+            "--no-sandbox",
+            "--window-size=1100,800",
+            "--remote-debugging-port=0",
+            "--remote-allow-origins=*",
+            user_data.as_str(),
+            "about:blank",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap_or_else(|error| {
+            eprintln!("chromium failed to start: {error}");
+            std::process::exit(2);
+        });
+    let port_file = profile.join("DevToolsActivePort");
+    let started = Instant::now();
+    while !port_file.exists() {
+        if started.elapsed() > Duration::from_secs(30) {
+            let _ = browser.kill();
+            let _ = browser.wait();
+            eprintln!("chromium did not open a debugging port");
+            std::process::exit(2);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let node = env::var("NODE").unwrap_or_else(|_| "node".into());
+    let driver = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("drive.mjs");
+    let mut drive = Command::new(node)
+        .arg(&driver)
+        .arg(&port_file)
+        .arg(html_url(&html))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("node");
+    let mut input = drive.stdin.take().expect("stdin");
+    let output = drive.stdout.take().expect("stdout");
+    let mut lines = BufReader::new(output).lines();
+    let mut snap = read_snap(&mut lines);
+    let mut seen = 0usize;
+    let deadline = Instant::now();
+    let mut page_index = 0usize;
+    let mut phase = 0u8;
+    let mut failed = false;
+    let mut page_ok = true;
+    let mut save_seen = false;
+    loop {
+        if deadline.elapsed() > Duration::from_secs(240) {
+            let _ = browser.kill();
+            let _ = browser.wait();
+            eprintln!("line-ending harness timed out on page {page_index} phase {phase}");
+            std::process::exit(1);
+        }
+        while seen < snap.posts.len() {
+            let post = snap.posts[seen].clone();
+            seen += 1;
+            if post.contains("\"op\":\"saveText\"") {
+                save_seen = true;
+            }
+            if let Some(reply) = reply_edit(library, &post, world, account, false, 1100) {
+                writeln!(input, "{}", serde_json::json!({"deliver": reply})).expect("deliver");
+                snap = read_snap(&mut lines);
+            }
+        }
+        if page_index >= cases.len() {
+            break;
+        }
+        let case = &cases[page_index];
+        let view = lf_view(&case.original);
+        let typed = edited_view(case.op, &view);
+        let expected = case.expected.as_bytes();
+        let saved_path = world.home.join(case.path);
+        let command_phase = matches!(phase, 0 | 2 | 4 | 6 | 8);
+        let advance = match phase {
+            0 => {
+                writeln!(
+                    input,
+                    "{}",
+                    serde_json::json!({"viewport": {"width": 1100, "height": 800}})
+                )
+                .expect("viewport");
+                true
+            }
+            1 => snap.shown.reader.contains(case.path),
+            2 => {
+                writeln!(input, "{}", serde_json::json!({"click": case.path})).expect("click");
+                true
+            }
+            3 => {
+                snap.shown.reader.contains("Edit")
+                    && snap.shown.reader.contains(case.marker)
+                    && snap.shown.reader.contains("x-kept: yes")
+            }
+            4 => {
+                writeln!(input, "{}", serde_json::json!({"click": "Edit"})).expect("edit");
+                true
+            }
+            5 => snap.draft == view,
+            6 => {
+                writeln!(input, "{}", ending_command(case.op)).expect("edit");
+                true
+            }
+            7 => snap.draft == typed,
+            8 => {
+                writeln!(input, "{}", serde_json::json!({"click": "Save"})).expect("save");
+                true
+            }
+            9 => {
+                let bytes = fs::read(&saved_path).unwrap_or_default();
+                if bytes == expected {
+                    true
+                } else if save_seen {
+                    eprintln!(
+                        "{} save changed the delimiters: got {} bytes and {} CRLFs, expected {} bytes and {} CRLFs",
+                        case.path,
+                        bytes.len(),
+                        crlf_count(&bytes),
+                        expected.len(),
+                        crlf_count(expected)
+                    );
+                    page_ok = false;
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        if advance {
+            phase += 1;
+            if phase > 9 {
+                if page_ok {
+                    println!("{}", case.label);
+                } else {
+                    failed = true;
+                    page_ok = true;
+                }
+                page_index += 1;
+                phase = 1;
+                save_seen = false;
+            } else if command_phase {
+                snap = read_snap(&mut lines);
+            }
+            continue;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        writeln!(input, "{}", serde_json::json!({"snap": true})).expect("snap");
+        snap = read_snap(&mut lines);
+    }
+    writeln!(input, "{}", serde_json::json!({"exit": true})).expect("exit");
+    let _ = drive.wait();
+    let _ = browser.kill();
+    let _ = browser.wait();
+    if failed {
+        std::process::exit(1);
+    }
+}
+
+fn note(dir: &Path, rel: &str, tags: &str, body: &str) {
+    fs::write(dir.join(rel), format!("---\ntags: [{tags}]\n---\n{body}")).expect("note");
+}
+
+fn chromium_bin() -> String {
+    for name in ["chromium", "chromium-browser", "google-chrome"] {
+        if Command::new(name).arg("--version").output().is_ok() {
+            return name.to_owned();
+        }
+    }
+    eprintln!("chromium is not installed");
+    std::process::exit(2);
+}
+
+fn html_url(path: &Path) -> String {
+    format!("file://{}", path.display())
+}

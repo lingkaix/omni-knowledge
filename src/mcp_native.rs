@@ -20,6 +20,7 @@ pub use crate::native_service::{
     NativeTupleQuery, NativeVideoPlan,
 };
 
+pub use crate::native_service::governed_query::NotebookCommand;
 pub use crate::native_service::governed_query::rules::GovernedOperation;
 
 use crate::{
@@ -136,6 +137,53 @@ pub struct NativeQueryHost {
     governed: Vec<bool>,
 }
 impl NativeQueryHost {
+    /// Admit a standalone notebook CLI operation without activating a live corpus or MCP route.
+    pub fn write_notebook_cli(
+        kb: KnowledgeBase,
+        command: NotebookCommand<'_>,
+        json: bool,
+        output: &mut impl Write,
+    ) -> Result<()> {
+        Self::with_notebook_scope(kb, |kb, permit, library| {
+            governed_query::write_notebook(kb, permit, library, command, json, output)
+        })
+    }
+
+    /// Hold the selected notebook's native read permit throughout a foreground operation.
+    pub(crate) fn with_notebook_scope<T>(
+        kb: KnowledgeBase,
+        run: impl FnOnce(&KnowledgeBase, &wire::authority::Permit, &wire::Id) -> Result<T>,
+    ) -> Result<T> {
+        if !crate::publication::LocalHistory::governs(&kb)? {
+            return Err(refusal(wire::ErrorCode::NotFound));
+        }
+        let text_root = match kb
+            .config
+            .text_root
+            .unwrap_or(knowledge_core::manifest::TextRoot::Wiki)
+        {
+            knowledge_core::manifest::TextRoot::Pages => "pages",
+            knowledge_core::manifest::TextRoot::Wiki => "wiki",
+        };
+        let host = Self::open(vec![kb], true)?;
+        let _serial = FOREGROUND
+            .lock()
+            .map_err(|_| refusal(wire::ErrorCode::Internal))?;
+        let service = &host.services[0];
+        let library = service.library_id();
+        let browse = wire::Command::Browse {
+            library_id: library.clone(),
+            mount_id: None,
+            path: wire::RootRelativePath::new(text_root)?,
+            cursor: None,
+            limit: wire::UnsignedInteger::new(1000)?,
+        };
+        let permit = service
+            .native_scope(&host.session, &browse, None)
+            .map_err(refusal)?;
+        run(&host.libraries[0], &permit, library)
+    }
+
     /// Select the actual local homes and their already published native corpora under agent policy.
     pub fn open(libraries: Vec<KnowledgeBase>, read_only: bool) -> Result<Self> {
         anyhow::ensure!(!libraries.is_empty(), "select a local library");
@@ -623,6 +671,22 @@ impl NativeQueryHost {
         account.queue().retire(submitted.job, query.key())?;
         drop((query, claim));
         delivered
+    }
+}
+
+/// Classify a notebook CLI failure while preserving its actual owning error.
+pub fn notebook_error_code(error: &anyhow::Error) -> wire::ErrorCode {
+    match error.downcast_ref::<knowledge_storage::Error>() {
+        Some(knowledge_storage::Error::Context | knowledge_storage::Error::Unsupported) => {
+            wire::ErrorCode::NotExposed
+        }
+        Some(knowledge_storage::Error::Indeterminate | knowledge_storage::Error::Recovery) => {
+            wire::ErrorCode::Indeterminate
+        }
+        Some(knowledge_storage::Error::History(knowledge_history::Error::Capacity)) => {
+            wire::ErrorCode::BudgetExhausted
+        }
+        _ => code(error),
     }
 }
 
