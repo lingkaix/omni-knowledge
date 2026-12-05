@@ -133,12 +133,12 @@ impl Fixture {
         };
         let workspace = okf::workspace_id(library.parse().unwrap());
         let base_text = format!(
-            "---\r\ntype: Decision\r\ntitle: Bound note\r\nschema_version: openkit-scope-knowledge-schema-v1\r\n\
-             openkit_status: active\r\nreview_state: user-authored\r\nsensitivity: normal\r\nfreshness: current\r\n\
-             created_at: 2024-01-01T00:00:00Z\r\nupdated_at: 2024-01-01T00:00:00Z\r\n\
-             scope: {{kind: workspace, workspaceId: {workspace}}}\r\n\
-             required_features: [openkit.knowledge-owner-scope.v1, openkit.knowledge-git-notebook.v1]\r\n\
-             source_refs: []\r\nx-fixture: unchanged extension\r\n---\r\n# Section\r\n\r\nOriginal café",
+            "---\ntype: Decision\ntitle: Bound note\nschema_version: openkit-scope-knowledge-schema-v1\n\
+             openkit_status: active\nreview_state: user-authored\nsensitivity: normal\nfreshness: current\n\
+             created_at: 2024-01-01T00:00:00Z\nupdated_at: 2024-01-01T00:00:00Z\n\
+             scope: {{kind: workspace, workspaceId: {workspace}}}\n\
+             required_features: [openkit.knowledge-owner-scope.v1, openkit.knowledge-git-notebook.v1]\n\
+             source_refs: []\nx-fixture: unchanged extension\n---\n# Section\r\n\r\nOriginal café",
         );
         let base = with_claim(account, &library, "bridge-bootstrap", |scope| {
             let history = History::init(&repo, &home, "pages", owner.clone(), scope.claim).unwrap();

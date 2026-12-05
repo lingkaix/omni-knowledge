@@ -268,26 +268,18 @@ pub fn authored_header(text: &str) -> Option<&str> {
     text.get(..text.len() - body.len())
 }
 
-/// Returns borrowed frontmatter and body without rewriting delimiters, comments, values, or line endings.
+/// Splits at the exact LF delimiters used by OpenKit and bounds the frontmatter search.
 fn split_document(text: &str) -> Result<(Option<&str>, &str), &'static str> {
-    let Some(rest) = text
-        .strip_prefix("---\n")
-        .or_else(|| text.strip_prefix("---\r\n"))
-    else {
+    const CLOSING: &str = "\n---\n";
+    let Some(rest) = text.strip_prefix("---\n") else {
         return Ok((None, text));
     };
-    let mut start = 0;
-    for line in rest.split_inclusive('\n') {
-        let end = start + line.len();
-        if line.trim_end_matches(['\r', '\n']) == "---" {
-            return Ok((Some(&rest[..start]), &rest[end..]));
-        }
-        if end > MAX_YAML_BYTES {
-            return Err("okf.yaml_too_large");
-        }
-        start = end;
+    let limit = rest.floor_char_boundary(MAX_YAML_BYTES + CLOSING.len());
+    match rest[..limit].find(CLOSING) {
+        Some(end) => Ok((Some(&rest[..end]), &rest[end + CLOSING.len()..])),
+        None if rest.len() > MAX_YAML_BYTES => Err("okf.yaml_too_large"),
+        None => Err("okf.unclosed_frontmatter"),
     }
-    Err("okf.unclosed_frontmatter")
 }
 
 /// Applies the OpenKit required-field checks and lifecycle projection to a concept.

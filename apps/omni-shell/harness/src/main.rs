@@ -443,12 +443,12 @@ fn publish_accepted(home: &Path, repo: &Path, library_id: &str) {
     };
     let workspace = okf::workspace_id(library_id.parse().unwrap());
     let body = format!(
-        "---\r\ntype: Decision\r\ntitle: Home\r\nschema_version: openkit-scope-knowledge-schema-v1\r\n\
-         openkit_status: active\r\nreview_state: user-authored\r\nsensitivity: normal\r\nfreshness: current\r\n\
-         created_at: 2024-01-01T00:00:00Z\r\nupdated_at: 2024-01-01T00:00:00Z\r\n\
-         scope: {{kind: workspace, workspaceId: {workspace}}}\r\n\
-         required_features: [openkit.knowledge-owner-scope.v1, openkit.knowledge-git-notebook.v1]\r\n\
-         source_refs: []\r\n---\r\nACCEPTED-BODY-A\r\n"
+        "---\ntype: Decision\ntitle: Home\nschema_version: openkit-scope-knowledge-schema-v1\n\
+         openkit_status: active\nreview_state: user-authored\nsensitivity: normal\nfreshness: current\n\
+         created_at: 2024-01-01T00:00:00Z\nupdated_at: 2024-01-01T00:00:00Z\n\
+         scope: {{kind: workspace, workspaceId: {workspace}}}\n\
+         required_features: [openkit.knowledge-owner-scope.v1, openkit.knowledge-git-notebook.v1]\n\
+         source_refs: []\n---\nACCEPTED-BODY-A\n"
     );
     let id = "accepted-baseline";
     let descriptor = ContentDigest::new(hex_sha(id.as_bytes())).unwrap();
@@ -1174,9 +1174,9 @@ fn show_line_endings() {
     let kb = omni_knowledge::KnowledgeBase::init(&dir, "Endings").expect("library");
     let library_id = kb.config.library_id.clone().expect("library id");
     let repo = work.join("history").join(&library_id);
-    let crlf = fixture_text(&library_id).replace('\n', "\r\n");
+    let crlf = mixed_fixture(&library_id);
     let mixed = mixed_fixture(&library_id);
-    if crlf_count(crlf.as_bytes()) != 17 || crlf_count(mixed.as_bytes()) != 2 {
+    if crlf_count(crlf.as_bytes()) != 2 || crlf_count(mixed.as_bytes()) != 2 {
         eprintln!(
             "fixture delimiters drifted: crlf {} mixed {}",
             crlf_count(crlf.as_bytes()),
@@ -1195,7 +1195,7 @@ fn show_line_endings() {
     let repeat_kept = format!("{header}# Section\r\nrepeat\r\nthird line\r\n");
     let crlf_saved = format!("{crlf}!");
     let mixed_saved = format!("{mixed}!");
-    require_shape("crlf saved", &crlf_saved, 476, 17);
+    require_shape("crlf saved", &crlf_saved, 461, 2);
     require_shape("mixed saved", &mixed_saved, 461, 2);
     require_shape("extended", &extended, 470, 2);
     require_shape("trimmed", &unterminated, 458, 1);
@@ -1207,8 +1207,8 @@ fn show_line_endings() {
         1,
     );
     require_shape("mixed undo", &mixed_undo, 471, 2);
-    require_shape("crlf page", &crlf, 475, 17);
-    require_shape("crlf paste", &pasted, 499, 19);
+    require_shape("crlf page", &crlf, 460, 2);
+    require_shape("crlf paste", &pasted, 484, 4);
     let index = "---\nokf_version: \"0.2\"\n---\n# Fixture navigation\n";
     let log = "# Fixture update log\n";
     let account = edit_account();

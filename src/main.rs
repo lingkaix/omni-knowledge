@@ -177,8 +177,20 @@ enum Operation {
     },
     /// Report maintenance counts for the selected published knowledge base.
     Health,
-    /// List all indexed files, including unknown binary types.
-    List,
+    /// List indexed files or the currently eligible published notebook pages.
+    List {
+        /// List published pages at their accepted History revision.
+        #[arg(long)]
+        pages: bool,
+    },
+    /// Read one eligible published notebook page, optionally at a cited revision.
+    Read {
+        /// Logical page ID relative to the notebook, without pages/ or the Markdown extension.
+        page_id: String,
+        /// Exact accepted History OID returned by search or listing.
+        #[arg(long)]
+        revision: Option<String>,
+    },
     /// Inspect index coverage and recorded warnings without contacting the model.
     Status,
     /// Read or replace editable file tags and descriptions; reindex to publish changes.
@@ -287,7 +299,15 @@ fn main() -> ExitCode {
         Err(error) => {
             let unbound = error.downcast_ref::<UnboundHandler>().is_some();
             if arguments.json {
-                eprintln!("{}", serde_json::json!({"error":format!("{error:#}")}));
+                let mut report = serde_json::json!({"error":format!("{error:#}")});
+                if matches!(
+                    arguments.command,
+                    Operation::List { pages: true } | Operation::Read { .. }
+                ) {
+                    report["code"] =
+                        serde_json::json!(omni_knowledge::mcp_native::notebook_error_code(&error));
+                }
+                eprintln!("{report}");
             } else if unbound {
                 eprintln!("{}", omni_knowledge::status::format_process_account(None));
                 eprintln!("native authority handler is not bound");
@@ -360,7 +380,7 @@ fn run(arguments: &Arguments) -> Result<()> {
         kb.config.version == 2
             || matches!(
                 arguments.command,
-                Operation::List
+                Operation::List { pages: false }
                     | Operation::Status
                     | Operation::Preview { .. }
                     | Operation::Search { .. }
@@ -488,7 +508,7 @@ fn run(arguments: &Arguments) -> Result<()> {
                 Ok(())
             })
         }
-        Operation::List => {
+        Operation::List { pages: false } => {
             if let Some(index) = omni_knowledge::mcp_native::open_index_metadata(&kb)? {
                 return write_index_list(std::io::stdout().lock(), arguments.json, |visit| {
                     index.visit_indexed_files(visit)
@@ -500,6 +520,25 @@ fn run(arguments: &Arguments) -> Result<()> {
                     .map(omni_knowledge::FileRecord::metadata_summary)
                     .collect::<Vec<_>>(),
                 arguments.json,
+            )
+        }
+        Operation::List { pages: true } => {
+            omni_knowledge::mcp_native::NativeQueryHost::write_notebook_cli(
+                kb,
+                omni_knowledge::mcp_native::NotebookCommand::List,
+                arguments.json,
+                &mut std::io::stdout().lock(),
+            )
+        }
+        Operation::Read { page_id, revision } => {
+            omni_knowledge::mcp_native::NativeQueryHost::write_notebook_cli(
+                kb,
+                omni_knowledge::mcp_native::NotebookCommand::Read {
+                    page_id,
+                    revision: revision.as_deref(),
+                },
+                arguments.json,
+                &mut std::io::stdout().lock(),
             )
         }
         Operation::Status => print(
