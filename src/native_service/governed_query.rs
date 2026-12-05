@@ -8,6 +8,7 @@ use knowledge_core::{
     data::{ContentDigest, RelativePath as BackendPath},
     jobs::{Claim, Key, Outcome, Priority, Reservation, Submission},
 };
+use knowledge_history::Oid;
 use knowledge_local::{
     CurrentAdmission, LocalMount, LocalReadPolicy, LocalityPremise, ReadDecision,
 };
@@ -17,7 +18,7 @@ use knowledge_retrieval::{
 use knowledge_storage::{AcceptedSnapshot, Scope, okf};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::Read,
+    io::{Read, Write},
     sync::Arc,
     time::Instant,
 };
@@ -578,6 +579,253 @@ fn project(
         raw,
         reference_paths: view.reference_paths,
     })
+}
+
+/// Return the accepted body of an existing editable page using the same lifecycle gate as Query.
+pub(crate) fn editable_body(
+    snapshot: &AcceptedSnapshot<'_, LocalHistoryPolicy>,
+    permit: &Permit,
+    library: &wire::Id,
+    path: &wire::RelativePath,
+) -> Result<Option<String>> {
+    permit.check_path(library, path).map_err(refused_error)?;
+    let Some(body) = snapshot.page(path.as_str())? else {
+        return Ok(None);
+    };
+    if published_page(snapshot, path.as_str(), &body)?
+        .is_some_and(|page| page.eligible(time::OffsetDateTime::now_utc(), false))
+    {
+        Ok(Some(body))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Validate one page at its pinned revision without exposing hidden lifecycle state.
+fn published_page(
+    snapshot: &AcceptedSnapshot<'_, LocalHistoryPolicy>,
+    path: &str,
+    body: &str,
+) -> Result<Option<okf::PublishedPage>> {
+    let library = Uuid::parse_str(snapshot.library_id())?;
+    let schema = snapshot.scope_schema()?;
+    let text_root = snapshot.text_root().to_owned();
+    let Some(relative) = path.strip_prefix(&format!("{text_root}/")) else {
+        return Ok(None);
+    };
+    let page = okf::inspect_published_page(library, relative, body, schema.as_deref(), |target| {
+        let target = format!("{text_root}/{target}");
+        target == path || snapshot.page(&target).is_ok_and(|page| page.is_some())
+    });
+    snapshot.check()?;
+    Ok(page)
+}
+
+/// The standalone notebook CLI operations, available only through native library selection.
+#[derive(serde::Serialize)]
+pub enum NotebookCommand<'a> {
+    /// List currently eligible pages at the selected accepted revision.
+    List,
+    /// Return exact published bytes by logical page ID and optional accepted revision.
+    Read {
+        /// Logical page ID relative to the notebook bundle.
+        page_id: &'a str,
+        /// Full lowercase OID in this library's accepted History.
+        revision: Option<&'a str>,
+    },
+}
+
+/// Deliver the admitted notebook view while the selected owner and claim remain live.
+pub(crate) fn write_notebook(
+    kb: &KnowledgeBase,
+    permit: &Permit,
+    library: &wire::Id,
+    command: NotebookCommand<'_>,
+    json: bool,
+    output: &mut impl Write,
+) -> Result<()> {
+    let encoded = serde_json::to_vec(&command)?;
+    let descriptor = ContentDigest::new(hex::encode(Sha256::digest(&encoded)))?;
+    let id = Uuid::new_v4().to_string();
+    let library_string = library.as_str().to_owned();
+    let key = Key {
+        context: "notebook-query",
+        library: &library_string,
+        mount: None,
+        source: &id,
+        version: &descriptor,
+        recipe: &descriptor,
+        processor: &descriptor,
+    };
+    let budget = Budget {
+        max_files: 2 * MAX_OBJECTS,
+        max_bytes: 2 * MAX_INPUT,
+        max_millis: 180_000,
+        max_memory_bytes: 256 * MIB,
+    };
+    let account = Account::current()?;
+    let usage = account.queue().usage()?;
+    if usage.pending != 0 || usage.unsettled != 0 {
+        return Err(refused_error(wire::ErrorCode::Busy));
+    }
+    let proof = knowledge_history::History::required_resources(&budget)?;
+    let submitted = account.submit(Submission {
+        key,
+        operation_id: &id,
+        job_id: &id,
+        budget,
+        reservation: Reservation {
+            memory_bytes: budget.max_memory_bytes,
+            temporary_bytes: proof.temporary_bytes,
+        },
+        priority: Priority::Normal,
+        max_attempts: 1,
+    })?;
+    let Some(claim) = account.queue().claim(Instant::now())? else {
+        account.queue().cancel(submitted.job, key)?;
+        account.queue().retire(submitted.job, key)?;
+        return Err(refused_error(wire::ErrorCode::Busy));
+    };
+    if claim.job() != submitted.job {
+        let retained = crate::mcp_native::retain_unexpected_claim(claim);
+        let _ = account
+            .queue()
+            .cancel(submitted.job, key)
+            .and_then(|_| account.queue().retire(submitted.job, key));
+        return Err(retained);
+    }
+    let scope = Scope {
+        claim: &claim,
+        key,
+        scratch_bytes: STORAGE_SCRATCH,
+    };
+    let result = (|| {
+        let history = LocalHistory::open(kb, &claim)
+            .map_err(|_| refused_error(wire::ErrorCode::Offline))?
+            .ok_or_else(|| refused_error(wire::ErrorCode::NotFound))?;
+        let current = history
+            .accepted_snapshot(&scope)?
+            .ok_or_else(|| refused_error(wire::ErrorCode::NotFound))?;
+        let current_revision = current.revision().clone();
+        let (snapshot, revision) = match &command {
+            NotebookCommand::List => (current, None),
+            NotebookCommand::Read { revision, .. } => {
+                let revision = revision
+                    .map(Oid::parse)
+                    .transpose()
+                    .map_err(|_| refused_error(wire::ErrorCode::InvalidRequest))?;
+                if let Some(revision) = revision
+                    .clone()
+                    .filter(|revision| revision != current.revision())
+                {
+                    let pinned = history
+                        .accepted_snapshot_at(&scope, &revision)?
+                        .ok_or_else(|| refused_error(wire::ErrorCode::NotFound))?;
+                    (pinned, Some(revision))
+                } else {
+                    (current, revision)
+                }
+            }
+        };
+        match command {
+            NotebookCommand::List => {
+                let mut entries = Vec::new();
+                let root = format!("{}/", snapshot.text_root());
+                for path in snapshot.page_paths()? {
+                    let relative = wire::RelativePath::new(path.as_str())
+                        .map_err(|_| refused_error(wire::ErrorCode::InvalidRequest))?;
+                    if permit.check_path(library, &relative).is_err() {
+                        continue;
+                    }
+                    let Some(body) = snapshot.page(&path)? else {
+                        continue;
+                    };
+                    let Some(page) = published_page(&snapshot, &path, &body)? else {
+                        continue;
+                    };
+                    if !page.visible_sensitivity()
+                        || !page.eligible(time::OffsetDateTime::now_utc(), false)
+                    {
+                        continue;
+                    }
+                    let Some(id) = path
+                        .strip_prefix(&root)
+                        .and_then(|id| id.strip_suffix(".md"))
+                    else {
+                        continue;
+                    };
+                    entries.push(wire::NotebookPageEntry {
+                        page_id: wire::RelativePath::new(id)
+                            .map_err(|_| refused_error(wire::ErrorCode::InvalidRequest))?,
+                        title: page.title,
+                    });
+                }
+                entries.sort_by(|left, right| left.page_id.as_str().cmp(right.page_id.as_str()));
+                let listing = wire::NotebookPages {
+                    library_id: library.clone(),
+                    notebook_revision: wire::Id::new(snapshot.revision().as_str())?,
+                    pages: entries,
+                };
+                if json {
+                    serde_json::to_writer(&mut *output, &listing)?;
+                    output.write_all(
+                        b"
+",
+                    )?;
+                } else {
+                    for page in &listing.pages {
+                        writeln!(output, "{}	{}", page.page_id.as_str(), page.title)?;
+                    }
+                }
+            }
+            NotebookCommand::Read { page_id, .. } => {
+                let path = format!("{}/{}.md", snapshot.text_root(), page_id);
+                let relative = wire::RelativePath::new(path.as_str())
+                    .map_err(|_| refused_error(wire::ErrorCode::InvalidRequest))?;
+                let body = editable_body(&snapshot, permit, library, &relative)?
+                    .ok_or_else(|| refused_error(wire::ErrorCode::NotExposed))?;
+                if json {
+                    serde_json::to_writer(
+                        &mut *output,
+                        &wire::NotebookPageRead {
+                            library_id: library.clone(),
+                            notebook_revision: wire::Id::new(snapshot.revision().as_str())?,
+                            page_id: wire::RelativePath::new(page_id)
+                                .map_err(|_| refused_error(wire::ErrorCode::InvalidRequest))?,
+                            content_digest: wire::Digest::new(hex::encode(Sha256::digest(
+                                body.as_bytes(),
+                            )))?,
+                            content: body.clone(),
+                        },
+                    )?;
+                    output.write_all(
+                        b"
+",
+                    )?;
+                } else {
+                    output.write_all(body.as_bytes())?;
+                }
+                let _ = revision;
+            }
+        }
+        snapshot.check()?;
+        if !history.check_accepted_head(&scope, &current_revision)? {
+            return Err(refused_error(wire::ErrorCode::Changed));
+        }
+        output.flush()?;
+        Ok(())
+    })();
+    account.queue().settle(
+        &claim,
+        key,
+        if result.is_ok() {
+            Outcome::Completed
+        } else {
+            Outcome::Failed
+        },
+    )?;
+    account.queue().retire(submitted.job, key)?;
+    result
 }
 
 /// Apply the owner's native current path admission without exposing denied paths.

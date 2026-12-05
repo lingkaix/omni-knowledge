@@ -260,18 +260,34 @@ pub fn is_page_path(path: &str) -> bool {
             .all(|part| !matches!(part, "" | "." | ".." | ".git" | ".omni"))
 }
 
-/// Splits at the exact LF delimiters used by OpenKit and bounds the frontmatter search.
+/// Return the exact authored header of an OKF page, including its delimiters and line endings.
+/// Missing or malformed front matter supplies no header.
+pub fn authored_header(text: &str) -> Option<&str> {
+    let (frontmatter, body) = split_document(text).ok()?;
+    frontmatter?;
+    text.get(..text.len() - body.len())
+}
+
+/// Returns borrowed frontmatter and body without rewriting delimiters, comments, values, or line endings.
 fn split_document(text: &str) -> Result<(Option<&str>, &str), &'static str> {
-    const CLOSING: &str = "\n---\n";
-    let Some(rest) = text.strip_prefix("---\n") else {
+    let Some(rest) = text
+        .strip_prefix("---\n")
+        .or_else(|| text.strip_prefix("---\r\n"))
+    else {
         return Ok((None, text));
     };
-    let limit = rest.floor_char_boundary(MAX_YAML_BYTES + CLOSING.len());
-    match rest[..limit].find(CLOSING) {
-        Some(end) => Ok((Some(&rest[..end]), &rest[end + CLOSING.len()..])),
-        None if rest.len() > MAX_YAML_BYTES => Err("okf.yaml_too_large"),
-        None => Err("okf.unclosed_frontmatter"),
+    let mut start = 0;
+    for line in rest.split_inclusive('\n') {
+        let end = start + line.len();
+        if line.trim_end_matches(['\r', '\n']) == "---" {
+            return Ok((Some(&rest[..start]), &rest[end..]));
+        }
+        if end > MAX_YAML_BYTES {
+            return Err("okf.yaml_too_large");
+        }
+        start = end;
     }
+    Err("okf.unclosed_frontmatter")
 }
 
 /// Applies the OpenKit required-field checks and lifecycle projection to a concept.

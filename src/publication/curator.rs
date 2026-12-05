@@ -172,9 +172,8 @@ impl CuratorSave {
             });
         }
         let path = self.path.as_str();
-        let base_body =
-            governed_query::editable_body(&snapshot, permit, library, scope, &self.path)?
-                .ok_or(CuratorSaveError::NotAPage)?;
+        let base_body = governed_query::editable_body(&snapshot, permit, library, &self.path)?
+            .ok_or(CuratorSaveError::NotAPage)?;
         let base_digest = hex::encode(Sha256::digest(base_body.as_bytes()));
         let actual = local.store.observe(path, scope)?;
         if actual

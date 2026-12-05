@@ -3306,7 +3306,6 @@ pub mod native_service {
     mod models;
     #[cfg(test)]
     mod publication_tests;
-    pub mod reader_settings;
     mod source;
     use super::*;
     use base64::Engine;
