@@ -154,7 +154,7 @@ fn drive(dir: &Path, library: &ui_bridge::Library, disconnect: bool) -> Shown {
     let port_file = profile.join("DevToolsActivePort");
     let started = Instant::now();
     while !port_file.exists() {
-        if started.elapsed() > Duration::from_secs(10) {
+        if started.elapsed() > Duration::from_secs(30) {
             let _ = browser.kill();
             let _ = browser.wait();
             eprintln!("chromium did not open a debugging port");
@@ -568,7 +568,7 @@ fn render_click(dir: &Path, library: &ui_bridge::Library, target: &str) -> Shown
     let port_file = profile.join("DevToolsActivePort");
     let started = Instant::now();
     while !port_file.exists() {
-        if started.elapsed() > Duration::from_secs(10) {
+        if started.elapsed() > Duration::from_secs(30) {
             let _ = browser.kill();
             let _ = browser.wait();
             eprintln!("chromium did not open a debugging port");
@@ -897,7 +897,7 @@ fn edit_at_width(
     let port_file = profile.join("DevToolsActivePort");
     let started = Instant::now();
     while !port_file.exists() {
-        if started.elapsed() > Duration::from_secs(10) {
+        if started.elapsed() > Duration::from_secs(30) {
             let _ = browser.kill();
             let _ = browser.wait();
             eprintln!("chromium did not open a debugging port");
@@ -1358,7 +1358,7 @@ fn prove_line_endings(
     let port_file = profile.join("DevToolsActivePort");
     let started = Instant::now();
     while !port_file.exists() {
-        if started.elapsed() > Duration::from_secs(10) {
+        if started.elapsed() > Duration::from_secs(30) {
             let _ = browser.kill();
             let _ = browser.wait();
             eprintln!("chromium did not open a debugging port");
