@@ -1129,7 +1129,10 @@ fn render_click_controlled(
             }
         }
         if let Some(open) = opening.as_mut() {
-            if before_open {
+            if before_open
+                && open.index + 1 == open.parts.len()
+                && snap.shown.reader.contains(&open.parts[open.index])
+            {
                 before_click();
                 before_open = false;
             }

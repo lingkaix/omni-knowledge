@@ -119,7 +119,7 @@ const DOCUMENT: &str = r#"<!DOCTYPE html>
 {{host_style}}
 <link rel="stylesheet" href="{{asset_base}}reader.css">
 </head>
-<body><meta name="omni-reader-pin" content="127eff70e5a3c937c77fc5034098febe3491ec48 ce9a5e1f993bfe800326285b634db116f5ae0f826fbc025c8fd2417b3928c89b 4599fd3982cfd6e905e8011889889f194dc3791ebab37f19c6f7b7deaa643474">
+<body><meta name="omni-reader-pin" content="127eff70e5a3c937c77fc5034098febe3491ec48 ce9a5e1f993bfe800326285b634db116f5ae0f826fbc025c8fd2417b3928c89b 4e92b03e97cd314fecc275a963874a9a9e7f0629f98b2ee6636ac81692ce1468">
 <div role="toolbar" aria-label="Library"><button id="omni-switch-library" type="button">Switch library</button></div>
 <p id="omni-shell-ready">Omni Knowledge</p>
 <div id="knowledge-ui"></div>
@@ -183,7 +183,9 @@ document.addEventListener('click', function (event) {
   if (!control) return;
   window.__historySeq += 1;
   window.__historyRequest = 'h' + window.__historySeq;
-  window.__historyPath = control.textContent.trim();
+  const path = control.getAttribute('data-node-id');
+  if (!path) return;
+  window.__historyPath = path;
   omniHistoryStatus('Loading history.');
   if (window.nsh) window.nsh.postMessage(JSON.stringify({op:'history', id:window.__historyRequest, path:window.__historyPath}));
 });

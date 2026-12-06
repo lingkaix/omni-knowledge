@@ -408,6 +408,7 @@ export function KnowledgeBrowser({
               <button
                 type="button"
                 className="knowledge-ui-title"
+                data-node-id={row.node.kind === 'folder' ? undefined : row.node.id}
                 onClick={() => void openNode(row.node)}
               >
                 {row.node.title}
