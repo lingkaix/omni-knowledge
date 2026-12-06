@@ -2,19 +2,49 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+const FIXTURE_ENV: &str = "OMNI_UI_IMPORT_FIXTURE";
+
+/// Run each case in its own process because Core owns one process-wide account and cache binding.
+fn isolated(test: &str, exercise: impl FnOnce()) {
+    if std::env::var_os(FIXTURE_ENV).is_some() {
+        exercise();
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    for name in ["cache", "history", "process-home", "scratch"] {
+        std::fs::create_dir(root.join(name)).unwrap();
+        std::fs::set_permissions(root.join(name), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let result = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .env(FIXTURE_ENV, &root)
+        .env("HOME", root.join("process-home"))
+        .env("XDG_DATA_HOME", root.join("process-home"))
+        .env("OMNI_CACHE_DIR", root.join("cache"))
+        .env("OMNI_HISTORY_ROOT", root.join("history"))
+        .env("TMPDIR", root.join("scratch"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{test} failed ({})
+{}
+{}",
+        result.status,
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
 
 fn fixture(tag: &str) -> (PathBuf, ui_bridge::Library) {
-    let work = std::env::temp_dir().join(format!("ui-bridge-import-{}-{tag}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&work);
-    let cache = work.join("cache");
-    let dir = work.join("library");
-    std::fs::create_dir_all(&cache).unwrap();
-    std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o700)).unwrap();
-    unsafe {
-        std::env::set_var("OMNI_CACHE_DIR", &cache);
-    }
+    let root = PathBuf::from(std::env::var_os(FIXTURE_ENV).expect("isolated fixture root"));
+    let dir = root.join("library");
     omni_knowledge::KnowledgeBase::init(&dir, "Bridge").unwrap();
-    (work, ui_bridge::open(&dir).unwrap())
+    (root, ui_bridge::open(&dir).unwrap())
 }
 
 fn message(name: &str, bytes: &[u8]) -> String {
@@ -28,6 +58,17 @@ fn answer(library: &ui_bridge::Library, message: &str) -> String {
 /// Exact bytes reach `raw/`; refusal cases never write, and exclusions apply to import and browse.
 #[test]
 fn import_copies_exact_bytes_and_a_collision_preserves_the_original() {
+    isolated(
+        concat!(
+            module_path!(),
+            "::",
+            stringify!(import_copies_exact_bytes_and_a_collision_preserves_the_original)
+        ),
+        import_copies_exact_bytes_and_a_collision_preserves_the_original_body,
+    );
+}
+
+fn import_copies_exact_bytes_and_a_collision_preserves_the_original_body() {
     let (work, mut library) = fixture("owner");
     let dir = work.join("library");
     let first = [0_u8, 159, 65, 10, 255];
@@ -80,12 +121,22 @@ fn import_copies_exact_bytes_and_a_collision_preserves_the_original() {
     let traversal = message("../escape.bin", &[0]);
     assert!(ui_bridge::bind_import(&mut library, &traversal).is_err());
     assert!(!dir.join("escape.bin").exists());
-    let _ = std::fs::remove_dir_all(&work);
 }
 
 /// A marker exclusion hides the target from browse and refuses an import there.
 #[test]
 fn import_and_browse_honor_current_exposure_exclusions() {
+    isolated(
+        concat!(
+            module_path!(),
+            "::",
+            stringify!(import_and_browse_honor_current_exposure_exclusions)
+        ),
+        import_and_browse_honor_current_exposure_exclusions_body,
+    );
+}
+
+fn import_and_browse_honor_current_exposure_exclusions_body() {
     let (work, mut library) = fixture("excluded");
     let dir = work.join("library");
     std::fs::write(dir.join("raw/secret.bin"), b"old").unwrap();
@@ -108,12 +159,22 @@ fn import_and_browse_honor_current_exposure_exclusions() {
         &serde_json::json!({"op":"browse","path":"raw","limit":100}).to_string(),
     );
     assert!(!browse.contains("secret.bin"), "{browse}");
-    let _ = std::fs::remove_dir_all(&work);
 }
 
 /// A preexisting symlinked staging path is unused and cannot redirect bytes or chmod an outside directory.
 #[test]
 fn symlinked_staging_path_cannot_redirect_write_or_chmod() {
+    isolated(
+        concat!(
+            module_path!(),
+            "::",
+            stringify!(symlinked_staging_path_cannot_redirect_write_or_chmod)
+        ),
+        symlinked_staging_path_cannot_redirect_write_or_chmod_body,
+    );
+}
+
+fn symlinked_staging_path_cannot_redirect_write_or_chmod_body() {
     let (work, mut library) = fixture("symlink");
     let dir = work.join("library");
     let outside = work.join("outside");
@@ -133,15 +194,24 @@ fn symlinked_staging_path_cannot_redirect_write_or_chmod() {
         std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
         0o755
     );
-    let _ = std::fs::remove_dir_all(&work);
 }
 
 /// The packaged reader's unbound open-and-answer path always refuses import.
 #[test]
 fn reader_shell_open_and_answer_refuses_unbound_import() {
+    isolated(
+        concat!(
+            module_path!(),
+            "::",
+            stringify!(reader_shell_open_and_answer_refuses_unbound_import)
+        ),
+        reader_shell_open_and_answer_refuses_unbound_import_body,
+    );
+}
+
+fn reader_shell_open_and_answer_refuses_unbound_import_body() {
     let (work, library) = fixture("reader");
     let reply = answer(&library, &message("reader.bin", b"reader"));
     assert!(reply.contains(r#""code":"owner_required"#), "{reply}");
     assert!(!Path::new(&work.join("library/raw/reader.bin")).exists());
-    let _ = std::fs::remove_dir_all(&work);
 }
