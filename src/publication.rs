@@ -344,11 +344,14 @@ impl LocalHistory {
                             .is_ok_and(|body| body.is_some()))
             })
         };
-        ensure!(
-            report.conformance != okf::Conformance::Invalid,
-            "candidate failed OKF authoring checks: {}",
-            serde_json::to_string(&report.errors)?
-        );
+        if report.conformance == okf::Conformance::Invalid {
+            Err::<(), Error>(Error::Invalid).with_context(|| {
+                format!(
+                    "candidate failed OKF authoring checks: {}",
+                    serde_json::to_string(&report.errors).unwrap_or_default()
+                )
+            })?;
+        }
         Ok(())
     }
 

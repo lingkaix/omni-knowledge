@@ -51,6 +51,15 @@ const readNodes = `({
     return (status ? status.textContent : '') + '\\n' + rows.join('\\n');
   })(),
   facts: (() => { const el = document.querySelector('.knowledge-ui-facts'); return el ? el.textContent : ''; })(),
+  factPairs: (() => {
+    const pairs = {};
+    for (const row of document.querySelectorAll('.knowledge-ui-facts div')) {
+      const name = row.querySelector('dt') ? row.querySelector('dt').textContent : '';
+      const value = row.querySelector('dd') ? row.querySelector('dd').textContent : '';
+      if (name) pairs[name] = value;
+    }
+    return pairs;
+  })(),
   layout: (() => {
     const body = document.querySelector('.knowledge-ui-body');
     const facts = document.querySelector('.knowledge-ui-facts');

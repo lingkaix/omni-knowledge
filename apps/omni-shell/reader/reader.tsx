@@ -84,7 +84,7 @@ function listed(
   return entry.path !== textRoot && !entry.path.startsWith(`${textRoot}/`);
 }
 
-const pages = new Map<string, { libraryId: string; pageId: string }>();
+const pages = new Map<string, { libraryId: string; pageId: string; eligible: boolean }>();
 
 function acceptedRevision(version: string): boolean {
   return /^[0-9a-f]{40}$/.test(version);
@@ -194,17 +194,23 @@ const client: KnowledgeClient = {
       typeof reply.page_id === "string" &&
       typeof reply.library_id === "string"
     ) {
-      pages.set(id, {
-        libraryId: reply.library_id,
-        pageId: reply.page_id,
-      });
       if (typeof reply.facts !== "object" || reply.facts === null) throw new Error("invalid");
+      const facts = pageFacts(reply.facts);
+      if (facts.eligible) {
+        pages.set(id, {
+          libraryId: reply.library_id,
+          pageId: reply.page_id,
+          eligible: true,
+        });
+      } else {
+        pages.delete(id);
+      }
       return {
         node: node(id),
         body: reply.text,
         version: reply.version,
         label: reply.label,
-        facts: pageFacts(reply.facts),
+        facts,
       };
     }
     if (reply.label !== "ungoverned_source" || reply.facts !== undefined) {
@@ -231,7 +237,7 @@ const client: KnowledgeClient = {
   async saveText(id: string, body: string, expectedVersion: string) {
     if (!allowEdit) throw new Error("hidden");
     const page = pages.get(id);
-    if (!page || !acceptedRevision(expectedVersion)) throw new Error("hidden");
+    if (!page || !page.eligible || !acceptedRevision(expectedVersion)) throw new Error("hidden");
     const reply = await call({
       op: "saveText",
       library_id: page.libraryId,

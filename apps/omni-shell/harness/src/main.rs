@@ -3,6 +3,7 @@
 //! Replies are computed after the page posts. The harness reads rendered nodes,
 //! not the script that delivered them.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -140,7 +141,7 @@ struct Shown {
     hits: String,
     reader: String,
     history: String,
-    facts: String,
+    fact_pairs: BTreeMap<String, String>,
     layout: String,
 }
 
@@ -341,11 +342,27 @@ fn read_snap(lines: &mut impl Iterator<Item = std::io::Result<String>>) -> Snap 
             hits: text_at(&value, "/nodes/hits"),
             reader: text_at(&value, "/nodes/reader"),
             history: text_at(&value, "/nodes/history"),
-            facts: text_at(&value, "/nodes/facts"),
+            fact_pairs: fact_pairs_at(&value, "/nodes/factPairs"),
             layout: text_at(&value, "/nodes/layout"),
         },
         draft: text_at(&value, "/nodes/draft"),
     }
+}
+
+/// Read structured fact rows captured from the rendered definition list.
+fn fact_pairs_at(value: &serde_json::Value, pointer: &str) -> BTreeMap<String, String> {
+    value
+        .pointer(pointer)
+        .and_then(|item| item.as_object())
+        .map(|pairs| {
+            pairs
+                .iter()
+                .filter_map(|(name, value)| {
+                    value.as_str().map(|value| (name.clone(), value.to_owned()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn text_at(value: &serde_json::Value, pointer: &str) -> String {
@@ -445,7 +462,15 @@ fn prepare_accepted_fixture(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
 fn show_accepted_revision() {
     let (work, dir, _) = prepare_accepted_fixture("positive");
     let library = ui_bridge::open(&dir).expect("open");
-    let shown = render_click(&work, &library, "pages/home.md", 1280, "ACCEPTED-BODY-A");
+    let shown = render_click_controlled(
+        &work,
+        &library,
+        "pages/home.md",
+        1280,
+        Some("ACCEPTED-BODY-A"),
+        "pages/home.md",
+        &mut || {},
+    );
     let commit_shown = commit_tokens(&shown.history) != 0;
     if !shown.reader.contains("ACCEPTED-BODY-A")
         || shown.reader.contains("WORKING-BODY-B")
@@ -781,6 +806,138 @@ fn render_click_controlled(
     snap.shown
 }
 
+/// Edit one frontmatter title through the editor build and return the settled rendered page.
+fn save_frontmatter_edit(dir: &Path, library: &mut ui_bridge::Library, target: &str) -> Shown {
+    let page = omni_shell_page::document();
+    let stub = "<head><script>window.__posts=[];window.nsh={postMessage:function(data){window.__posts.push(String(data));}};</script>";
+    let page = page.replacen("<head>", stub, 1);
+    let html = dir.join("meta-edit.html");
+    fs::write(&html, page).expect("html");
+    let profile = dir.join("profile-meta-edit");
+    let _ = fs::remove_dir_all(&profile);
+    fs::create_dir_all(&profile).expect("profile");
+    let chromium = env::var("CHROMIUM").unwrap_or_else(|_| chromium_bin());
+    let user_data = format!("--user-data-dir={}", profile.display());
+    let mut browser = Command::new(&chromium)
+        .args([
+            "--headless=new",
+            "--disable-gpu",
+            "--no-sandbox",
+            "--window-size=1100,800",
+            "--remote-debugging-port=0",
+            "--remote-allow-origins=*",
+            user_data.as_str(),
+            "about:blank",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap_or_else(|error| {
+            eprintln!("chromium failed to start: {error}");
+            std::process::exit(2);
+        });
+    let port_file = profile.join("DevToolsActivePort");
+    let started = Instant::now();
+    while !port_file.exists() {
+        if started.elapsed() > Duration::from_secs(30) {
+            let _ = browser.kill();
+            let _ = browser.wait();
+            eprintln!("chromium did not open a debugging port");
+            std::process::exit(2);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let node = env::var("NODE").unwrap_or_else(|_| "node".into());
+    let driver = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("drive.mjs");
+    let mut drive = Command::new(node)
+        .arg(driver)
+        .arg(&port_file)
+        .arg(html_url(&html))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("node");
+    let mut input = drive.stdin.take().expect("stdin");
+    let output = drive.stdout.take().expect("stdout");
+    let mut lines = BufReader::new(output).lines();
+    let mut snap = read_snap(&mut lines);
+    let mut seen = 0usize;
+    let mut phase = 0usize;
+    let deadline = Instant::now();
+    loop {
+        if deadline.elapsed() > Duration::from_secs(25) {
+            let _ = browser.kill();
+            let _ = browser.wait();
+            eprintln!("metadata save timed out in phase {phase}\n{snap:?}");
+            std::process::exit(1);
+        }
+        while seen < snap.posts.len() {
+            let post = snap.posts[seen].clone();
+            seen += 1;
+            if serde_json::from_str::<serde_json::Value>(&post)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("op")
+                        .and_then(|op| op.as_str())
+                        .map(str::to_owned)
+                })
+                .as_deref()
+                == Some("saveText")
+                && let Err(error) = ui_bridge::bind_curator(library, &post)
+            {
+                eprintln!("metadata save bind failed: {error:?}");
+                std::process::exit(1);
+            }
+            if let Some(reply) = reply_for(library, &post) {
+                writeln!(input, "{}", serde_json::json!({"deliver": reply})).expect("deliver");
+                snap = read_snap(&mut lines);
+            }
+        }
+        let command = match phase {
+            0 if snap.shown.reader.contains(target) => {
+                Some((serde_json::json!({"click": target}), 1))
+            }
+            1 if snap.shown.reader.contains("CURRENT-META-BODY")
+                && snap.shown.reader.contains("Edit") =>
+            {
+                Some((serde_json::json!({"click": "Edit"}), 2))
+            }
+            2 if snap.draft.contains("title: Current\n") => {
+                Some((serde_json::json!({"deleteText": "Current"}), 3))
+            }
+            3 if snap.draft.contains("title: \n") => Some((
+                serde_json::json!({"insertBefore": {"selector": "textarea[aria-label=\"Page body\"]", "before": "\nschema_version", "text": "Current Revised"}}),
+                4,
+            )),
+            4 if snap.draft.contains("title: Current Revised\n") => {
+                Some((serde_json::json!({"click": "Save"}), 5))
+            }
+            _ => None,
+        };
+        if let Some((command, next)) = command {
+            writeln!(input, "{command}").expect("command");
+            snap = read_snap(&mut lines);
+            phase = next;
+            continue;
+        }
+        if phase == 5
+            && snap.shown.fact_pairs.get("title").map(String::as_str) == Some("Current Revised")
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        writeln!(input, "{}", serde_json::json!({"snap": true})).expect("snap");
+        snap = read_snap(&mut lines);
+    }
+    writeln!(input, "{}", serde_json::json!({"exit": true})).expect("exit");
+    let _ = drive.wait();
+    let _ = browser.kill();
+    let _ = browser.wait();
+    snap.shown
+}
+
 /// The acceptance page, plus the fields the existing owner requires before it will save.
 fn fixture_text(library_id: &str) -> String {
     let workspace = knowledge_storage::okf::workspace_id(library_id.parse().unwrap());
@@ -815,6 +972,14 @@ fn meta_page(
 }
 
 /// Open current, superseded, expired, and raw fixture pages at wide and narrow widths.
+/// Structured fixture facts and exact absence expectations for one lifecycle page.
+type FactCase = (
+    &'static str,
+    &'static str,
+    &'static [(&'static str, &'static str)],
+    &'static [&'static str],
+);
+
 fn show_page_meta() {
     let work = env::temp_dir().join(format!("omni-shell-page-meta-{}", std::process::id()));
     let _ = fs::remove_dir_all(&work);
@@ -898,35 +1063,39 @@ fn show_page_meta() {
         include_str!("../../reader/dist/reader.css"),
     )
     .expect("css");
-    let library = ui_bridge::open(&dir).expect("open");
-    let cases: [(&str, &str, &[&str], &[&str]); 4] = [
+    let mut library = ui_bridge::open(&dir).expect("open");
+    let cases: [FactCase; 4] = [
         (
             "pages/current.md",
             "CURRENT-META-BODY",
-            &["openkit_status", "active"],
-            &[],
+            &[("openkit_status", "active"), ("eligible", "true")],
+            &["stale_after_expired"],
         ),
         (
             "pages/superseded.md",
             "SUPERSEDED-META-BODY",
-            &["openkit_status", "superseded", "superseded_by", "successor"],
-            &[],
+            &[
+                ("openkit_status", "superseded"),
+                ("superseded_by", "successor"),
+                ("eligible", "false"),
+            ],
+            &["stale_after_expired"],
         ),
         (
             "pages/expired.md",
             "EXPIRED-META-BODY",
             &[
-                "openkit_status",
-                "active",
-                "stale_after",
-                "2000-01-01T00:00:00Z",
+                ("openkit_status", "active"),
+                ("stale_after", "2000-01-01T00:00:00Z"),
+                ("stale_after_expired", "true"),
+                ("eligible", "false"),
             ],
             &[],
         ),
         (
             "raw/hello.md",
             "RAW-META-BODY",
-            &["ungoverned_source"],
+            &[("label", "ungoverned_source")],
             &["openkit_status"],
         ),
     ];
@@ -935,11 +1104,13 @@ fn show_page_meta() {
             let shown = render_click(&work, &library, path, width, body);
             let missing = required
                 .iter()
-                .filter(|fact| !shown.facts.contains(**fact))
+                .filter(|(name, value)| {
+                    shown.fact_pairs.get(*name).map(String::as_str) != Some(*value)
+                })
                 .collect::<Vec<_>>();
             let invented = forbidden
                 .iter()
-                .filter(|fact| shown.facts.contains(**fact))
+                .filter(|fact| shown.fact_pairs.contains_key(**fact))
                 .collect::<Vec<_>>();
             if !shown.reader.contains(body)
                 || !missing.is_empty()
@@ -947,11 +1118,50 @@ fn show_page_meta() {
                 || shown.layout != format!("{width}:beside")
             {
                 eprintln!(
-                    "page metadata failed for {path} at {width}; missing {missing:?}; invented {invented:?}\n{shown:?}"
+                    "page metadata failed for {path} at {width}; missing {missing:?}; invented {invented:?}
+{shown:?}"
                 );
                 std::process::exit(1);
             }
         }
+    }
+    fs::write(
+        work.join("reader.js"),
+        include_str!("../../reader/dist/editor.js"),
+    )
+    .expect("editor");
+    for (path, edit) in [
+        ("pages/current.md", true),
+        ("pages/superseded.md", false),
+        ("pages/expired.md", false),
+        ("raw/hello.md", false),
+    ] {
+        let body = match path {
+            "pages/current.md" => "CURRENT-META-BODY",
+            "pages/superseded.md" => "SUPERSEDED-META-BODY",
+            "pages/expired.md" => "EXPIRED-META-BODY",
+            _ => "RAW-META-BODY",
+        };
+        let shown = render_click(&work, &library, path, 1100, body);
+        if shown.reader.contains("Edit") != edit {
+            eprintln!(
+                "editor eligibility failed for {path}: edit={edit}
+{shown:?}"
+            );
+            std::process::exit(1);
+        }
+    }
+    let saved = save_frontmatter_edit(&work, &mut library, "pages/current.md");
+    if saved.fact_pairs.get("title").map(String::as_str) != Some("Current Revised")
+        || saved.fact_pairs.get("openkit_status").map(String::as_str) != Some("active")
+        || saved.fact_pairs.get("eligible").map(String::as_str) != Some("true")
+        || !saved.reader.contains("CURRENT-META-BODY")
+    {
+        eprintln!(
+            "saved facts did not come from a fresh governed read
+{saved:?}"
+        );
+        std::process::exit(1);
     }
     println!("chromium harness showed page facts at 1100 and 600");
     let _ = fs::remove_dir_all(&work);

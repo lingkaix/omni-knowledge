@@ -20,7 +20,7 @@ Refresh calls the native refresh owner for this library. Embeddings stay off. Th
 
 The editor's native Save action can bind an exact `saveText` message with `ui_bridge::bind_curator` on the selected bridge library.
 Send the approved message to `ui_bridge::answer` with `library_id`, the logical `page_id` from the published read, `expected_version` set to the accepted OID, and `body` set to the full authored Markdown.
-The writer preserves the exact front matter and applies changed bytes through the confirmed History and Storage integration.
+The writer validates the complete frontmatter and body candidate and applies changed bytes through the confirmed History and Storage integration.
 The reply reports the accepted `version`, its `content_digest` and whether it `changed`.
 A stale save returns `kind: "version-conflict"`, `currentVersion` and the unchanged draft.
 The reader build keeps Edit hidden. A WebView message cannot issue native approval.

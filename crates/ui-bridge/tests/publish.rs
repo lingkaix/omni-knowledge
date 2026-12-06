@@ -439,10 +439,7 @@ fn save_requires_a_native_session_bound_to_the_exact_request() {
                 altered[field] = change;
                 refuses(&answer(&bridge, &altered), "owner_required");
             }
-            let new_header = draft.replace(
-                "unchanged extension",
-                "approved but invalid for body-only save",
-            );
+            let new_header = draft.replace("review_state: user-authored", "review_state: invented");
             let report = okf::validate(
                 fixture.library.parse().unwrap(),
                 "notebook/cited.md",
@@ -451,7 +448,7 @@ fn save_requires_a_native_session_bound_to_the_exact_request() {
                 okf::Check::Existing,
                 |_| false,
             );
-            assert_eq!(report.conformance, okf::Conformance::ScopeSchemaValid);
+            assert_eq!(report.conformance, okf::Conformance::Invalid);
             let changed_header = fixture.message(PAGE, &fixture.base, &new_header);
             approve(&mut bridge, &changed_header);
             refuses(&answer(&bridge, &changed_header), "invalid");

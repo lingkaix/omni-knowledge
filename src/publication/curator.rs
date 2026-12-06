@@ -154,7 +154,7 @@ impl CuratorSave {
         Ok(())
     }
 
-    /// Validate the full accepted base and write only through confirmed Storage publication.
+    /// Validate the full accepted base and complete candidate, including frontmatter, then write only through confirmed Storage publication.
     fn save(
         self,
         local: &LocalHistory,
@@ -191,9 +191,8 @@ impl CuratorSave {
                 changed: false,
             });
         }
-        let header = okf::authored_header(&base_body).ok_or(CuratorSaveError::NotAPage)?;
-        if okf::authored_header(&self.body) != Some(header) {
-            return Err(CuratorSaveError::Invalid.into());
+        if okf::authored_header(&base_body).is_none() {
+            return Err(CuratorSaveError::NotAPage.into());
         }
 
         let id = Uuid::new_v4();

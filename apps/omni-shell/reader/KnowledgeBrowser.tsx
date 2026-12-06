@@ -209,12 +209,27 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
       return;
     }
     try {
-      const saved = await client.saveText(selected.node.id, body, selected.version);
-      const opened = openAccepted(body);
+      await client.saveText(selected.node.id, body, selected.version);
+      let fresh: KnowledgeRead;
+      try {
+        fresh = await client.read(selected.node.id);
+      } catch {
+        setSelected(null);
+        setEditing(false);
+        setStatus('Saved, but the new revision is not readable.');
+        return;
+      }
+      if (fresh.body === null) {
+        setSelected(null);
+        setEditing(false);
+        setStatus('Saved, but the new revision is not readable.');
+        return;
+      }
+      const opened = openAccepted(fresh.body);
       setDraft(opened.draft);
       setStyles(opened.styles);
       setHistory(rememberDraft([], opened));
-      setSelected({ ...selected, body, version: saved.version });
+      setSelected(fresh);
       setEditing(false);
       setStatus(null);
     } catch (error) {
@@ -338,9 +353,11 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
                 Download
               </a>
             ) : null}
-            {!isImage(selected.node.mediaType) &&
-            !isPdf(selected.node.mediaType) &&
-            selected.body !== null ? (
+            {reading && extensions?.node ? (
+              extensions.node(selected.node)
+            ) : !isImage(selected.node.mediaType) &&
+              !isPdf(selected.node.mediaType) &&
+              selected.body !== null ? (
               <div className="knowledge-ui-document">
                 <div className="knowledge-ui-body">
                   <p>{selected.body}</p>
@@ -359,12 +376,10 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
                 ) : null}
               </div>
             ) : null}
-            {reading && extensions?.node ? (
-              <div className="knowledge-ui-extension">{extensions.node(selected.node)}</div>
-            ) : null}
             {allowEdit &&
             selected.body !== null &&
             acceptedRevision(selected.version) &&
+            selected.facts?.eligible === true &&
             !isImage(selected.node.mediaType) &&
             !isPdf(selected.node.mediaType) ? (
               editing ? (
