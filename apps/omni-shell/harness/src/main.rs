@@ -75,12 +75,6 @@ fn main() {
     }
     let dir = work.join("library");
     fs::create_dir_all(&dir).expect("harness dir");
-    let cache = work.join("cache");
-    fs::create_dir(&cache).expect("cache");
-    fs::set_permissions(&cache, fs::Permissions::from_mode(0o700)).expect("cache mode");
-    unsafe {
-        env::set_var("OMNI_CACHE_DIR", &cache);
-    }
     omni_knowledge::KnowledgeBase::init(&dir, "Filters").expect("library");
     fs::write(dir.join("raw/hello.md"), "bridge raw hello\n").expect("raw");
     fs::write(dir.join("pages/home.md"), "GOVERNED-BODY-B\n").expect("home");
