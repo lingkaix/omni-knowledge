@@ -264,6 +264,16 @@ pub(crate) fn run(
     let mut unseen_samples = 0u8;
     let result: Result<()> = (|| {
         setup?;
+        #[cfg(test)]
+        if TEST_EXIT_BEFORE_DRAIN.with(|value| value.get()) {
+            while !exited(identity.pid)? {
+                funding.checkpoint()?;
+                if Instant::now() >= deadline {
+                    bail!(WorkerFailure::Deadline);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
         loop {
             funding.checkpoint()?;
             if Instant::now() >= deadline {
@@ -315,11 +325,13 @@ pub(crate) fn run(
                 }
             }
             if exited(identity.pid)? {
-                // A direct exit is not group/I/O settlement. Kill surviving group members before collection.
-                if group_resident(identity)?.live != 0 || !stdout_done || !stderr_done {
+                // A direct exit is not group/I/O settlement. Kill only surviving group members;
+                // queued bytes in an already empty group must still be drained before collection.
+                let sample = group_resident(identity)?;
+                if sample.live != 0 {
                     signal_owned(identity)?;
                 }
-                if stdout_done && stderr_done && group_resident(identity)?.live == 0 {
+                if stdout_done && stderr_done && sample.live == 0 {
                     break;
                 }
             }
@@ -371,7 +383,15 @@ fn unsettled(child: Child, mut identity: ProcessIdentity, credits: &mut Credits)
 /// Drain a bounded amount per watchdog tick; a continuously writing tool cannot starve observation.
 fn drain(reader: &mut impl Read, output: &mut Vec<u8>, cap: usize) -> Result<bool> {
     let mut buffer = [0u8; 8192];
-    for _ in 0..8 {
+    #[cfg(test)]
+    let batch = if TEST_EXIT_BEFORE_DRAIN.with(|value| value.get()) {
+        1
+    } else {
+        8
+    };
+    #[cfg(not(test))]
+    let batch = 8;
+    for _ in 0..batch {
         let remaining = cap.saturating_sub(output.len());
         let bound = buffer.len().min(remaining.saturating_add(1));
         match reader.read(&mut buffer[..bound]) {
@@ -482,15 +502,63 @@ fn checked_leader_exit(identity: ProcessIdentity) -> io::Result<bool> {
     Ok(done)
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// Keep test output queued beyond the first exit observation in the current test thread.
+    static TEST_EXIT_BEFORE_DRAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Count test-thread signals attempted after the exact group sample is empty.
+    static TEST_EMPTY_SIGNALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Resettable test control that observes signals attempted against an exited empty group.
+#[cfg(test)]
+struct QueuedExitFixture;
+#[cfg(test)]
+impl QueuedExitFixture {
+    /// Enable the queued-output drain shape and reset its signal oracle for this test thread.
+    fn start() -> Self {
+        TEST_EMPTY_SIGNALS.with(|value| value.set(0));
+        TEST_EXIT_BEFORE_DRAIN.with(|value| value.set(true));
+        Self
+    }
+    /// Return the number of empty-group signals observed while this fixture is active.
+    fn empty_signals(&self) -> usize {
+        TEST_EMPTY_SIGNALS.with(|value| value.get())
+    }
+}
+#[cfg(test)]
+impl Drop for QueuedExitFixture {
+    /// Restore the normal drain shape when the test oracle leaves scope.
+    fn drop(&mut self) {
+        TEST_EXIT_BEFORE_DRAIN.with(|value| value.set(false));
+    }
+}
+
 /// Signal only the exact owned group while its original unreaped leader still pins the PID.
+/// A fully absent group is already settled. On Darwin, EPERM is accepted only after a fresh
+/// exact group sample proves that no live member remains; every other error fails closed.
 fn signal_owned(identity: ProcessIdentity) -> io::Result<()> {
     checked_leader_exit(identity)?;
+    #[cfg(test)]
+    if TEST_EXIT_BEFORE_DRAIN.with(|value| value.get())
+        && exited(identity.pid)?
+        && group_resident(identity)?.live == 0
+    {
+        TEST_EMPTY_SIGNALS.with(|value| value.set(value.get() + 1));
+    }
     // SAFETY: process_group(0) created this group; its leader remains unreaped and identity was checked.
     if unsafe { libc::kill(-(identity.pid as i32), libc::SIGKILL) } != 0 {
         let error = io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::ESRCH) {
-            return Err(error);
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(());
         }
+        #[cfg(target_os = "macos")]
+        if error.raw_os_error() == Some(libc::EPERM)
+            && group_resident(identity).is_ok_and(|sample| sample.live == 0)
+        {
+            return Ok(());
+        }
+        return Err(error);
     }
     Ok(())
 }
@@ -963,6 +1031,52 @@ mod capture_tests {
         }
         assert!(output.len() <= cap);
         assert!(output.capacity() <= cap);
+    }
+}
+
+#[cfg(test)]
+mod settlement_tests {
+    use super::*;
+    use crate::admission;
+
+    /// An exact exited empty group with queued output is drained rather than signalled.
+    #[test]
+    fn empty_exited_group_with_queued_output_is_not_signalled() {
+        let _gate = admission::TEST_GATE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        admission::establish_process_account().unwrap();
+        let mut funding = Funding::BeforeVerification;
+        let mut credits = Credits::new(
+            &mut funding,
+            0,
+            0,
+            crate::opaque::capture_memory(1024),
+            Some(64 * 1024 * 1024),
+            0,
+        )
+        .unwrap();
+        let timing = QueuedExitFixture::start();
+        let mut command = Command::new("/bin/sh");
+        command
+            .env_clear()
+            .args(["-c", "printf xyz; printf uvw >&2"]);
+        let capture = run(
+            command,
+            None,
+            1024,
+            Duration::from_secs(4),
+            &mut credits,
+            &funding,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            timing.empty_signals(),
+            0,
+            "an exact exited empty group with queued output must be drained, not signalled"
+        );
+        assert_eq!(capture.bytes, b"xyz");
     }
 }
 
