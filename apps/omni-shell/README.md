@@ -15,6 +15,8 @@ The shell supplies the semantic color variables and system font required by the 
 The page reads `raw/hello.md` and shows it as `ungoverned_source` when a library is open. A file under the declared text root is not read and is not labeled published. `linux-packaged-bridge` launches the Linux ELF under Xvfb. `OMNI_BRIDGE_DISCONNECT` makes that job fail.
 
 Grep and tag intersection call native search for this library. A hit is a native grep file that has every requested tag. The reply reports the native limit and coverage. The reader does not scan bodies or parse tags. The lifecycle field filter stays off the page until the query projection exists, and only then does it call the query owner.
+A grep with no tags returns each file that contains the text and omits each file that does not.
+Tag intersection keeps a file that has every requested tag and omits a file that misses one.
 
 Refresh calls the native refresh owner for this library. Embeddings stay off. The reader does not build an index. A refresh that hits the native wall-time budget is incomplete, and search keeps serving the previous generation.
 

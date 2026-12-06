@@ -44,6 +44,10 @@ fn main() {
             show_page_meta();
             return;
         }
+        Some("--filters") => {
+            show_filter_hits();
+            return;
+        }
         _ => {}
     }
     let work = env::temp_dir().join(format!("omni-shell-harness-{}", std::process::id()));
@@ -132,6 +136,13 @@ fn main() {
         .expect("page metadata harness");
     if !meta.success() {
         std::process::exit(meta.code().unwrap_or(1));
+    }
+    let filters = Command::new(env::current_exe().expect("harness"))
+        .arg("--filters")
+        .status()
+        .expect("filter harness");
+    if !filters.success() {
+        std::process::exit(filters.code().unwrap_or(1));
     }
 }
 
@@ -2047,4 +2058,189 @@ fn chromium_bin() -> String {
 
 fn html_url(path: &Path) -> String {
     format!("file://{}", path.display())
+}
+
+/// Render grep hits, then the same needle with tag intersection.
+///
+/// The first reply keeps files that contain the needle and drops a file that does not.
+/// The second reply keeps a file with every tag and drops a file that misses one.
+/// Governed snippets stay out of both replies. The lifecycle control stays hidden.
+fn show_filter_hits() {
+    let work = env::temp_dir().join(format!("omni-shell-filters-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work);
+    fs::create_dir_all(&work).expect("filter dir");
+    let cache = work.join("cache");
+    fs::create_dir(&cache).expect("cache");
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o700)).expect("cache mode");
+    unsafe {
+        env::set_var("OMNI_CACHE_DIR", &cache);
+    }
+    let dir = work.join("library");
+    omni_knowledge::KnowledgeBase::init(&dir, "Filters").expect("library");
+    fs::write(dir.join("raw/hello.md"), "bridge raw hello\n").expect("raw");
+    fs::write(dir.join("pages/home.md"), "GOVERNED-BODY-B\n").expect("home");
+    note(&dir, "raw/yes.md", "alpha, beta", "positive needle\n");
+    note(&dir, "raw/missing-tag.md", "alpha", "positive needle\n");
+    note(&dir, "raw/missing-needle.md", "alpha, beta", "quiet line\n");
+    note(
+        &dir,
+        "pages/change.md",
+        "alpha, beta",
+        "positive needle GOVERNED-SNIPPET-B\n",
+    );
+    let kb = omni_knowledge::KnowledgeBase::open(&dir).expect("open fixture");
+    omni_knowledge::mcp_native::index_cli(&kb, &omni_knowledge::IndexOptions::default())
+        .expect("publish native fixture corpus");
+    fs::write(
+        work.join("reader.js"),
+        include_str!("../../reader/dist/reader.js"),
+    )
+    .expect("reader.js");
+    fs::write(
+        work.join("reader.css"),
+        include_str!("../../reader/dist/reader.css"),
+    )
+    .expect("reader.css");
+    let page = omni_shell_page::document();
+    if page.contains("omni-lifecycle") || page.contains("openkit_status") {
+        eprintln!("lifecycle field filter was shown without a query projection");
+        std::process::exit(1);
+    }
+    let library = ui_bridge::open(&dir).expect("open");
+    let stub = "<head><script>window.__posts=[];window.nsh={postMessage:function(data){window.__posts.push(String(data));}};</script>";
+    let page = page.replacen("<head>", stub, 1);
+    let html = work.join("filters.html");
+    fs::write(&html, page).expect("html");
+    let profile = work.join("profile-filters");
+    fs::create_dir_all(&profile).expect("profile");
+    let chromium = env::var("CHROMIUM").unwrap_or_else(|_| chromium_bin());
+    let user_data = format!("--user-data-dir={}", profile.display());
+    let mut browser = Command::new(&chromium)
+        .args([
+            "--headless=new",
+            "--disable-gpu",
+            "--no-sandbox",
+            "--window-size=1280,800",
+            "--remote-debugging-port=0",
+            "--remote-allow-origins=*",
+            user_data.as_str(),
+            "about:blank",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap_or_else(|error| {
+            eprintln!("chromium failed to start: {error}");
+            std::process::exit(2);
+        });
+    let port_file = profile.join("DevToolsActivePort");
+    let started = Instant::now();
+    while !port_file.exists() {
+        if started.elapsed() > Duration::from_secs(30) {
+            let _ = browser.kill();
+            let _ = browser.wait();
+            eprintln!("chromium did not open a debugging port");
+            std::process::exit(2);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let node = env::var("NODE").unwrap_or_else(|_| "node".into());
+    let driver = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("drive.mjs");
+    let mut drive = Command::new(node)
+        .arg(driver)
+        .arg(&port_file)
+        .arg(html_url(&html))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap_or_else(|error| {
+            eprintln!("node failed to start: {error}");
+            std::process::exit(2);
+        });
+    let mut input = drive.stdin.take().expect("stdin");
+    let output = drive.stdout.take().expect("stdout");
+    let mut lines = BufReader::new(output).lines();
+    let mut snap = read_snap(&mut lines);
+    let mut seen = 0usize;
+    let mut phase = 0u8;
+    let deadline = Instant::now();
+    loop {
+        if deadline.elapsed() > Duration::from_secs(45) {
+            let _ = browser.kill();
+            let _ = browser.wait();
+            eprintln!("filter harness timed out at phase {phase}\n{snap:?}");
+            std::process::exit(1);
+        }
+        while seen < snap.posts.len() {
+            let post = snap.posts[seen].clone();
+            seen += 1;
+            if let Some(reply) = reply_for(&library, &post) {
+                writeln!(input, "{}", serde_json::json!({"deliver": reply})).expect("deliver");
+                snap = read_snap(&mut lines);
+            }
+        }
+        let advance = match phase {
+            0 => {
+                writeln!(
+                    input,
+                    "{}",
+                    serde_json::json!({"key": {"selector": "#omni-grep", "text": "positive needle", "enter": true}})
+                )
+                .expect("grep");
+                true
+            }
+            1 if grep_positive(&snap.shown) && grep_negative(&snap.shown) => {
+                println!("chromium harness showed the grep positive hit");
+                println!("chromium harness showed the grep negative hit");
+                writeln!(
+                    input,
+                    "{}",
+                    serde_json::json!({"key": {"selector": "#omni-tags", "text": "alpha, beta", "enter": true}})
+                )
+                .expect("tags");
+                true
+            }
+            2 if form_hits(&snap.shown) => {
+                println!("chromium harness showed the tag intersection positive hit");
+                println!("chromium harness showed the tag intersection negative hit");
+                println!("chromium harness kept the lifecycle field filter hidden");
+                break;
+            }
+            _ => false,
+        };
+        if advance {
+            phase += 1;
+            snap = read_snap(&mut lines);
+            continue;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        writeln!(input, "{}", serde_json::json!({"snap": true})).expect("snap");
+        snap = read_snap(&mut lines);
+    }
+    writeln!(input, "{}", serde_json::json!({"exit": true})).expect("exit");
+    let _ = drive.wait();
+    let _ = browser.kill();
+    let _ = browser.wait();
+    let _ = fs::remove_dir_all(&work);
+}
+
+/// Files that contain the grep text, before any tag is applied.
+fn grep_positive(shown: &Shown) -> bool {
+    let hits = shown.hits.as_str();
+    hits.contains("\"op\":\"filter\"")
+        && hits.contains("raw/yes.md")
+        && hits.contains("raw/missing-tag.md")
+        && hits.contains("positive needle")
+        && hits.contains("\"coverage\"")
+        && hits.contains("\"limit\"")
+}
+
+/// A file that does not contain the grep text, and governed snippets, stay out of the reply.
+fn grep_negative(shown: &Shown) -> bool {
+    let hits = shown.hits.as_str();
+    !hits.contains("missing-needle")
+        && !hits.contains("GOVERNED-SNIPPET-B")
+        && !hits.contains("GOVERNED-BODY-B")
+        && !hits.contains("published")
 }
