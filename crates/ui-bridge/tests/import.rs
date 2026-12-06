@@ -40,7 +40,7 @@ fn isolated(test: &str, exercise: impl FnOnce()) {
     );
 }
 
-fn fixture(tag: &str) -> (PathBuf, ui_bridge::Library) {
+fn fixture() -> (PathBuf, ui_bridge::Library) {
     let root = PathBuf::from(std::env::var_os(FIXTURE_ENV).expect("isolated fixture root"));
     let dir = root.join("library");
     omni_knowledge::KnowledgeBase::init(&dir, "Bridge").unwrap();
@@ -69,7 +69,7 @@ fn import_copies_exact_bytes_and_a_collision_preserves_the_original() {
 }
 
 fn import_copies_exact_bytes_and_a_collision_preserves_the_original_body() {
-    let (work, mut library) = fixture("owner");
+    let (work, mut library) = fixture();
     let dir = work.join("library");
     let first = [0_u8, 159, 65, 10, 255];
     let first_message = message("alpha-import.bin", &first);
@@ -137,7 +137,7 @@ fn import_and_browse_honor_current_exposure_exclusions() {
 }
 
 fn import_and_browse_honor_current_exposure_exclusions_body() {
-    let (work, mut library) = fixture("excluded");
+    let (work, mut library) = fixture();
     let dir = work.join("library");
     std::fs::write(dir.join("raw/secret.bin"), b"old").unwrap();
     let marker = dir.join("omni-knowledge.json");
@@ -175,7 +175,7 @@ fn symlinked_staging_path_cannot_redirect_write_or_chmod() {
 }
 
 fn symlinked_staging_path_cannot_redirect_write_or_chmod_body() {
-    let (work, mut library) = fixture("symlink");
+    let (work, mut library) = fixture();
     let dir = work.join("library");
     let outside = work.join("outside");
     std::fs::create_dir(&outside).unwrap();
@@ -210,7 +210,7 @@ fn reader_shell_open_and_answer_refuses_unbound_import() {
 }
 
 fn reader_shell_open_and_answer_refuses_unbound_import_body() {
-    let (work, library) = fixture("reader");
+    let (work, library) = fixture();
     let reply = answer(&library, &message("reader.bin", b"reader"));
     assert!(reply.contains(r#""code":"owner_required"#), "{reply}");
     assert!(!Path::new(&work.join("library/raw/reader.bin")).exists());
