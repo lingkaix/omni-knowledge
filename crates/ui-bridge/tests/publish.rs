@@ -1192,6 +1192,34 @@ fn missing_history_repository_is_failed_not_absent() {
     );
 }
 
+/// Commit paths the bridge read never exposes (navigation, sources, manifest) stay unlisted.
+#[test]
+fn history_omits_paths_the_bridge_read_does_not_expose() {
+    isolated(
+        "history_omits_paths_the_bridge_read_does_not_expose",
+        |fixture| {
+            let reply = answer(&fixture.bridge(), &json!({"op":"history","path":PAGE_PATH}));
+            assert_eq!(reply["status"], "ok", "{reply}");
+            let encoded = reply.to_string();
+            for hidden in ["pages/index.md", "pages/log.md", "omni-knowledge.json"] {
+                assert!(
+                    !encoded.contains(hidden),
+                    "read-invisible path {hidden} leaked into the history payload: {encoded}"
+                );
+            }
+            let entries = reply["entries"].as_array().unwrap();
+            assert!(
+                entries.iter().any(|entry| entry["paths"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|path| path == PAGE_PATH)),
+                "the visible requested path stays listed: {reply}"
+            );
+        },
+    );
+}
+
 /// Unopenable History must fail with the same offline status on each governed bridge operation.
 #[test]
 fn unopenable_history_is_offline_on_all_bridge_operations() {

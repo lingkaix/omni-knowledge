@@ -714,6 +714,10 @@ pub(crate) fn editable_body(
 /// Map an owning read failure to the shell's three-way absence/permission/failure contract.
 /// Git diagnostics and identity-bearing text remain inside the original error chain.
 pub(crate) fn accepted_history_error(error: anyhow::Error) -> AcceptedHistoryError {
+    // The single collection point on the history read path: every Git-spawning failure in
+    // `accepted_history` and `read_accepted_history` funnels through this owner, so any
+    // `Unsettled` child is collected exactly once before the published job can drop.
+    collect_history_error(&error);
     if error.chain().any(|cause| {
         matches!(
             cause.downcast_ref::<knowledge_history::Error>(),
@@ -777,7 +781,7 @@ pub(crate) fn accepted_history(
     let scope = job.scope();
     // `LocalHistory::governs` selected this library, so a missing or unreadable configured
     // repository is a failed governance read; absence is impossible evidence here.
-    let history = match LocalHistory::open(kb, &job.claim).inspect_err(collect_history_error) {
+    let history = match LocalHistory::open(kb, &job.claim) {
         Ok(Some(history)) => history,
         Ok(None) => return Err(AcceptedHistoryError::Failed),
         Err(error) => return Err(accepted_history_error(error)),
@@ -787,7 +791,6 @@ pub(crate) fn accepted_history(
         .map_err(accepted_history_error)?;
     let snapshot = history
         .accepted_snapshot(&scope)
-        .inspect_err(collect_history_error)
         .map_err(accepted_history_error)?
         .ok_or(AcceptedHistoryError::Absent)?;
     let revision = snapshot.revision().clone();
@@ -817,15 +820,24 @@ pub(crate) fn accepted_history(
         });
     }
     let prefix = format!("{}/", snapshot.text_root());
-    // The same disclosure boundary as a normal read of each candidate path: governed pages
-    // must be in the current visible view; every other path must pass the current permit.
+    // One visibility owner, the exact `ui_bridge::read` exposure of the same reader: a
+    // candidate stays listed only when a read of it would return content. Governed pages
+    // must be in the current visible view; everything else under the text root (including
+    // the reserved navigation pages index.md/log.md) fails the page lookup in a read, and
+    // source pointers answer NotAPage, so both classes are never exposed. The manifest and
+    // hidden control paths are invalid read targets. Remaining ungoverned files (AGENTS.md,
+    // schema.yaml) are exposed exactly when the current permit admits them.
     let reader_sees = |candidate: &str| {
         if visible_pages.contains(candidate) {
             return true;
         }
-        let governed_page = candidate.starts_with(prefix.as_str())
-            && !matches!(candidate.rsplit('/').next(), Some("index.md" | "log.md"));
-        if governed_page {
+        if candidate.starts_with(prefix.as_str()) || candidate.starts_with("sources/") {
+            return false;
+        }
+        if candidate
+            .split('/')
+            .any(|part| matches!(part, "omni-knowledge.json" | ".omni" | ".git"))
+        {
             return false;
         }
         wire::RelativePath::new(candidate)
@@ -834,7 +846,6 @@ pub(crate) fn accepted_history(
     };
     let mut page = history
         .accepted_commits(None, MAX_OBJECTS as usize, &scope)
-        .inspect_err(collect_history_error)
         .map_err(accepted_history_error)?;
     page.entries
         .retain(|entry| entry.affected_paths.iter().any(|affected| affected == path));
