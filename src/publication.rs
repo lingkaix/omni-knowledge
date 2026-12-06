@@ -128,7 +128,7 @@ impl LocalHistory {
     }
 
     /// Reuse the selected manifest's current exclusions as a restriction on local query access.
-    pub(crate) fn exclusions(kb: &KnowledgeBase) -> Result<Vec<omni_service::RelativePath>> {
+    pub fn exclusions(kb: &KnowledgeBase) -> Result<Vec<omni_service::RelativePath>> {
         select_policy(kb)?
             .context
             .outside_scope

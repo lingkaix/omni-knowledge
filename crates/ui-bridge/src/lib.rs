@@ -5,6 +5,7 @@
 
 mod import;
 mod publish;
+pub use import::bind_import;
 pub use publish::bind_curator;
 
 use std::fs;
@@ -31,6 +32,7 @@ pub const READ_LIMIT_MAX: u64 = 524_288;
 pub struct Library {
     root: PathBuf,
     approval: Mutex<Option<omni_knowledge::publication::CuratorSave>>,
+    import_approval: Mutex<Option<import::ImportApproval>>,
     /// `pages` or `wiki`.
     pub text_root: String,
 }
@@ -93,6 +95,8 @@ pub enum Error {
     Offline,
     /// The native import owner found an existing destination.
     Exists,
+    /// A disk-writing WebView operation has no exact native binding.
+    OwnerRequired,
     /// Fixed refusal from the native notebook writer.
     Publish(omni_knowledge::publication::CuratorSaveError),
 }
@@ -112,6 +116,7 @@ pub fn open(root: &Path) -> Result<Library, Error> {
     Ok(Library {
         root,
         approval: Mutex::new(None),
+        import_approval: Mutex::new(None),
         text_root: text_root.to_owned(),
     })
 }
@@ -522,6 +527,9 @@ fn error_json(error: &Error, path: &str) -> String {
             serde_json::json!({"op":"error","code":"offline","path":path}).to_string()
         }
         Error::Exists => serde_json::json!({"op":"error","code":"exists","path":path}).to_string(),
+        Error::OwnerRequired => {
+            serde_json::json!({"op":"error","code":"owner_required","path":path}).to_string()
+        }
         Error::Publish(error) => serde_json::json!({"op":"error","code":error.code()}).to_string(),
     }
 }

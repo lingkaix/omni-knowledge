@@ -814,6 +814,21 @@ fn publish_accepted(home: &Path, repo: &Path, library_id: &str) {
     account.queue().retire(claim.job(), key).unwrap();
 }
 
+/// Bind the exact synthetic native file choice before its WebView import message executes.
+fn bind_file_import(library: &mut ui_bridge::Library, source: &Path) {
+    let bytes = fs::read(source).expect("bind source bytes");
+    let name = source
+        .file_name()
+        .and_then(|item| item.to_str())
+        .expect("bind source name");
+    let encoded = bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let message = serde_json::json!({"op":"import","name":name,"bytes_hex":encoded}).to_string();
+    ui_bridge::bind_import(library, &message).expect("bind import");
+}
+
 /// Import from the authored text-root folder, reopen `raw`, and preserve a collision.
 fn show_import() {
     let work = env::temp_dir().join(format!("omni-shell-import-{}", std::process::id()));
@@ -926,7 +941,7 @@ fn show_import() {
     let mut snap = read_snap(&mut lines);
     let mut seen = 0usize;
     let deadline = Instant::now();
-    let library = ui_bridge::open(&dir).expect("open");
+    let mut library = ui_bridge::open(&dir).expect("open");
     let mut phase = 0u8;
     loop {
         if deadline.elapsed() > Duration::from_secs(60) {
@@ -970,6 +985,7 @@ fn show_import() {
                     serde_json::json!({"setFile": {"selector": "input[aria-label=\"Import file\"]", "path": first_source}})
                 )
                 .expect("first import");
+                bind_file_import(&mut library, &first_source);
                 true
             }
             2 if reader.contains("alpha-import.bin") && !reader.contains("one.md") => {
@@ -998,6 +1014,7 @@ fn show_import() {
                     serde_json::json!({"setFile": {"selector": "input[aria-label=\"Import file\"]", "path": second_source}})
                 )
                 .expect("collision import");
+                bind_file_import(&mut library, &second_source);
                 true
             }
             _ => false,

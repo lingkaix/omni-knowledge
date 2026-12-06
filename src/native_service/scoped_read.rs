@@ -188,7 +188,7 @@ struct Opened {
 
 fn open(root: &Path) -> Result<Opened, Error> {
     let library = crate::KnowledgeBase::open(root).map_err(|_| Error::NotFound)?;
-    let policy = LocalPolicy {
+    let mut policy = LocalPolicy {
         mode: wire::ExposureMode::ReadOnly,
         sensitive: false,
         excluded_paths: vec![],
@@ -196,6 +196,8 @@ fn open(root: &Path) -> Result<Opened, Error> {
         http_hosts: vec![],
         http_origins: vec![],
     };
+    policy.excluded_paths =
+        crate::publication::LocalHistory::exclusions(&library).map_err(|_| Error::Invalid)?;
     let (service, owner, selection) =
         NativeLibraryService::ordinary_local(library, policy).map_err(|_| Error::Invalid)?;
     let session = service
