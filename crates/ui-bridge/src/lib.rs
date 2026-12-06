@@ -3,6 +3,7 @@
 //! [`governed_body`] is where U2 eligibility and the U3 revision-bound read plug in.
 //! The reader still withholds governed bodies while the native save port is tested independently.
 
+mod import;
 mod publish;
 pub use publish::bind_curator;
 
@@ -90,6 +91,8 @@ pub enum Error {
     NotFound,
     /// A governed library has no openable accepted History.
     Offline,
+    /// The native import owner found an existing destination.
+    Exists,
     /// Fixed refusal from the native notebook writer.
     Publish(omni_knowledge::publication::CuratorSaveError),
 }
@@ -142,28 +145,37 @@ pub fn browse(
     if limit == 0 || limit > BROWSE_LIMIT_MAX {
         return Err(Error::Invalid);
     }
+    if internal_path(path) {
+        return Err(Error::NotFound);
+    }
     let _ = relative(path)?;
     if let Some(kb) = governed_library(library)? {
         if text_root_path(path, &library.text_root) {
-            return bounded(history_entries(kb, path, limit)?, limit);
+            return bounded(history_entries(kb, path, limit, &library.text_root)?, limit);
         }
-        let found = omni_knowledge::native_service::scoped_read::browse_outside(
+        let found = omni_knowledge::native_service::scoped_read::browse_direct(
             root(library),
             path,
             None,
             BROWSE_LIMIT_MAX,
-            Some(library.text_root.as_str()),
         )
         .map_err(|error| native_error(error, limit))?;
         let mut entries = working_nodes(library, found, limit);
         entries.retain(|node| !text_root_path(&node.path, &library.text_root));
-        entries.extend(history_entries(kb, path, limit)?);
-        return bounded(entries, limit);
+        entries.extend(history_entries(kb, path, limit, &library.text_root)?);
+        return bounded(direct_nodes(path, entries), limit);
     }
-    let found =
-        omni_knowledge::native_service::scoped_read::browse(root(library), path, None, limit)
-            .map_err(|error| native_error(error, limit))?;
-    Ok(working_nodes(library, found, limit))
+    let found = omni_knowledge::native_service::scoped_read::browse_direct(
+        root(library),
+        path,
+        None,
+        BROWSE_LIMIT_MAX,
+    )
+    .map_err(|error| native_error(error, limit))?;
+    bounded(
+        direct_nodes(path, working_nodes(library, found, limit)),
+        limit,
+    )
 }
 
 fn working_nodes(
@@ -189,19 +201,71 @@ fn history_entries(
     kb: omni_knowledge::KnowledgeBase,
     path: &str,
     limit: u32,
+    text_root: &str,
 ) -> Result<Vec<Node>, Error> {
     let mut entries = Vec::new();
-    for page in admitted_pages(kb)? {
-        let in_scope = path.is_empty() || page == path || page.starts_with(&format!("{path}/"));
-        if in_scope {
-            entries.push(Node {
-                path: page,
-                kind: NodeKind::Governed,
-                limit,
+    for page in admitted_pages(kb, text_root)? {
+        entries.push(Node {
+            path: page,
+            kind: NodeKind::Governed,
+            limit,
+        });
+    }
+    Ok(direct_nodes(path, entries))
+}
+
+/// Project recursive owner rows to the direct children of the folder being shown.
+fn direct_nodes(path: &str, entries: Vec<Node>) -> Vec<Node> {
+    let mut direct = Vec::<Node>::new();
+    for entry in entries {
+        if internal_path(&entry.path) {
+            continue;
+        }
+        let Some(remainder) = relative_remainder(path, &entry.path) else {
+            continue;
+        };
+        let mut parts = remainder.split('/');
+        let Some(first) = parts.next() else {
+            continue;
+        };
+        if first.is_empty() {
+            continue;
+        }
+        let child = if path.is_empty() {
+            first.to_owned()
+        } else {
+            format!("{path}/{first}")
+        };
+        let kind = if parts.next().is_some() {
+            NodeKind::Directory
+        } else {
+            entry.kind
+        };
+        if !direct.iter().any(|node| node.path == child) {
+            direct.push(Node {
+                path: child,
+                kind,
+                limit: entry.limit,
             });
         }
     }
-    Ok(entries)
+    direct.sort_by(|left, right| left.path.cmp(&right.path));
+    direct
+}
+
+/// The writer journal is internal state, not a document root exposed to the browser.
+fn internal_path(path: &str) -> bool {
+    path == "journal" || path.starts_with("journal/")
+}
+
+/// Return `entry` relative to a shown folder, or `None` when it is outside that folder.
+fn relative_remainder<'a>(path: &str, entry: &'a str) -> Option<&'a str> {
+    if path.is_empty() {
+        return Some(entry);
+    }
+    entry
+        .strip_prefix(path)
+        .and_then(|rest| rest.strip_prefix('/'))
 }
 
 fn bounded(entries: Vec<Node>, limit: u32) -> Result<Vec<Node>, Error> {
@@ -267,6 +331,7 @@ pub fn answer(library: &Library, message: &str) -> Option<String> {
     let op = value.get("op").and_then(|item| item.as_str())?;
     match op {
         "saveText" => Some(publish::save(library, &value)),
+        "import" => Some(import::import(library, &value)),
         "read" => {
             let path = value
                 .get("path")
@@ -456,6 +521,7 @@ fn error_json(error: &Error, path: &str) -> String {
         Error::Offline => {
             serde_json::json!({"op":"error","code":"offline","path":path}).to_string()
         }
+        Error::Exists => serde_json::json!({"op":"error","code":"exists","path":path}).to_string(),
         Error::Publish(error) => serde_json::json!({"op":"error","code":error.code()}).to_string(),
     }
 }
@@ -514,7 +580,10 @@ fn governed_library(library: &Library) -> Result<Option<omni_knowledge::Knowledg
 }
 
 /// Eligible page paths from the notebook listing. Missing History is offline, not an empty list.
-fn admitted_pages(kb: omni_knowledge::KnowledgeBase) -> Result<Vec<String>, Error> {
+fn admitted_pages(
+    kb: omni_knowledge::KnowledgeBase,
+    text_root: &str,
+) -> Result<Vec<String>, Error> {
     let mut output = Vec::new();
     omni_knowledge::mcp_native::NativeQueryHost::write_notebook_cli(
         kb,
@@ -538,7 +607,7 @@ fn admitted_pages(kb: omni_knowledge::KnowledgeBase) -> Result<Vec<String>, Erro
             .get("page_id")
             .and_then(|item| item.as_str())
             .ok_or(Error::Invalid)?;
-        paths.push(format!("pages/{id}.md"));
+        paths.push(format!("{text_root}/{id}.md"));
     }
     Ok(paths)
 }
@@ -747,10 +816,11 @@ mod tests {
             browse(&library, "", Some("cursor"), 50),
             Err(Error::UnsupportedCursor)
         ));
-        assert!(matches!(
-            browse(&library, "", None, 1),
-            Err(Error::BudgetExhausted { limit: 1 })
-        ));
+        let limited = browse(&library, "", None, 1);
+        assert!(
+            matches!(limited, Err(Error::BudgetExhausted { limit: 1 })),
+            "limited browse: {limited:?}"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -763,17 +833,40 @@ mod tests {
         assert!(
             listed
                 .iter()
-                .any(|node| { node.path == "raw/hello.md" && node.kind == NodeKind::Original })
+                .any(|node| { node.path == "raw" && node.kind == NodeKind::Directory }),
+            "root shows raw as a folder: {listed:?}"
         );
         assert!(
             listed
                 .iter()
-                .any(|node| { node.path == "sources/ks_1.md" && node.kind == NodeKind::Pointer })
+                .any(|node| { node.path == "sources" && node.kind == NodeKind::Directory }),
+            "root shows sources as a folder: {listed:?}"
         );
         assert!(
             listed
                 .iter()
-                .any(|node| { node.path == "pages/home.md" && node.kind == NodeKind::Governed })
+                .any(|node| { node.path == "pages" && node.kind == NodeKind::Directory }),
+            "root shows pages as a folder: {listed:?}"
+        );
+        assert!(
+            listed
+                .iter()
+                .all(|node| { node.path != "raw/hello.md" && node.path != "pages/home.md" }),
+            "root does not flatten folder children: {listed:?}"
+        );
+        let raw_entries = browse(&library, "raw", None, 50).unwrap();
+        assert!(
+            raw_entries
+                .iter()
+                .any(|node| { node.path == "raw/hello.md" && node.kind == NodeKind::Original }),
+            "raw folder shows its file: {raw_entries:?}"
+        );
+        let page_entries = browse(&library, "pages", None, 50).unwrap();
+        assert!(
+            page_entries
+                .iter()
+                .any(|node| { node.path == "pages/home.md" && node.kind == NodeKind::Governed }),
+            "pages folder shows its page: {page_entries:?}"
         );
         assert_eq!(listed[0].limit, 50);
         assert_eq!(governed_body("pages/home.md"), Err(Error::NotLanded));

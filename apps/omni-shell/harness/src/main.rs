@@ -56,10 +56,23 @@ fn main() {
             show_library_switch();
             return;
         }
+        Some("--import") => {
+            show_import();
+            return;
+        }
         _ => {}
     }
     let work = env::temp_dir().join(format!("omni-shell-harness-{}", std::process::id()));
     let _ = fs::remove_dir_all(&work);
+    for name in ["cache", "history"] {
+        let path = work.join(name);
+        fs::create_dir_all(&path).expect("harness private dir");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("mode");
+    }
+    unsafe {
+        env::set_var("OMNI_CACHE_DIR", work.join("cache"));
+        env::set_var("OMNI_HISTORY_ROOT", work.join("history"));
+    }
     let dir = work.join("library");
     fs::create_dir_all(&dir).expect("harness dir");
     let cache = work.join("cache");
@@ -166,6 +179,13 @@ fn main() {
     if !libraries.success() {
         std::process::exit(libraries.code().unwrap_or(1));
     }
+    let import = Command::new(env::current_exe().expect("harness"))
+        .arg("--import")
+        .status()
+        .expect("import harness");
+    if !import.success() {
+        std::process::exit(import.code().unwrap_or(1));
+    }
 }
 
 #[derive(Debug)]
@@ -184,7 +204,7 @@ struct Shown {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
-    List,
+    Open,
     Body,
     Hits,
     Search,
@@ -260,7 +280,8 @@ fn drive(dir: &Path, library: &ui_bridge::Library, disconnect: bool) -> Shown {
     let mut lines = BufReader::new(output).lines();
     let mut snap = read_snap(&mut lines);
     let mut seen = 0usize;
-    let mut stage = Stage::List;
+    let mut stage = Stage::Open;
+    let mut opening = Some(OpenPath::new("raw/hello.md"));
     let deadline = Instant::now();
     loop {
         if deadline.elapsed() > Duration::from_secs(40) {
@@ -288,12 +309,25 @@ fn drive(dir: &Path, library: &ui_bridge::Library, disconnect: bool) -> Shown {
         {
             break;
         }
-        match stage {
-            Stage::List if listed(&snap.shown) => {
-                writeln!(input, "{}", serde_json::json!({"click": "raw/hello.md"})).expect("click");
-                snap = read_snap(&mut lines);
-                stage = Stage::Body;
+        if let Some(open) = opening.as_mut() {
+            match open.step(&mut input, &snap.shown.reader) {
+                OpenStep::Command => {
+                    snap = read_snap(&mut lines);
+                    continue;
+                }
+                OpenStep::Waiting => {
+                    std::thread::sleep(Duration::from_millis(50));
+                    writeln!(input, "{}", serde_json::json!({"snap": true})).expect("snap");
+                    snap = read_snap(&mut lines);
+                    continue;
+                }
+                OpenStep::Done => {
+                    opening = None;
+                    stage = Stage::Body;
+                }
             }
+        }
+        match stage {
             Stage::Body
                 if snap.shown.reader.contains("bridge raw hello")
                     && snap
@@ -404,6 +438,47 @@ fn fact_pairs_at(value: &serde_json::Value, pointer: &str) -> BTreeMap<String, S
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// One mediated folder-path opening. Each click is separated so the harness can answer browse posts.
+struct OpenPath {
+    parts: Vec<String>,
+    index: usize,
+    reset: bool,
+}
+
+enum OpenStep {
+    Command,
+    Waiting,
+    Done,
+}
+
+impl OpenPath {
+    fn new(path: &str) -> Self {
+        Self {
+            parts: path.split('/').map(str::to_owned).collect(),
+            index: 0,
+            reset: true,
+        }
+    }
+
+    fn step(&mut self, input: &mut impl Write, reader: &str) -> OpenStep {
+        if self.reset {
+            writeln!(input, "{}", serde_json::json!({"reset": true})).expect("reset");
+            self.reset = false;
+            return OpenStep::Command;
+        }
+        if self.index == self.parts.len() {
+            return OpenStep::Done;
+        }
+        let part = &self.parts[self.index];
+        if !reader.contains(part) {
+            return OpenStep::Waiting;
+        }
+        writeln!(input, "{}", serde_json::json!({"click": part})).expect("open path part");
+        self.index += 1;
+        OpenStep::Command
+    }
 }
 
 fn text_at(value: &serde_json::Value, pointer: &str) -> String {
@@ -739,6 +814,210 @@ fn publish_accepted(home: &Path, repo: &Path, library_id: &str) {
     account.queue().retire(claim.job(), key).unwrap();
 }
 
+/// Import from the authored text-root folder, reopen `raw`, and preserve a collision.
+fn show_import() {
+    let work = env::temp_dir().join(format!("omni-shell-import-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work);
+    fs::create_dir_all(&work).expect("import dir");
+    for name in ["cache", "history", "home", "scratch"] {
+        let path = work.join(name);
+        fs::create_dir(&path).expect("private dir");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("mode");
+    }
+    let work = work.canonicalize().expect("canonical");
+    unsafe {
+        env::set_var("OMNI_CACHE_DIR", work.join("cache"));
+        env::set_var("OMNI_HISTORY_ROOT", work.join("history"));
+    }
+    let dir = work.join("library");
+    let kb = omni_knowledge::KnowledgeBase::init(&dir, "Import").expect("library");
+    let library_id = kb.config.library_id.clone().expect("library id");
+    let repo = work.join("history").join(&library_id);
+    let original = fixture_text(&library_id);
+    let index = "---\nokf_version: \"0.2\"\n---\n# Fixture navigation\n";
+    let log = "# Fixture update log\n";
+    let account = edit_account();
+    publish_changes(
+        account,
+        &dir,
+        &repo,
+        &library_id,
+        "import-init",
+        true,
+        &[
+            ("pages/one.md", original.as_str()),
+            ("pages/index.md", index),
+            ("pages/log.md", log),
+        ],
+    );
+    let first_dir = work.join("first");
+    let second_dir = work.join("second");
+    fs::create_dir(&first_dir).expect("first source dir");
+    fs::create_dir(&second_dir).expect("second source dir");
+    let first_bytes = b"imported bytes\x00with binary\xff\n".to_vec();
+    let replacement_bytes = b"replacement bytes must not win\n".to_vec();
+    let first_source = first_dir.join("alpha-import.bin");
+    let second_source = second_dir.join("alpha-import.bin");
+    fs::write(&first_source, &first_bytes).expect("first source");
+    fs::write(&second_source, &replacement_bytes).expect("second source");
+    fs::write(
+        work.join("reader.js"),
+        include_str!("../../reader/dist/editor.js"),
+    )
+    .expect("editor");
+    fs::write(
+        work.join("reader.css"),
+        include_str!("../../reader/dist/reader.css"),
+    )
+    .expect("css");
+
+    let page = omni_shell_page::document();
+    let stub = "<head><script>window.__posts=[];window.nsh={postMessage:function(data){window.__posts.push(String(data));}};</script>";
+    let page = page.replacen("<head>", stub, 1);
+    let html = work.join("import.html");
+    fs::write(&html, page).expect("html");
+    let profile = work.join("profile-import");
+    fs::create_dir_all(&profile).expect("profile");
+    let chromium = env::var("CHROMIUM").unwrap_or_else(|_| chromium_bin());
+    let user_data = format!("--user-data-dir={}", profile.display());
+    let mut browser = Command::new(&chromium)
+        .args([
+            "--headless=new",
+            "--disable-gpu",
+            "--no-sandbox",
+            "--window-size=1100,800",
+            "--remote-debugging-port=0",
+            "--remote-allow-origins=*",
+            user_data.as_str(),
+            "about:blank",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap_or_else(|error| {
+            eprintln!("chromium failed to start: {error}");
+            std::process::exit(2);
+        });
+    let port_file = profile.join("DevToolsActivePort");
+    let started = Instant::now();
+    while !port_file.exists() {
+        if started.elapsed() > Duration::from_secs(30) {
+            let _ = browser.kill();
+            let _ = browser.wait();
+            eprintln!("chromium did not open a debugging port");
+            std::process::exit(2);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let node = env::var("NODE").unwrap_or_else(|_| "node".into());
+    let driver = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("drive.mjs");
+    let mut drive = Command::new(node)
+        .arg(driver)
+        .arg(&port_file)
+        .arg(html_url(&html))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("node");
+    let mut input = drive.stdin.take().expect("stdin");
+    let output = drive.stdout.take().expect("stdout");
+    let mut lines = BufReader::new(output).lines();
+    let mut snap = read_snap(&mut lines);
+    let mut seen = 0usize;
+    let deadline = Instant::now();
+    let library = ui_bridge::open(&dir).expect("open");
+    let mut phase = 0u8;
+    loop {
+        if deadline.elapsed() > Duration::from_secs(60) {
+            let _ = browser.kill();
+            let _ = browser.wait();
+            eprintln!("import harness timed out at phase {phase}\n{snap:?}");
+            std::process::exit(1);
+        }
+        while seen < snap.posts.len() {
+            let post = snap.posts[seen].clone();
+            seen += 1;
+            if let Some(reply) = reply_for(&library, &post) {
+                writeln!(input, "{}", serde_json::json!({"deliver": reply})).expect("deliver");
+                snap = read_snap(&mut lines);
+            }
+        }
+        let reader = snap.shown.reader.as_str();
+        if phase == 5 && reader.contains("Could not import that file.") {
+            let imported = fs::read(dir.join("raw/alpha-import.bin")).unwrap_or_default();
+            let second = fs::read(&second_source).unwrap_or_default();
+            if imported != first_bytes || second != replacement_bytes {
+                eprintln!("import collision changed an original");
+                std::process::exit(1);
+            }
+            println!("chromium harness kept the existing original on a name collision");
+            break;
+        }
+        let advance = match phase {
+            0 if reader.contains("pages")
+                && reader.contains("raw")
+                && !reader.contains("one.md") =>
+            {
+                writeln!(input, "{}", serde_json::json!({"click": "pages"})).expect("pages");
+                true
+            }
+            1 if reader.contains("one.md") && reader.contains("Import file") => {
+                println!("chromium harness showed Import in the editor");
+                writeln!(
+                    input,
+                    "{}",
+                    serde_json::json!({"setFile": {"selector": "input[aria-label=\"Import file\"]", "path": first_source}})
+                )
+                .expect("first import");
+                true
+            }
+            2 if reader.contains("alpha-import.bin") && !reader.contains("one.md") => {
+                println!("chromium harness opened the real raw parent after import");
+                writeln!(input, "{}", serde_json::json!({"click": "Back"})).expect("back");
+                true
+            }
+            3 if reader.contains("pages")
+                && reader.contains("raw")
+                && !reader.contains("alpha-import.bin") =>
+            {
+                writeln!(input, "{}", serde_json::json!({"click": "raw"})).expect("raw");
+                true
+            }
+            4 if reader.contains("alpha-import.bin") && !reader.contains("one.md") => {
+                let imported = fs::read(dir.join("raw/alpha-import.bin")).unwrap_or_default();
+                if imported != first_bytes {
+                    eprintln!("imported bytes differ");
+                    std::process::exit(1);
+                }
+                println!("chromium harness preserved the imported bytes");
+                println!("chromium harness reopened the real raw parent");
+                writeln!(
+                    input,
+                    "{}",
+                    serde_json::json!({"setFile": {"selector": "input[aria-label=\"Import file\"]", "path": second_source}})
+                )
+                .expect("collision import");
+                true
+            }
+            _ => false,
+        };
+        if advance {
+            phase += 1;
+            snap = read_snap(&mut lines);
+            continue;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        writeln!(input, "{}", serde_json::json!({"snap": true})).expect("snap");
+        snap = read_snap(&mut lines);
+    }
+    writeln!(input, "{}", serde_json::json!({"exit": true})).expect("exit");
+    let _ = drive.wait();
+    let _ = browser.kill();
+    let _ = browser.wait();
+    let _ = fs::remove_dir_all(&work);
+}
+
 fn hex_sha(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     format!("{:x}", Sha256::digest(bytes))
@@ -819,7 +1098,9 @@ fn render_click_controlled(
     let mut lines = BufReader::new(output).lines();
     let mut snap = read_snap(&mut lines);
     let mut seen = 0usize;
-    let mut clicked = false;
+    let mut opening = Some(OpenPath::new(target));
+    let mut opened = false;
+    let mut before_open = true;
     let deadline = Instant::now();
     loop {
         if deadline.elapsed() > Duration::from_secs(40) {
@@ -836,12 +1117,29 @@ fn render_click_controlled(
                 snap = read_snap(&mut lines);
             }
         }
-        if !clicked && snap.shown.reader.contains(target) {
-            before_click();
-            writeln!(input, "{}", serde_json::json!({"click": target})).expect("click");
-            snap = read_snap(&mut lines);
-            clicked = true;
-        } else if clicked
+        if let Some(open) = opening.as_mut() {
+            if before_open {
+                before_click();
+                before_open = false;
+            }
+            match open.step(&mut input, &snap.shown.reader) {
+                OpenStep::Command => {
+                    snap = read_snap(&mut lines);
+                    continue;
+                }
+                OpenStep::Waiting => {
+                    std::thread::sleep(Duration::from_millis(50));
+                    writeln!(input, "{}", serde_json::json!({"snap": true})).expect("snap");
+                    snap = read_snap(&mut lines);
+                    continue;
+                }
+                OpenStep::Done => {
+                    opening = None;
+                    opened = true;
+                }
+            }
+        }
+        if opened
             && body_marker.is_none_or(|marker| snap.shown.reader.contains(marker))
             && snap.shown.history.contains(history_marker)
         {
@@ -1501,6 +1799,7 @@ fn edit_at_width(
     let mut snap = read_snap(&mut lines);
     let mut seen = 0usize;
     let mut stale = false;
+    let mut opening: Option<OpenPath> = None;
     let deadline = Instant::now();
     let saved = format!("{}!", world.original);
     let losing = format!("{saved}?");
@@ -1524,8 +1823,23 @@ fn edit_at_width(
                 snap = read_snap(&mut lines);
             }
         }
+        if let Some(open) = opening.as_mut() {
+            match open.step(&mut input, &snap.shown.reader) {
+                OpenStep::Command => {
+                    snap = read_snap(&mut lines);
+                    continue;
+                }
+                OpenStep::Waiting => {
+                    std::thread::sleep(Duration::from_millis(50));
+                    writeln!(input, "{}", serde_json::json!({"snap": true})).expect("snap");
+                    snap = read_snap(&mut lines);
+                    continue;
+                }
+                OpenStep::Done => opening = None,
+            }
+        }
         let reader = snap.shown.reader.as_str();
-        let command_phase = matches!(phase, 0 | 2 | 4 | 6 | 8 | 10 | 12 | 14 | 16 | 18 | 20);
+        let command_phase = matches!(phase, 0 | 6 | 8 | 10 | 16 | 18 | 20);
         let advance = match phase {
             0 => {
                 writeln!(
@@ -1536,14 +1850,19 @@ fn edit_at_width(
                 .expect("viewport");
                 true
             }
-            1 => reader.contains("pages/one.md") && reader.contains("raw/note.md"),
+            1 => {
+                reader.contains("pages")
+                    && reader.contains("raw")
+                    && !reader.contains("one.md")
+                    && !reader.contains("note.md")
+            }
             2 => {
-                writeln!(input, "{}", serde_json::json!({"click": "raw/note.md"})).expect("click");
+                opening = Some(OpenPath::new("raw/note.md"));
                 true
             }
             3 => reader.contains("raw original line") && !reader.contains("Edit"),
             4 => {
-                writeln!(input, "{}", serde_json::json!({"click": "pages/one.md"})).expect("click");
+                opening = Some(OpenPath::new("pages/one.md"));
                 true
             }
             5 => {
@@ -1551,7 +1870,7 @@ fn edit_at_width(
                     && reader.contains("second line")
                     && reader.contains("x-kept: yes")
                     && reader.contains("Edit")
-                    && !reader.contains("Import file")
+                    && reader.contains("Import file")
             }
             6 => {
                 writeln!(input, "{}", serde_json::json!({"click": "Edit"})).expect("click");
@@ -1581,13 +1900,12 @@ fn edit_at_width(
                 }
                 println!("chromium harness showed the fixture edit at {width}");
                 println!("chromium harness showed the ui-edit commit in history at {width}");
-                writeln!(input, "{}", serde_json::json!({"click": "raw/note.md"})).expect("leave");
+                opening = Some(OpenPath::new("raw/note.md"));
                 true
             }
             13 => reader.contains("raw original line") && !reader.contains("second line\n!"),
             14 => {
-                writeln!(input, "{}", serde_json::json!({"click": "pages/one.md"}))
-                    .expect("reopen");
+                opening = Some(OpenPath::new("pages/one.md"));
                 true
             }
             15 => reader.contains("second line\n!") && reader.contains("x-kept: yes"),
@@ -2611,6 +2929,7 @@ fn prove_line_endings(
     let mut seen = 0usize;
     let deadline = Instant::now();
     let mut page_index = 0usize;
+    let mut opening: Option<OpenPath> = None;
     let mut phase = 0u8;
     let mut failed = false;
     let mut page_ok = true;
@@ -2641,7 +2960,22 @@ fn prove_line_endings(
         let typed = edited_view(case.op, &view);
         let expected = case.expected.as_bytes();
         let saved_path = world.home.join(case.path);
-        let command_phase = matches!(phase, 0 | 2 | 4 | 6 | 8);
+        if let Some(open) = opening.as_mut() {
+            match open.step(&mut input, &snap.shown.reader) {
+                OpenStep::Command => {
+                    snap = read_snap(&mut lines);
+                    continue;
+                }
+                OpenStep::Waiting => {
+                    std::thread::sleep(Duration::from_millis(50));
+                    writeln!(input, "{}", serde_json::json!({"snap": true})).expect("snap");
+                    snap = read_snap(&mut lines);
+                    continue;
+                }
+                OpenStep::Done => opening = None,
+            }
+        }
+        let command_phase = matches!(phase, 0 | 4 | 6 | 8);
         let advance = match phase {
             0 => {
                 writeln!(
@@ -2652,9 +2986,9 @@ fn prove_line_endings(
                 .expect("viewport");
                 true
             }
-            1 => snap.shown.reader.contains(case.path),
+            1 => true,
             2 => {
-                writeln!(input, "{}", serde_json::json!({"click": case.path})).expect("click");
+                opening = Some(OpenPath::new(case.path));
                 true
             }
             3 => {

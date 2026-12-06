@@ -119,7 +119,7 @@ const DOCUMENT: &str = r#"<!DOCTYPE html>
 {{host_style}}
 <link rel="stylesheet" href="{{asset_base}}reader.css">
 </head>
-<body><meta name="omni-reader-pin" content="127eff70e5a3c937c77fc5034098febe3491ec48 ce9a5e1f993bfe800326285b634db116f5ae0f826fbc025c8fd2417b3928c89b cb9e61b6007bb778665bffbf7151a7cce0a5ae7faf31286deb0bb68cd060d124">
+<body><meta name="omni-reader-pin" content="127eff70e5a3c937c77fc5034098febe3491ec48 ce9a5e1f993bfe800326285b634db116f5ae0f826fbc025c8fd2417b3928c89b 4599fd3982cfd6e905e8011889889f194dc3791ebab37f19c6f7b7deaa643474">
 <div role="toolbar" aria-label="Library"><button id="omni-switch-library" type="button">Switch library</button></div>
 <p id="omni-shell-ready">Omni Knowledge</p>
 <div id="knowledge-ui"></div>

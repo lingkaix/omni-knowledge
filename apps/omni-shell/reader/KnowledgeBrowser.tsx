@@ -335,7 +335,17 @@ export function KnowledgeBrowser({
     try {
       const node = await client.importFile(folderId, file);
       if (generation !== rootGeneration.current) return;
-      setRows((current) => [{ node }, ...current]);
+      const destination = node.parentId ?? null;
+      setSelected(null);
+      setEditing(false);
+      setSearchQuery(null);
+      setFolderId(destination);
+      if (destination === folderId) {
+        const page = await client.list(destination);
+        if (generation !== rootGeneration.current) return;
+        setRows(page.nodes.map((item) => ({ node: item })));
+        setNextCursor(page.nextCursor);
+      }
       setStatus(null);
     } catch {
       if (generation === rootGeneration.current) setStatus('Could not import that file.');
@@ -378,7 +388,9 @@ export function KnowledgeBrowser({
               aria-label="Import file"
               type="file"
               onChange={(event) => {
-                const file = event.currentTarget.files?.[0];
+                const input = event.currentTarget;
+                const file = input.files?.[0];
+                input.value = '';
                 if (file) void importChosen(file);
               }}
             />

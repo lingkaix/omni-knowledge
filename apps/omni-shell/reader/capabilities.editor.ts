@@ -1,3 +1,3 @@
-/** Editor build. Import stays off. Edit is offered only for an accepted revision. */
-export const allowImport = false;
+/** Editor build. Import is offered here only; Edit is offered only for an accepted revision. */
+export const allowImport = true;
 export const allowEdit = true;

@@ -31,6 +31,7 @@ socket.addEventListener("message", (event) => {
 await new Promise((resolve) => socket.addEventListener("open", resolve));
 await send("Page.enable");
 await send("Runtime.enable");
+await send("DOM.enable");
 await send("Page.navigate", { url });
 
 async function evaluate(expression) {
@@ -135,6 +136,18 @@ async function typeInto(selector, text, enter) {
   }
 }
 
+async function clickText(text) {
+  const wanted = JSON.stringify(text);
+  const clicked = await evaluate(`(() => {
+    const buttons = [...document.querySelectorAll('#knowledge-ui button')];
+    const button = buttons.find((item) => item.textContent.trim() === ${wanted});
+    if (!button) return false;
+    button.click();
+    return true;
+  })()`);
+  if (!clicked) throw new Error(`click ${text}`);
+}
+
 process.stdin.setEncoding("utf8");
 let buffer = "";
 for await (const chunk of process.stdin) {
@@ -164,15 +177,13 @@ for await (const chunk of process.stdin) {
     } else if (command.key) {
       await typeInto(command.key.selector, command.key.text, Boolean(command.key.enter));
     } else if (command.click) {
-      const wanted = JSON.stringify(command.click);
-      const clicked = await evaluate(`(() => {
-        const buttons = [...document.querySelectorAll('#knowledge-ui button')];
-        const button = buttons.find((item) => item.textContent.trim() === ${wanted});
-        if (!button) return false;
-        button.click();
-        return true;
+      await clickText(command.click);
+    } else if (command.reset) {
+      await evaluate(`(() => {
+        const backs = [...document.querySelectorAll('#knowledge-ui button')].filter((item) => item.textContent.trim() === 'Back');
+        for (const button of backs) button.click();
+        return backs.length;
       })()`);
-      if (!clicked) throw new Error(`click ${command.click}`);
     } else if (command.viewport) {
       await send("Emulation.setDeviceMetricsOverride", {
         width: command.viewport.width,
@@ -315,6 +326,17 @@ for await (const chunk of process.stdin) {
         return true;
       })()`);
       if (!clicked) throw new Error(`press ${command.press}`);
+    } else if (command.setFile) {
+      const documentNode = await send("DOM.getDocument", { depth: 1 });
+      const selected = await send("DOM.querySelector", {
+        nodeId: documentNode.root.nodeId,
+        selector: command.setFile.selector,
+      });
+      if (!selected.nodeId) throw new Error(`file input ${command.setFile.selector}`);
+      await send("DOM.setFileInputFiles", {
+        nodeId: selected.nodeId,
+        files: [command.setFile.path],
+      });
     } else if (command.exit) {
       socket.close();
       process.exit(0);

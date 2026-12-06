@@ -76,6 +76,51 @@ pub fn browse_outside(
     Ok(found)
 }
 
+/// List only the direct children of `path` through the same native browse owner.
+pub fn browse_direct(
+    root: &Path,
+    path: &str,
+    cursor: Option<&str>,
+    limit: u32,
+) -> Result<Vec<Entry>, Error> {
+    if cursor.is_some() {
+        return Err(Error::UnsupportedCursor);
+    }
+    if limit == 0 {
+        return Err(Error::Invalid);
+    }
+    let opened = open(root)?;
+    let page = call(
+        &opened.service,
+        &opened.session,
+        serde_json::json!({
+            "op": "browse",
+            "library_id": opened.service.library_id().as_str(),
+            "mount_id": null,
+            "path": path,
+            "cursor": null,
+            "limit": limit
+        }),
+    )?;
+    let entries = page
+        .get("entries")
+        .and_then(|item| item.as_array())
+        .ok_or(Error::Invalid)?;
+    let mut found = Vec::new();
+    for entry in entries {
+        let child = entry
+            .get("path")
+            .and_then(|item| item.as_str())
+            .ok_or(Error::Invalid)?;
+        found.push(Entry {
+            path: child.to_owned(),
+            directory: entry.get("kind").and_then(|item| item.as_str()) == Some("directory"),
+        });
+    }
+    found.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(found)
+}
+
 /// Read one range of a file the owner lists. Governed paths are refused by the caller first.
 pub fn read_range(root: &Path, path: &str, offset: u64, length: u64) -> Result<Range, Error> {
     if length == 0 || path.is_empty() {

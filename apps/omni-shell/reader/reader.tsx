@@ -1,7 +1,7 @@
 import { createRoot } from "react-dom/client";
 import { useEffect, useState } from "react";
 import { KnowledgeBrowser } from "./KnowledgeBrowser";
-import { allowEdit } from "./capabilities";
+import { allowEdit, allowImport } from "./capabilities";
 import type {
   KnowledgeClient,
   KnowledgeNode,
@@ -129,12 +129,22 @@ function call(message: Record<string, unknown>): Promise<Record<string, unknown>
   });
 }
 
-function node(path: string): KnowledgeNode {
+function parent(path: string): string | null {
+  const at = path.lastIndexOf("/");
+  return at < 0 ? null : path.slice(0, at);
+}
+
+function title(path: string): string {
+  const at = path.lastIndexOf("/");
+  return at < 0 ? path : path.slice(at + 1);
+}
+
+function node(path: string, kind: KnowledgeNode["kind"] = "file"): KnowledgeNode {
   return {
     id: path,
-    parentId: null,
-    title: path,
-    kind: "file",
+    parentId: parent(path),
+    title: title(path),
+    kind,
     mediaType: path.endsWith(".md") ? "text/markdown" : "text/plain",
     updatedAt: null,
   };
@@ -146,6 +156,7 @@ function listed(
   history: boolean,
 ): boolean {
   if (typeof entry.path !== "string" || typeof entry.kind !== "string") return false;
+  if (entry.kind === "directory") return true;
   if (entry.kind === "governed") return history;
   if (entry.kind !== "original" && entry.kind !== "ungoverned") return false;
   return entry.path !== textRoot && !entry.path.startsWith(`${textRoot}/`);
@@ -230,8 +241,8 @@ function pageFacts(value: unknown): KnowledgePageFacts {
 }
 
 const client: KnowledgeClient = {
-  async list() {
-    const reply = await call({ op: "browse", path: "", limit: 1000 });
+  async list(parentId: string | null) {
+    const reply = await call({ op: "browse", path: parentId ?? "", limit: 1000 });
     const textRoot = typeof reply.text_root === "string" ? reply.text_root : "pages";
     const history = reply.history === true;
     const entries = Array.isArray(reply.entries) ? reply.entries : [];
@@ -240,7 +251,13 @@ const client: KnowledgeClient = {
         .filter((entry) =>
           listed(entry as { path?: unknown; kind?: unknown }, textRoot, history),
         )
-        .map((entry) => node((entry as { path: string }).path)),
+        .map((entry) => {
+          const item = entry as { path: string; kind: string };
+          return node(
+            item.path,
+            item.kind === "directory" ? "folder" : item.kind === "governed" ? "page" : "file",
+          );
+        }),
       nextCursor: null,
     };
   },
@@ -291,8 +308,10 @@ const client: KnowledgeClient = {
         .filter((hit) => typeof (hit as { path?: unknown }).path === "string")
         .map((hit) => {
           const item = hit as { path: string; text?: unknown };
+          const result = node(item.path);
+          result.title = item.path;
           return {
-            node: node(item.path),
+            node: result,
             snippet: typeof item.text === "string" ? item.text : "",
           };
         }),
@@ -313,8 +332,16 @@ const client: KnowledgeClient = {
     if (typeof reply.version !== "string") throw new Error("invalid");
     return { version: reply.version };
   },
-  async importFile() {
-    throw new Error("hidden");
+  async importFile(_parentId: string | null, file: Blob) {
+    if (!allowImport) throw new Error("hidden");
+    const named = file as Blob & { name?: unknown };
+    const name = typeof named.name === "string" ? named.name : "imported-file";
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    let encoded = "";
+    for (const byte of bytes) encoded += byte.toString(16).padStart(2, "0");
+    const reply = await call({ op: "import", name, bytes_hex: encoded });
+    if (typeof reply.path !== "string") throw new Error("invalid");
+    return node(reply.path);
   },
 };
 

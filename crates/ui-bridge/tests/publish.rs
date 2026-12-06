@@ -850,15 +850,25 @@ fn accepted_page_ignores_later_home_bytes() {
         assert!(
             entries
                 .iter()
-                .any(|entry| entry["path"] == PAGE_PATH && entry["kind"] == "governed"),
+                .any(|entry| entry["path"] == "pages" && entry["kind"] == "directory"),
             "{listed}"
         );
         assert!(
-            entries
-                .iter()
-                .all(|entry| entry["path"] != "pages/only-home.md"
-                    && entry["path"] != "pages/inactive.md"),
+            entries.iter().all(|entry| entry["path"] != PAGE_PATH
+                && entry["path"] != "pages/only-home.md"
+                && entry["path"] != "pages/inactive.md"
+                && entry["path"] != "journal"),
             "{listed}"
+        );
+        let notebook = answer(
+            &bridge,
+            &json!({"op":"browse","path":"pages/notebook","limit":1000}),
+        );
+        assert!(
+            notebook["entries"].as_array().is_some_and(|entries| entries
+                .iter()
+                .any(|entry| entry["path"] == PAGE_PATH && entry["kind"] == "governed")),
+            "{notebook}"
         );
         let inactive_read = answer(&bridge, &json!({"op":"read","path":"pages/inactive.md"}));
         assert_eq!(inactive_read["code"], "not_landed", "{inactive_read}");
