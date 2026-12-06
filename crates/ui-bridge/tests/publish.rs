@@ -283,6 +283,14 @@ impl Fixture {
     }
 }
 
+/// Exclude one published page through the real manifest exposure boundary.
+fn exclude_page(home: &Path, path: &str) {
+    let marker = home.join("omni-knowledge.json");
+    let mut value: Value = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+    value["exposure"]["excluded_paths"] = json!([path]);
+    fs::write(&marker, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+}
+
 /// Exercise public Storage with the same selected writer lane as the bridge.
 fn open_store(home: &Path, library: &str) -> Store<SelectedFixture> {
     Store::open(
@@ -1010,6 +1018,88 @@ fn governed_browse_ignores_unpublished_working_paths_and_budget() {
             );
         },
     );
+}
+
+/// The selected accepted page returns the ui-edit publishing commit with only id, time, and paths.
+#[test]
+fn history_returns_the_redacted_ui_edit_commit() {
+    isolated("history_returns_the_redacted_ui_edit_commit", |fixture| {
+        let mut bridge = fixture.bridge();
+        let body = format!("{} ui-edit history", fixture.base_text);
+        let message = fixture.message(PAGE, &fixture.base, &body);
+        approve(&mut bridge, &message);
+        let published = saved(&answer(&bridge, &message), true);
+        let reply = answer(&bridge, &json!({"op":"history","path":PAGE_PATH}));
+        assert_eq!(reply["op"], "history", "{reply}");
+        assert_eq!(reply["status"], "ok", "{reply}");
+        let entries = reply["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 2, "{reply}");
+        let entry = &entries[0];
+        assert_eq!(entry["commit"], published.as_str(), "{reply}");
+        assert_eq!(entries[1]["commit"], fixture.base.as_str(), "{reply}");
+        assert!(entry["time"].as_i64().unwrap() > 0, "{reply}");
+        assert!(
+            entry["paths"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|path| path == PAGE_PATH),
+            "{reply}"
+        );
+        let encoded = reply.to_string();
+        assert!(!encoded.contains("author"), "{encoded}");
+        assert!(!encoded.contains("committer"), "{encoded}");
+        assert!(!encoded.contains("UI publish fixture"), "{encoded}");
+        assert!(!encoded.contains("fixture@example.invalid"), "{encoded}");
+    });
+}
+
+/// A library without accepted history reports the fixed absent outcome, not a generic failure.
+#[test]
+fn history_without_governance_is_absent() {
+    isolated("history_without_governance_is_absent", |fixture| {
+        let ungoverned = fixture.home.with_file_name("ungoverned-history-control");
+        omni_knowledge::KnowledgeBase::init(&ungoverned, "Ungoverned history control").unwrap();
+        fs::write(
+            ungoverned.join("raw/plain.md"),
+            "plain
+",
+        )
+        .unwrap();
+        for path in ["raw/plain.md", PAGE_PATH] {
+            let reply = answer(
+                &ui_bridge::open(&ungoverned).unwrap(),
+                &json!({"op":"history","path":path}),
+            );
+            assert_eq!(reply["status"], "absent", "{path}: {reply}");
+            assert_eq!(reply["entries"], json!([]), "{reply}");
+        }
+    });
+}
+
+/// A current exposure exclusion stays typed as denied rather than failed or absent.
+#[test]
+fn history_exclusion_is_denied() {
+    isolated("history_exclusion_is_denied", |fixture| {
+        exclude_page(&fixture.home, PAGE_PATH);
+        let reply = answer(&fixture.bridge(), &json!({"op":"history","path":PAGE_PATH}));
+        assert_eq!(reply["status"], "denied", "{reply}");
+        assert_eq!(reply["entries"], json!([]), "{reply}");
+    });
+}
+
+/// A corrupt readable repository is a failed read, distinct from both absence and denial.
+#[test]
+fn corrupt_history_is_failed() {
+    isolated("corrupt_history_is_failed", |fixture| {
+        let objects = fixture.repo.join("objects");
+        let held = fixture.repo.join("objects-held");
+        fs::rename(&objects, &held).unwrap();
+        let reply = answer(&fixture.bridge(), &json!({"op":"history","path":PAGE_PATH}));
+        fs::rename(&held, &objects).unwrap();
+        assert_eq!(reply["status"], "failed", "{reply}");
+        assert_eq!(reply["entries"], json!([]), "{reply}");
+    });
 }
 
 /// Unopenable History must fail with the same offline status on each governed bridge operation.

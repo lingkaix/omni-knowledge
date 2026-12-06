@@ -1,7 +1,7 @@
 //! Rank admitted published pages through the native lexical kernel.
 use super::source::refused_error;
 use super::*;
-use crate::publication::{LocalHistory, LocalHistoryPolicy};
+use crate::publication::{AcceptedHistoryError, LocalCommitPage, LocalHistory, LocalHistoryPolicy};
 use knowledge_core::{
     admission::Account,
     backend::{Budget, EntryKind, Enumeration, EnumerationStop, MountBackend},
@@ -709,6 +709,88 @@ pub(crate) fn editable_body(
         .into_iter()
         .find(|(candidate, _)| candidate == path.as_str())
         .map(|(_, row)| row.content))
+}
+
+/// Map an owning read failure to the shell's three-way absence/permission/failure contract.
+/// Git diagnostics and identity-bearing text remain inside the original error chain.
+fn accepted_history_error(error: anyhow::Error) -> AcceptedHistoryError {
+    if error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<knowledge_history::Error>(),
+            Some(knowledge_history::Error::Denied)
+        ) || cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied)
+    }) {
+        return AcceptedHistoryError::Denied;
+    }
+    match NativeTupleQuery::failure_code(&error) {
+        wire::ErrorCode::NotFound => AcceptedHistoryError::Absent,
+        wire::ErrorCode::NotExposed | wire::ErrorCode::Excluded | wire::ErrorCode::Denied => {
+            AcceptedHistoryError::Denied
+        }
+        _ => AcceptedHistoryError::Failed,
+    }
+}
+
+/// Map a native authority refusal without turning an internal fault into permission evidence.
+fn accepted_history_permission(code: wire::ErrorCode) -> AcceptedHistoryError {
+    match code {
+        wire::ErrorCode::NotExposed | wire::ErrorCode::Excluded | wire::ErrorCode::Denied => {
+            AcceptedHistoryError::Denied
+        }
+        wire::ErrorCode::NotFound => AcceptedHistoryError::Absent,
+        _ => AcceptedHistoryError::Failed,
+    }
+}
+
+/// Read redacted accepted commits affecting one published path under the current native permit.
+/// The History owner remains the only commit reader; this function supplies its existing
+/// selected-library admission, bounded claim, and current path permission.
+pub(crate) fn accepted_history(
+    kb: &KnowledgeBase,
+    permit: &Permit,
+    library: &wire::Id,
+    path: &str,
+) -> std::result::Result<LocalCommitPage, AcceptedHistoryError> {
+    let relative = wire::RelativePath::new(path).map_err(|_| AcceptedHistoryError::Invalid)?;
+    permit
+        .check_library(library)
+        .and_then(|()| permit.check_path(library, &relative))
+        .map_err(accepted_history_permission)?;
+    let mut job = PublishedJob::submit(
+        library,
+        format!("accepted-history\0{path}").as_bytes(),
+        Budget {
+            max_files: MAX_OBJECTS,
+            max_bytes: MAX_INPUT,
+            max_millis: 120_000,
+            max_memory_bytes: 256 * MIB,
+        },
+        0,
+    )
+    .map_err(accepted_history_error)?;
+    let scope = job.scope();
+    let history = match LocalHistory::open(kb, &job.claim) {
+        Ok(Some(history)) => history,
+        Ok(None) => return Err(AcceptedHistoryError::Absent),
+        Err(error) => return Err(accepted_history_error(error)),
+    };
+    history
+        .check_published_path(path, &scope)
+        .map_err(accepted_history_error)?;
+    let mut page = history
+        .accepted_commits(None, MAX_OBJECTS as usize, &scope)
+        .map_err(accepted_history_error)?;
+    page.entries
+        .retain(|entry| entry.affected_paths.iter().any(|affected| affected == path));
+    job.check().map_err(accepted_history_error)?;
+    permit.check().map_err(accepted_history_permission)?;
+    history
+        .check_published_path(path, &scope)
+        .map_err(accepted_history_error)?;
+    job.completed = true;
+    Ok(page)
 }
 
 /// The standalone notebook CLI operations, available only through native library selection.

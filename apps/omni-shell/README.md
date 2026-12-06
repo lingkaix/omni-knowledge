@@ -24,3 +24,8 @@ The writer preserves the exact front matter and applies changed bytes through th
 The reply reports the accepted `version`, its `content_digest` and whether it `changed`.
 A stale save returns `kind: "version-conflict"`, `currentVersion` and the unchanged draft.
 The reader build keeps Edit hidden. A WebView message cannot issue native approval.
+
+Selecting a row also sends the read-only `history` page message for that path.
+For an accepted page, the reply rows contain only `commit`, Unix `time`, and affected `paths` from the existing History owner.
+The fixed outcomes `absent`, `denied`, and `failed` stay distinct on the bridge and in the History panel.
+Author and committer names and emails never enter the bridge payload or the panel.

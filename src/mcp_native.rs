@@ -149,6 +149,30 @@ impl NativeQueryHost {
         })
     }
 
+    /// Read redacted accepted history for one governed page through the existing native owners.
+    pub fn read_accepted_history(
+        kb: KnowledgeBase,
+        path: &str,
+    ) -> std::result::Result<
+        crate::publication::LocalCommitPage,
+        crate::publication::AcceptedHistoryError,
+    > {
+        Self::with_notebook_scope(kb, |kb, permit, library| {
+            Ok(governed_query::accepted_history(kb, permit, library, path))
+        })
+        .map_err(|error| {
+            if error.chain().any(|cause| {
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied)
+            }) {
+                crate::publication::AcceptedHistoryError::Denied
+            } else {
+                crate::publication::AcceptedHistoryError::Failed
+            }
+        })?
+    }
+
     /// Hold the selected notebook's native read permit throughout a foreground operation.
     pub(crate) fn with_notebook_scope<T>(
         kb: KnowledgeBase,

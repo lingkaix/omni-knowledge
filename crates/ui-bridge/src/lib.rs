@@ -293,6 +293,13 @@ pub fn answer(library: &Library, message: &str) -> Option<String> {
                 Err(error) => error_json(&error, path),
             })
         }
+        "history" => {
+            let path = value
+                .get("path")
+                .and_then(|item| item.as_str())
+                .unwrap_or("");
+            Some(history_json(library, path))
+        }
         "search" => {
             let query = value
                 .get("query")
@@ -354,6 +361,61 @@ fn kind_name(kind: &NodeKind) -> &'static str {
         NodeKind::Reserved => "reserved",
         NodeKind::Ungoverned => "ungoverned",
         NodeKind::Directory => "directory",
+    }
+}
+
+/// Answer a read-only history request with a fixed typed outcome.
+/// The projection contains commit identity, Unix time, and affected paths only. Author and
+/// committer name/email strings never enter this bridge payload.
+fn history_json(library: &Library, path: &str) -> String {
+    let base = |status: &str, entries: Vec<serde_json::Value>| {
+        serde_json::json!({
+            "op": "history",
+            "path": path,
+            "status": status,
+            "entries": entries,
+        })
+        .to_string()
+    };
+    if relative(path).is_err() {
+        return base("invalid", Vec::new());
+    }
+    let Some(kb) = (match governed_library(library) {
+        Ok(found) => found,
+        Err(_) => return base("failed", Vec::new()),
+    }) else {
+        return base("absent", Vec::new());
+    };
+    if classify(&library.text_root, path) != NodeKind::Governed {
+        return base("absent", Vec::new());
+    }
+    match omni_knowledge::mcp_native::NativeQueryHost::read_accepted_history(kb, path) {
+        Ok(page) if !page.entries.is_empty() => base(
+            "ok",
+            page.entries
+                .iter()
+                .map(|entry| {
+                    serde_json::json!({
+                        "commit": entry.commit_id,
+                        "time": entry.committed_at_seconds,
+                        "paths": entry.affected_paths,
+                    })
+                })
+                .collect(),
+        ),
+        Ok(_) => base("absent", Vec::new()),
+        Err(omni_knowledge::publication::AcceptedHistoryError::Absent) => {
+            base("absent", Vec::new())
+        }
+        Err(omni_knowledge::publication::AcceptedHistoryError::Denied) => {
+            base("denied", Vec::new())
+        }
+        Err(omni_knowledge::publication::AcceptedHistoryError::Failed) => {
+            base("failed", Vec::new())
+        }
+        Err(omni_knowledge::publication::AcceptedHistoryError::Invalid) => {
+            base("invalid", Vec::new())
+        }
     }
 }
 

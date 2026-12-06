@@ -123,10 +123,68 @@ const DOCUMENT: &str = r#"<!DOCTYPE html>
 <div role="toolbar" aria-label="Library"><button id="omni-switch-library" type="button">Switch library</button></div>
 <p id="omni-shell-ready">Omni Knowledge</p>
 <div id="knowledge-ui"></div>
+<aside id="omni-history" aria-labelledby="omni-history-heading">
+<h2 id="omni-history-heading">History</h2>
+<p id="omni-history-status" aria-live="polite">Select a page.</p>
+<ol id="omni-history-list"></ol>
+</aside>
 <script>
 window.__pending = {};
 window.__formSeq = 0;
 window.omniAwait = function (id, done) { window.__pending[id] = done; };
+window.__historySeq = 0;
+window.__historyRequest = null;
+window.__historyPath = null;
+function omniHistoryStatus(text) {
+  var status = document.getElementById('omni-history-status');
+  var list = document.getElementById('omni-history-list');
+  if (status) status.textContent = text;
+  if (list) while (list.firstChild) list.removeChild(list.firstChild);
+}
+function omniHistoryRender(value) {
+  if (value.id !== window.__historyRequest) return;
+  var status = document.getElementById('omni-history-status');
+  var list = document.getElementById('omni-history-list');
+  if (!status || !list) return;
+  while (list.firstChild) list.removeChild(list.firstChild);
+  if (value.status !== 'ok') {
+    var messages = {
+      absent: 'No accepted history is available for this path.',
+      denied: 'Reading history is denied.',
+      failed: 'Reading history failed.',
+      invalid: 'History is not available for this path.'
+    };
+    status.textContent = messages[value.status] || 'Reading history failed.';
+    return;
+  }
+  status.textContent = 'Accepted history';
+  (Array.isArray(value.entries) ? value.entries : []).forEach(function (entry) {
+    if (typeof entry.commit !== 'string' || typeof entry.time !== 'number' || !Array.isArray(entry.paths)) return;
+    var item = document.createElement('li');
+    var commit = document.createElement('code');
+    commit.textContent = entry.commit;
+    item.appendChild(commit);
+    item.appendChild(document.createTextNode(' '));
+    var time = document.createElement('time');
+    var date = new Date(entry.time * 1000);
+    var stamp = date.toISOString();
+    time.dateTime = stamp;
+    time.textContent = stamp;
+    item.appendChild(time);
+    item.appendChild(document.createTextNode(' ' + entry.paths.filter(function (path) { return typeof path === 'string'; }).join(', ')));
+    list.appendChild(item);
+  });
+}
+document.addEventListener('click', function (event) {
+  var target = event.target;
+  var control = target && target.closest ? target.closest('#knowledge-ui .knowledge-ui-title') : null;
+  if (!control) return;
+  window.__historySeq += 1;
+  window.__historyRequest = 'h' + window.__historySeq;
+  window.__historyPath = control.textContent.trim();
+  omniHistoryStatus('Loading history.');
+  if (window.nsh) window.nsh.postMessage(JSON.stringify({op:'history', id:window.__historyRequest, path:window.__historyPath}));
+});
 window.addEventListener('message', function (event) {
   if (typeof event.data !== 'string') return;
   var value = null;
@@ -135,6 +193,16 @@ window.addEventListener('message', function (event) {
     var done = window.__pending[value.id];
     delete window.__pending[value.id];
     done(event.data);
+    if (value.op === 'saveText' && typeof value.version === 'string' && window.__historyPath) {
+      window.__historySeq += 1;
+      window.__historyRequest = 'h' + window.__historySeq;
+      omniHistoryStatus('Loading history.');
+      if (window.nsh) window.nsh.postMessage(JSON.stringify({op:'history', id:window.__historyRequest, path:window.__historyPath}));
+    }
+    return;
+  }
+  if (value && value.op === 'history' && typeof value.id === 'string') {
+    omniHistoryRender(value);
     return;
   }
   if (value && value.id === window.__formId && event.data.indexOf('"op":"filter"') >= 0) {

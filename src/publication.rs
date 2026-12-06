@@ -65,6 +65,50 @@ pub struct LocalHistory {
     text_root: String,
 }
 
+/// Accepted commit metadata safe for a local reader shell. Human author and committer
+/// names and emails stay inside the History owner and are never part of this projection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalCommit {
+    /// Immutable commit identity.
+    pub commit_id: String,
+    /// Committer clock as Unix seconds. The display layer chooses its presentation.
+    pub committed_at_seconds: i64,
+    /// Selected paths affected against the first parent.
+    pub affected_paths: Vec<String>,
+}
+
+/// One bounded newest-first page of accepted commits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalCommitPage {
+    /// Redacted commit rows.
+    pub entries: Vec<LocalCommit>,
+    /// Opaque continuation commit spelling, when another page exists.
+    pub next: Option<String>,
+}
+
+/// Typed outcome classes for an accepted-history read. Details that could expose
+/// paths, identities, or Git diagnostics stay in the owning error chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcceptedHistoryError {
+    /// The caller or path shape is invalid.
+    Invalid,
+    /// No accepted history covers the selected page.
+    Absent,
+    /// Current native permission refuses the read.
+    Denied,
+    /// The owning read failed without proving absence or denial.
+    Failed,
+}
+
+impl std::fmt::Display for AcceptedHistoryError {
+    /// Emit only the fixed typed class.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "accepted history {self:?}")
+    }
+}
+
+impl std::error::Error for AcceptedHistoryError {}
+
 impl LocalHistory {
     /// Detect governed search through the publication journal or a History repository for this library.
     /// A scope schema alone leaves the library in ordinary search.
@@ -153,6 +197,31 @@ impl LocalHistory {
             history,
             store,
             text_root,
+        })
+    }
+
+    /// Read one bounded accepted-history page through the already configured History owner.
+    /// The projection deliberately omits author and committer name/email strings. A start cursor
+    /// is an exact accepted-history OID spelling supplied by an earlier page.
+    pub fn accepted_commits(
+        &self,
+        start: Option<&str>,
+        limit: usize,
+        scope: &Scope<'_>,
+    ) -> Result<LocalCommitPage> {
+        let start = start.map(Oid::parse).transpose()?;
+        let page = self.history.commits(start.as_ref(), limit, scope.claim)?;
+        Ok(LocalCommitPage {
+            entries: page
+                .entries
+                .into_iter()
+                .map(|entry| LocalCommit {
+                    commit_id: entry.version.as_str().to_owned(),
+                    committed_at_seconds: entry.committer.seconds,
+                    affected_paths: entry.affected_paths,
+                })
+                .collect(),
+            next: page.next.map(|oid| oid.as_str().to_owned()),
         })
     }
 

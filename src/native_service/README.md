@@ -208,6 +208,8 @@ These ports do not assert automatic CLI/MCP routing, installed artifact acceptan
 It resolves page evidence against admitted, conforming bytes from that revision.
 Registered Source evidence uses the current local pointer digest and the native permit for the raw original.
 The permit retains the source descriptors through delivery.
+`governed_query::accepted_history` uses the same selected-library permit and one bounded foreground claim, then reads commits only through `LocalHistory`.
+It keeps absent, denied, and failed outcomes distinct and returns the redacted publication projection rather than Git identity strings.
 
 ## Governed corpus refresh
 

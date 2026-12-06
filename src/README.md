@@ -34,6 +34,7 @@ The [repair record](../docs/changes/2026-11-05-foreground-native-extraction.md) 
 
 `publication.rs` binds the local CLI to the configured private History repository and the selected Storage root.
 Query and page readers can use `LocalHistory::open` and `accepted_snapshot` after their native read admission and under their existing claim.
+`LocalHistory::accepted_commits` is the redacted commit-id/time/path projection for reader shells; author and committer strings remain inside the History owner.
 The governed Query host ranks a private lexical view of the admitted published revision through the existing kernel.
 It checks current path access through delivery and labels explicitly included local source evidence.
 

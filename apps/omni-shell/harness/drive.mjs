@@ -45,6 +45,11 @@ const readNodes = `({
   ready: document.getElementById('omni-shell-ready') ? document.getElementById('omni-shell-ready').textContent : '',
   hits: document.getElementById('omni-hits') ? document.getElementById('omni-hits').textContent : '',
   reader: document.getElementById('knowledge-ui') ? document.getElementById('knowledge-ui').textContent : '',
+  history: (() => {
+    const status = document.getElementById('omni-history-status');
+    const rows = [...document.querySelectorAll('#omni-history-list li')].map((item) => item.textContent);
+    return (status ? status.textContent : '') + '\\n' + rows.join('\\n');
+  })(),
   draft: (() => { const el = document.querySelector('textarea[aria-label="Page body"]'); return el ? el.value : ''; })()
 })`;
 

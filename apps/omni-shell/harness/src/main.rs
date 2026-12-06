@@ -23,6 +23,14 @@ fn main() {
             show_accepted_revision();
             return;
         }
+        Some("--history-denied") => {
+            show_history_denied();
+            return;
+        }
+        Some("--history-failed") => {
+            show_history_failed();
+            return;
+        }
         Some("--edit") => {
             show_fixture_edit();
             return;
@@ -37,6 +45,12 @@ fn main() {
     let _ = fs::remove_dir_all(&work);
     let dir = work.join("library");
     fs::create_dir_all(&dir).expect("harness dir");
+    let cache = work.join("cache");
+    fs::create_dir(&cache).expect("cache");
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o700)).expect("cache mode");
+    unsafe {
+        env::set_var("OMNI_CACHE_DIR", &cache);
+    }
     omni_knowledge::KnowledgeBase::init(&dir, "Filters").expect("library");
     fs::write(dir.join("raw/hello.md"), "bridge raw hello\n").expect("raw");
     fs::write(dir.join("pages/home.md"), "GOVERNED-BODY-B\n").expect("home");
@@ -72,6 +86,7 @@ fn main() {
         std::process::exit(1);
     }
     println!("chromium harness showed the raw original");
+    println!("chromium harness showed absent history");
     println!("chromium harness showed the positive filter hits");
     println!("chromium harness showed the ungoverned pages");
     println!("chromium harness showed the search hit");
@@ -82,6 +97,15 @@ fn main() {
         .expect("accepted revision harness");
     if !accepted.success() {
         std::process::exit(accepted.code().unwrap_or(1));
+    }
+    for mode in ["--history-denied", "--history-failed"] {
+        let status = Command::new(env::current_exe().expect("harness"))
+            .arg(mode)
+            .status()
+            .expect("history outcome harness");
+        if !status.success() {
+            std::process::exit(status.code().unwrap_or(1));
+        }
     }
     let edit = Command::new(env::current_exe().expect("harness"))
         .arg("--edit")
@@ -104,6 +128,7 @@ struct Shown {
     ready: String,
     hits: String,
     reader: String,
+    history: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -218,7 +243,13 @@ fn drive(dir: &Path, library: &ui_bridge::Library, disconnect: bool) -> Shown {
                 snap = read_snap(&mut lines);
                 stage = Stage::Body;
             }
-            Stage::Body if snap.shown.reader.contains("bridge raw hello") => {
+            Stage::Body
+                if snap.shown.reader.contains("bridge raw hello")
+                    && snap
+                        .shown
+                        .history
+                        .contains("No accepted history is available for this path") =>
+            {
                 writeln!(
                     input,
                     "{}",
@@ -296,6 +327,7 @@ fn read_snap(lines: &mut impl Iterator<Item = std::io::Result<String>>) -> Snap 
             ready: text_at(&value, "/nodes/ready"),
             hits: text_at(&value, "/nodes/hits"),
             reader: text_at(&value, "/nodes/reader"),
+            history: text_at(&value, "/nodes/history"),
         },
         draft: text_at(&value, "/nodes/draft"),
     }
@@ -354,9 +386,16 @@ fn posts_of(line: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Count complete commit spellings captured from the rendered history rows.
+fn commit_tokens(text: &str) -> usize {
+    text.split_whitespace()
+        .filter(|part| part.len() == 40 && part.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .count()
+}
+
 /// Publish body A, replace the working file with B, and require the page to show A.
-fn show_accepted_revision() {
-    let work = env::temp_dir().join(format!("omni-shell-accepted-{}", std::process::id()));
+fn prepare_accepted_fixture(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let work = env::temp_dir().join(format!("omni-shell-accepted-{tag}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&work);
     fs::create_dir_all(&work).expect("accepted dir");
     for name in ["cache", "history", "home", "scratch"] {
@@ -385,17 +424,87 @@ fn show_accepted_revision() {
         include_str!("../../reader/dist/reader.css"),
     )
     .expect("css");
+    (work, dir, repo)
+}
+
+fn show_accepted_revision() {
+    let (work, dir, _) = prepare_accepted_fixture("positive");
     let library = ui_bridge::open(&dir).expect("open");
     let shown = render_click(&work, &library, "pages/home.md");
+    let commit_shown = commit_tokens(&shown.history) != 0;
     if !shown.reader.contains("ACCEPTED-BODY-A")
         || shown.reader.contains("WORKING-BODY-B")
         || shown.reader.contains("published")
         || shown.reader.contains("Import file")
+        || !shown.history.contains("Accepted history")
+        || !shown.history.contains("pages/home.md")
+        || !shown.history.contains('T')
+        || !shown.history.contains('Z')
+        || !commit_shown
+        || shown.history.contains("Accepted fixture")
+        || shown.history.contains("fixture@example.invalid")
     {
-        eprintln!("accepted revision was not the rendered page\n{shown:?}");
+        eprintln!("accepted revision or history was not the rendered page\n{shown:?}");
         std::process::exit(1);
     }
     println!("chromium harness showed the accepted revision");
+    println!("chromium harness showed the publishing commit without author strings");
+    let _ = fs::remove_dir_all(&work);
+}
+
+/// A selected governed page reports current exclusion as the distinct denied screen result.
+fn show_history_denied() {
+    let (work, dir, _) = prepare_accepted_fixture("denied");
+    let library = ui_bridge::open(&dir).expect("open");
+    let denied_dir = dir.clone();
+    let shown = render_click_controlled(
+        &work,
+        &library,
+        "pages/home.md",
+        None,
+        "Reading history is denied.",
+        &mut || {
+            let marker = denied_dir.join("omni-knowledge.json");
+            let mut value: serde_json::Value =
+                serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+            value["exposure"]["excluded_paths"] = serde_json::json!(["pages/home.md"]);
+            fs::write(&marker, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+        },
+    );
+    if shown.history.contains("Accepted fixture")
+        || shown.history.contains("fixture@example.invalid")
+    {
+        eprintln!("denied history exposed identity strings\n{shown:?}");
+        std::process::exit(1);
+    }
+    println!("chromium harness showed denied history");
+    let _ = fs::remove_dir_all(&work);
+}
+
+/// A corrupt readable History repository reports the distinct failed screen result.
+fn show_history_failed() {
+    let (work, dir, repo) = prepare_accepted_fixture("failed");
+    let library = ui_bridge::open(&dir).expect("open");
+    let objects = repo.join("objects");
+    let held = repo.join("objects-held");
+    let shown = render_click_controlled(
+        &work,
+        &library,
+        "pages/home.md",
+        None,
+        "Reading history failed.",
+        &mut || {
+            fs::rename(&objects, &held).unwrap();
+        },
+    );
+    fs::rename(&held, &objects).unwrap();
+    if shown.history.contains("Accepted fixture")
+        || shown.history.contains("fixture@example.invalid")
+    {
+        eprintln!("failed history exposed identity strings\n{shown:?}");
+        std::process::exit(1);
+    }
+    println!("chromium harness showed failed history");
     let _ = fs::remove_dir_all(&work);
 }
 
@@ -541,6 +650,24 @@ fn hex_sha(bytes: &[u8]) -> String {
 }
 
 fn render_click(dir: &Path, library: &ui_bridge::Library, target: &str) -> Shown {
+    render_click_controlled(
+        dir,
+        library,
+        target,
+        Some("ACCEPTED-BODY-A"),
+        "pages/home.md",
+        &mut || {},
+    )
+}
+
+fn render_click_controlled(
+    dir: &Path,
+    library: &ui_bridge::Library,
+    target: &str,
+    body_marker: Option<&str>,
+    history_marker: &str,
+    before_click: &mut dyn FnMut(),
+) -> Shown {
     let page = omni_shell_page::document();
     let stub = "<head><script>window.__posts=[];window.nsh={postMessage:function(data){window.__posts.push(String(data));}};</script>";
     let page = page.replacen("<head>", stub, 1);
@@ -613,10 +740,14 @@ fn render_click(dir: &Path, library: &ui_bridge::Library, target: &str) -> Shown
             }
         }
         if !clicked && snap.shown.reader.contains(target) {
+            before_click();
             writeln!(input, "{}", serde_json::json!({"click": target})).expect("click");
             snap = read_snap(&mut lines);
             clicked = true;
-        } else if clicked && snap.shown.reader.contains("ACCEPTED-BODY-A") {
+        } else if clicked
+            && body_marker.is_none_or(|marker| snap.shown.reader.contains(marker))
+            && snap.shown.history.contains(history_marker)
+        {
             break;
         } else {
             std::thread::sleep(Duration::from_millis(50));
@@ -996,7 +1127,7 @@ fn edit_at_width(
                 writeln!(input, "{}", serde_json::json!({"click": "Save"})).expect("save");
                 true
             }
-            11 => reader.contains("second line\n!"),
+            11 => reader.contains("second line\n!") && commit_tokens(&snap.shown.history) >= 2,
             12 => {
                 let bytes = fs::read(world.home.join("pages/one.md")).unwrap_or_default();
                 if bytes != saved.as_bytes() {
@@ -1004,6 +1135,7 @@ fn edit_at_width(
                     std::process::exit(1);
                 }
                 println!("chromium harness showed the fixture edit at {width}");
+                println!("chromium harness showed the ui-edit commit in history at {width}");
                 writeln!(input, "{}", serde_json::json!({"click": "raw/note.md"})).expect("leave");
                 true
             }
@@ -1041,8 +1173,12 @@ fn edit_at_width(
             phase += 1;
             if phase > 21 {
                 let bytes = fs::read(world.home.join("pages/one.md")).unwrap_or_default();
-                if bytes != world.winner.as_bytes() || snap.draft != losing {
-                    eprintln!("stale draft was not kept at {width}px");
+                if bytes != world.winner.as_bytes()
+                    || snap.draft != losing
+                    || snap.shown.history.contains("Edit fixture")
+                    || snap.shown.history.contains("fixture@example.invalid")
+                {
+                    eprintln!("stale draft or redaction was not kept at {width}px");
                     std::process::exit(1);
                 }
                 println!("chromium harness showed the typed conflict at {width}");
