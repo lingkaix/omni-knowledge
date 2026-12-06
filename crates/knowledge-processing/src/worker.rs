@@ -534,9 +534,18 @@ impl Drop for QueuedExitFixture {
     }
 }
 
+/// Return whether Darwin EPERM is settled by an exact leader exit and an empty exact group sample.
+#[cfg(any(target_os = "macos", test))]
+fn empty_exited_group_is_settled(
+    leader_exit: io::Result<bool>,
+    group: io::Result<GroupSample>,
+) -> bool {
+    matches!(leader_exit, Ok(true)) && matches!(group, Ok(GroupSample { live: 0, .. }))
+}
+
 /// Signal only the exact owned group while its original unreaped leader still pins the PID.
-/// A fully absent group is already settled. On Darwin, EPERM is accepted only after a fresh
-/// exact group sample proves that no live member remains; every other error fails closed.
+/// A fully absent group is already settled. On Darwin, EPERM is accepted only after exact
+/// leader exit and a fresh exact group sample prove that no live member remains.
 fn signal_owned(identity: ProcessIdentity) -> io::Result<()> {
     checked_leader_exit(identity)?;
     #[cfg(test)]
@@ -554,7 +563,7 @@ fn signal_owned(identity: ProcessIdentity) -> io::Result<()> {
         }
         #[cfg(target_os = "macos")]
         if error.raw_os_error() == Some(libc::EPERM)
-            && group_resident(identity).is_ok_and(|sample| sample.live == 0)
+            && empty_exited_group_is_settled(exited(identity.pid), group_resident(identity))
         {
             return Ok(());
         }
@@ -860,6 +869,10 @@ fn group_resident(identity: ProcessIdentity) -> io::Result<GroupSample> {
     let done = checked_leader_exit(identity)?;
     let mut pids = [0i32; 4096];
     // SAFETY: fixed array passed to libproc for the one owned process group (PROC_PGRP_ONLY=2).
+    // __error is this thread's errno slot; clear it because libproc can report errors as zero.
+    unsafe {
+        *libc::__error() = 0;
+    }
     let bytes = unsafe {
         libc::proc_listpids(
             2,
@@ -868,6 +881,11 @@ fn group_resident(identity: ProcessIdentity) -> io::Result<GroupSample> {
             std::mem::size_of_val(&pids) as i32,
         )
     };
+    // SAFETY: read the same thread-local errno slot before any other libc call can replace it.
+    let errno = unsafe { *libc::__error() };
+    if bytes <= 0 && errno != 0 {
+        return Err(io::Error::from_raw_os_error(errno));
+    }
     if bytes < 0 || bytes as usize >= std::mem::size_of_val(&pids) {
         return Err(io::Error::other("Group observation unavailable"));
     }
@@ -1077,6 +1095,34 @@ mod settlement_tests {
             "an exact exited empty group with queued output must be drained, not signalled"
         );
         assert_eq!(capture.bytes, b"xyz");
+    }
+
+    /// Darwin EPERM fallback requires both exact leader exit and an exact empty group sample.
+    #[test]
+    fn eperm_fallback_requires_exact_exit_and_empty_group_sample() {
+        let empty = || {
+            Ok(GroupSample {
+                resident: 0,
+                live: 0,
+            })
+        };
+        let live = || {
+            Ok(GroupSample {
+                resident: 0,
+                live: 1,
+            })
+        };
+        assert!(empty_exited_group_is_settled(Ok(true), empty()));
+        assert!(!empty_exited_group_is_settled(Ok(false), empty()));
+        assert!(!empty_exited_group_is_settled(
+            Err(io::Error::other("exit observation failed")),
+            empty()
+        ));
+        assert!(!empty_exited_group_is_settled(Ok(true), live()));
+        assert!(!empty_exited_group_is_settled(
+            Ok(true),
+            Err(io::Error::other("group observation failed"))
+        ));
     }
 }
 
