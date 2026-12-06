@@ -172,6 +172,9 @@ fn main() {
 struct Shown {
     ready: String,
     hits: String,
+    refresh: String,
+    grep: String,
+    tags: String,
     reader: String,
     history: String,
     fact_pairs: BTreeMap<String, String>,
@@ -374,6 +377,9 @@ fn read_snap(lines: &mut impl Iterator<Item = std::io::Result<String>>) -> Snap 
         shown: Shown {
             ready: text_at(&value, "/nodes/ready"),
             hits: text_at(&value, "/nodes/hits"),
+            refresh: text_at(&value, "/nodes/refresh"),
+            grep: text_at(&value, "/nodes/grep"),
+            tags: text_at(&value, "/nodes/tags"),
             reader: text_at(&value, "/nodes/reader"),
             history: text_at(&value, "/nodes/history"),
             fact_pairs: fact_pairs_at(&value, "/nodes/factPairs"),
@@ -411,6 +417,18 @@ fn text_at(value: &serde_json::Value, pointer: &str) -> String {
 fn reply_for(library: &ui_bridge::Library, post: &str) -> Option<String> {
     let reply = ui_filters::answer(library, post).or_else(|| ui_bridge::answer(library, post))?;
     Some(omni_shell_page::with_request_id(post, reply))
+}
+
+fn post_op(post: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(post)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("op")
+                .and_then(|op| op.as_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_default()
 }
 
 fn listed(shown: &Shown) -> bool {
@@ -1653,7 +1671,12 @@ fn show_library_switch() {
         let kb = omni_knowledge::KnowledgeBase::init(&home, "Libraries").expect("library");
         let library_id = kb.config.library_id.clone().expect("library id");
         let repo = work.join("history").join(&library_id);
-        let original = fixture_text(&library_id).replace("second line\n", marker);
+        let original = fixture_text(&library_id)
+            .replace("x-kept: yes\n", "x-kept: yes\ntags: [fixture]\n")
+            .replace("second line\n", marker);
+        let two = original
+            .replace("title: One", "title: Two")
+            .replace(marker, &format!("{name} two line\n"));
         publish_changes(
             account,
             &home,
@@ -1663,6 +1686,7 @@ fn show_library_switch() {
             true,
             &[
                 ("pages/one.md", original.as_str()),
+                ("pages/two.md", two.as_str()),
                 (
                     "pages/index.md",
                     "---\nokf_version: \"0.2\"\n---\n# Fixture navigation\n",
@@ -1670,6 +1694,15 @@ fn show_library_switch() {
                 ("pages/log.md", "# Fixture update log\n"),
             ],
         );
+        fs::write(home.join("raw/hello.md"), format!("{name} ready hello\n")).expect("raw hello");
+        fs::write(
+            home.join(format!("raw/{name}-only.md")),
+            format!("{name} marker\n"),
+        )
+        .expect("root marker");
+        let kb = omni_knowledge::KnowledgeBase::open(&home).expect("open fixture");
+        omni_knowledge::mcp_native::index_cli(&kb, &omni_knowledge::IndexOptions::default())
+            .expect("index library fixture");
         worlds.push(LibraryWorld { home, original });
     }
     fs::write(
@@ -1686,8 +1719,12 @@ fn show_library_switch() {
     let mut beta = ui_bridge::open(&worlds[1].home).expect("open beta");
     drive_library_switch(&work, &worlds, &mut alpha, &mut beta);
     println!("chromium harness reset browser state at the library boundary");
+    println!("chromium harness reset host chrome at the library boundary");
     println!("chromium harness kept the draft on the root where the edit began");
     println!("chromium harness kept the later save on the root where the edit began");
+    println!("chromium harness dropped an in-flight save at the library boundary");
+    println!("chromium harness dropped an in-flight read at the library boundary");
+    println!("chromium harness dropped an in-flight search at the library boundary");
     let _ = fs::remove_dir_all(&work);
 }
 
@@ -1749,8 +1786,23 @@ fn drive_library_switch(
     let mut snap = read_snap(&mut lines);
     let mut seen = 0usize;
     let mut active = 0usize;
+    let mut hold_filter = false;
+    let mut held_filter: Option<String> = None;
+    let mut hold_refresh = false;
+    let mut held_refresh: Option<String> = None;
+    let hold_history = true;
+    let mut held_history: Option<String> = None;
+    let mut hold_save = false;
+    let mut held_save: Option<String> = None;
+    let mut hold_read = false;
+    let mut held_read: Option<String> = None;
+    let mut hold_search = false;
+    let mut held_search: Option<String> = None;
+    let mut hold_browse = false;
+    let mut held_browse: Vec<String> = Vec::new();
     let deadline = Instant::now();
     let alpha_saved = format!("{}!", worlds[0].original);
+    let alpha_final = format!("{alpha_saved}?");
     let mut phase = 0u8;
     loop {
         if deadline.elapsed() > Duration::from_secs(90) {
@@ -1762,21 +1814,76 @@ fn drive_library_switch(
         while seen < snap.posts.len() {
             let post = snap.posts[seen].clone();
             seen += 1;
+            let op = post_op(&post);
+            let holds = (hold_filter && op == "filter" && held_filter.is_none())
+                || (hold_refresh && op == "refresh" && held_refresh.is_none())
+                || (hold_history && op == "history" && held_history.is_none())
+                || (hold_save && op == "saveText" && held_save.is_none())
+                || (hold_read && op == "read" && post.contains("pages/") && held_read.is_none())
+                || (hold_search && op == "search" && held_search.is_none())
+                || (hold_browse && op == "browse");
             let reply = if active == 0 {
                 reply_library(alpha, &post)
             } else {
                 reply_library(beta, &post)
             };
+            if holds {
+                let Some(reply) = reply else {
+                    eprintln!("held library reply was unavailable for {post}");
+                    std::process::exit(1);
+                };
+                match op.as_str() {
+                    "filter" => held_filter = Some(reply),
+                    "refresh" => held_refresh = Some(reply),
+                    "history" => held_history = Some(reply),
+                    "saveText" => held_save = Some(reply),
+                    "read" => held_read = Some(reply),
+                    "search" => held_search = Some(reply),
+                    "browse" => held_browse.push(reply),
+                    _ => unreachable!(),
+                }
+                continue;
+            }
             if let Some(reply) = reply {
                 writeln!(input, "{}", serde_json::json!({"deliver": reply})).expect("deliver");
                 snap = read_snap(&mut lines);
             }
         }
         let reader = snap.shown.reader.as_str();
-        let command_phase = matches!(phase, 0 | 2 | 4 | 6 | 8 | 10 | 12 | 14 | 16);
+        let command_phase = matches!(
+            phase,
+            0 | 2
+                | 4
+                | 6
+                | 7
+                | 8
+                | 9
+                | 10
+                | 11
+                | 13
+                | 15
+                | 17
+                | 19
+                | 21
+                | 23
+                | 25
+                | 27
+                | 28
+                | 30
+                | 32
+                | 34
+                | 35
+                | 37
+                | 39
+                | 41
+                | 42
+                | 43
+                | 44
+                | 46
+        );
         let advance = match phase {
             0 => {
-                reader.contains("pages/one.md") && {
+                reader.contains("pages/one.md") && reader.contains("raw/alpha-only.md") && {
                     writeln!(input, "{}", serde_json::json!({"click": "pages/one.md"}))
                         .expect("open alpha");
                     true
@@ -1799,34 +1906,110 @@ fn drive_library_switch(
             }
             5 => snap.draft == alpha_saved,
             6 => {
-                active = 1;
-                let boundary = serde_json::json!({
-                    "op": "library",
-                    "root": worlds[1].home.to_string_lossy(),
-                })
-                .to_string();
-                writeln!(input, "{}", serde_json::json!({"deliver": boundary}))
-                    .expect("boundary beta");
+                writeln!(
+                    input,
+                    "{}",
+                    serde_json::json!({"key": {"selector": "#omni-grep", "text": "alpha line", "enter": false}})
+                )
+                .expect("type alpha grep");
                 true
             }
             7 => {
-                snap.draft.is_empty()
-                    && !reader.contains("alpha line")
-                    && !reader.contains("beta line")
-                    && reader.contains("pages/one.md")
+                writeln!(
+                    input,
+                    "{}",
+                    serde_json::json!({"key": {"selector": "#omni-tags", "text": "fixture", "enter": true}})
+                )
+                .expect("type alpha tags");
+                true
             }
             8 => {
+                snap.shown.ready.contains("alpha ready hello")
+                    && snap.shown.hits.contains("pages/one.md")
+                    && snap.shown.grep == "alpha line"
+                    && snap.shown.tags == "fixture"
+                    && snap.shown.history.starts_with("Loading history.")
+                    && {
+                        writeln!(
+                            input,
+                            "{}",
+                            serde_json::json!({"clickSelector": "#omni-refresh"})
+                        )
+                        .expect("refresh alpha");
+                        true
+                    }
+            }
+            9 => {
+                snap.shown.refresh.contains("\"op\":\"refresh\"") && {
+                    hold_filter = true;
+                    hold_refresh = true;
+                    writeln!(
+                        input,
+                        "{}",
+                        serde_json::json!({"clickSelector": "#omni-filter-submit"})
+                    )
+                    .expect("hold alpha filter");
+                    writeln!(
+                        input,
+                        "{}",
+                        serde_json::json!({"clickSelector": "#omni-refresh"})
+                    )
+                    .expect("hold alpha refresh");
+                    true
+                }
+            }
+            10 => {
+                held_filter.is_some() && held_refresh.is_some() && {
+                    active = 1;
+                    let boundary = serde_json::json!({
+                        "op": "library",
+                        "root": worlds[1].home.to_string_lossy(),
+                    })
+                    .to_string();
+                    writeln!(input, "{}", serde_json::json!({"deliver": boundary}))
+                        .expect("boundary beta");
+                    true
+                }
+            }
+            11 => {
+                let filter = held_filter.clone().expect("held filter");
+                let refresh = held_refresh.clone().expect("held refresh");
+                let history = held_history.clone().expect("held history");
+                writeln!(
+                    input,
+                    "{}",
+                    serde_json::json!({"deliverBatch": [filter, refresh, history]})
+                )
+                .expect("stale alpha host replies");
+                true
+            }
+            12 => {
+                snap.draft.is_empty()
+                    && snap.shown.hits.is_empty()
+                    && snap.shown.grep.is_empty()
+                    && snap.shown.tags.is_empty()
+                    && snap.shown.refresh.is_empty()
+                    && snap.shown.ready == "Omni Knowledge"
+                    && snap.shown.history.starts_with("Select a page.")
+                    && !snap.shown.history.contains("pages/one.md")
+                    && !reader.contains("alpha line")
+                    && !reader.contains("beta line")
+                    && !reader.contains("raw/alpha-only.md")
+                    && reader.contains("raw/beta-only.md")
+                    && reader.contains("pages/one.md")
+            }
+            13 => {
                 writeln!(input, "{}", serde_json::json!({"click": "pages/one.md"}))
                     .expect("open beta");
                 true
             }
-            9 => reader.contains("beta line") && !reader.contains("alpha line"),
-            10 => {
+            14 => reader.contains("beta line") && !reader.contains("alpha line"),
+            15 => {
                 writeln!(input, "{}", serde_json::json!({"click": "Edit"})).expect("edit beta");
                 true
             }
-            11 => snap.draft == worlds[1].original,
-            12 => {
+            16 => snap.draft == worlds[1].original,
+            17 => {
                 active = 0;
                 let boundary = serde_json::json!({
                     "op": "library",
@@ -1837,31 +2020,231 @@ fn drive_library_switch(
                     .expect("boundary alpha");
                 true
             }
-            13 => {
+            18 => {
                 snap.draft.is_empty()
+                    && snap.shown.history.starts_with("Select a page.")
                     && !reader.contains("alpha line")
                     && !reader.contains("beta line")
+                    && reader.contains("raw/alpha-only.md")
+                    && !reader.contains("raw/beta-only.md")
                     && reader.contains("pages/one.md")
             }
-            14 => {
+            19 => {
                 writeln!(input, "{}", serde_json::json!({"click": "pages/one.md"}))
                     .expect("reopen alpha");
                 true
             }
-            15 => snap.draft == alpha_saved,
-            16 => {
+            20 => snap.draft == alpha_saved,
+            21 => {
                 writeln!(input, "{}", serde_json::json!({"click": "Save"})).expect("save alpha");
                 true
             }
-            17 => snap.draft.is_empty() && reader.contains("alpha line"),
+            22 => snap.draft.is_empty() && reader.contains("alpha line"),
+            23 => {
+                writeln!(input, "{}", serde_json::json!({"click": "Edit"}))
+                    .expect("edit alpha raced save");
+                true
+            }
+            24 => snap.draft == alpha_saved,
+            25 => {
+                writeln!(
+                    input,
+                    "{}",
+                    serde_json::json!({"append": {"selector": "textarea[aria-label=\"Page body\"]", "text": "?"}})
+                )
+                .expect("append alpha raced save");
+                true
+            }
+            26 => snap.draft == alpha_final,
+            27 => {
+                hold_save = true;
+                writeln!(input, "{}", serde_json::json!({"click": "Save"}))
+                    .expect("save alpha in flight");
+                true
+            }
+            28 => {
+                held_save.is_some() && {
+                    active = 1;
+                    let boundary = serde_json::json!({
+                        "op": "library",
+                        "root": worlds[1].home.to_string_lossy(),
+                    })
+                    .to_string();
+                    let save = held_save.clone().expect("held save");
+                    writeln!(
+                        input,
+                        "{}",
+                        serde_json::json!({"deliverBatch": [save, boundary]})
+                    )
+                    .expect("save boundary race");
+                    true
+                }
+            }
+            29 => {
+                snap.draft.is_empty()
+                    && reader.contains("pages/one.md")
+                    && reader.contains("raw/beta-only.md")
+                    && !reader.contains("raw/alpha-only.md")
+                    && !reader.contains("alpha line")
+                    && !reader.contains("Could not save this page.")
+            }
+            30 => {
+                active = 0;
+                let boundary = serde_json::json!({
+                    "op": "library",
+                    "root": worlds[0].home.to_string_lossy(),
+                })
+                .to_string();
+                writeln!(input, "{}", serde_json::json!({"deliver": boundary}))
+                    .expect("return alpha after save race");
+                true
+            }
+            31 => {
+                snap.draft.is_empty()
+                    && reader.contains("pages/one.md")
+                    && reader.contains("raw/alpha-only.md")
+                    && !reader.contains("raw/beta-only.md")
+                    && !reader.contains("alpha line")
+                    && !reader.contains("beta line")
+            }
+            32 => {
+                writeln!(input, "{}", serde_json::json!({"click": "pages/one.md"}))
+                    .expect("reopen alpha after save race");
+                true
+            }
+            33 => snap.draft == alpha_final,
+            34 => {
+                hold_read = true;
+                writeln!(input, "{}", serde_json::json!({"click": "pages/two.md"}))
+                    .expect("read alpha two in flight");
+                true
+            }
+            35 => {
+                held_read.is_some() && {
+                    active = 1;
+                    let boundary = serde_json::json!({
+                        "op": "library",
+                        "root": worlds[1].home.to_string_lossy(),
+                    })
+                    .to_string();
+                    let read = held_read.clone().expect("held read");
+                    writeln!(
+                        input,
+                        "{}",
+                        serde_json::json!({"deliverBatch": [read, boundary]})
+                    )
+                    .expect("read boundary race");
+                    true
+                }
+            }
+            36 => {
+                snap.draft.is_empty()
+                    && reader.contains("pages/one.md")
+                    && reader.contains("raw/beta-only.md")
+                    && !reader.contains("raw/alpha-only.md")
+                    && !reader.contains("alpha two line")
+                    && !reader.contains("Could not open that page.")
+            }
+            37 => {
+                active = 0;
+                let boundary = serde_json::json!({
+                    "op": "library",
+                    "root": worlds[0].home.to_string_lossy(),
+                })
+                .to_string();
+                writeln!(input, "{}", serde_json::json!({"deliver": boundary}))
+                    .expect("return alpha after read race");
+                true
+            }
+            38 => {
+                snap.draft.is_empty()
+                    && reader.contains("pages/one.md")
+                    && reader.contains("raw/alpha-only.md")
+                    && !reader.contains("raw/beta-only.md")
+                    && !reader.contains("alpha two line")
+                    && !reader.contains("beta line")
+            }
+            39 => {
+                writeln!(input, "{}", serde_json::json!({"click": "pages/one.md"}))
+                    .expect("reopen alpha after read race");
+                true
+            }
+            40 => snap.draft == alpha_final,
+            41 => {
+                hold_search = true;
+                hold_browse = true;
+                writeln!(
+                    input,
+                    "{}",
+                    serde_json::json!({"key": {"selector": "#knowledge-ui input", "text": "alpha line", "enter": true}})
+                )
+                .expect("search alpha in flight");
+                true
+            }
+            42 => {
+                held_search.is_some() && {
+                    active = 1;
+                    let boundary = serde_json::json!({
+                        "op": "library",
+                        "root": worlds[1].home.to_string_lossy(),
+                    })
+                    .to_string();
+                    let search = held_search.clone().expect("held search");
+                    writeln!(
+                        input,
+                        "{}",
+                        serde_json::json!({"deliverBatch": [search, boundary]})
+                    )
+                    .expect("search boundary race");
+                    true
+                }
+            }
+            43 => {
+                !held_browse.is_empty()
+                    && !reader.contains("alpha line")
+                    && !reader.contains("Could not search.")
+                    && {
+                        hold_browse = false;
+                        for browse in held_browse.drain(..) {
+                            writeln!(input, "{}", serde_json::json!({"deliver": browse}))
+                                .expect("beta browse");
+                        }
+                        true
+                    }
+            }
+            44 => {
+                active = 0;
+                let boundary = serde_json::json!({
+                    "op": "library",
+                    "root": worlds[0].home.to_string_lossy(),
+                })
+                .to_string();
+                writeln!(input, "{}", serde_json::json!({"deliver": boundary}))
+                    .expect("return alpha after search race");
+                true
+            }
+            45 => {
+                snap.draft.is_empty()
+                    && reader.contains("pages/one.md")
+                    && reader.contains("raw/alpha-only.md")
+                    && !reader.contains("raw/beta-only.md")
+                    && !reader.contains("alpha line")
+                    && !reader.contains("beta line")
+            }
+            46 => {
+                writeln!(input, "{}", serde_json::json!({"click": "pages/one.md"}))
+                    .expect("reopen alpha after search race");
+                true
+            }
+            47 => snap.draft == alpha_final,
             _ => false,
         };
         if advance {
             phase += 1;
-            if phase > 17 {
+            if phase > 47 {
                 let alpha_bytes = fs::read(worlds[0].home.join("pages/one.md")).unwrap_or_default();
                 let beta_bytes = fs::read(worlds[1].home.join("pages/one.md")).unwrap_or_default();
-                if alpha_bytes != alpha_saved.as_bytes()
+                if alpha_bytes != alpha_final.as_bytes()
                     || beta_bytes != worlds[1].original.as_bytes()
                 {
                     eprintln!("library save crossed or missed its root");
@@ -1885,6 +2268,15 @@ fn drive_library_switch(
 }
 
 fn reply_library(library: &mut ui_bridge::Library, post: &str) -> Option<String> {
+    if post_op(post) == "refresh" {
+        let reply = serde_json::json!({
+            "op": "refresh",
+            "complete": true,
+            "embeddings": false,
+        })
+        .to_string();
+        return Some(omni_shell_page::with_request_id(post, reply));
+    }
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(post)
         && value.get("op").and_then(|op| op.as_str()) == Some("saveText")
         && let Err(error) = ui_bridge::bind_curator(library, post)

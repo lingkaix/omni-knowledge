@@ -20,7 +20,7 @@ function bridge(): Bridge {
 }
 
 let nextId = 1;
-let rootGeneration = 0;
+const rootGeneration = { current: 0 };
 let currentRoot: string | null = null;
 const pendingCalls = new Map<string, () => void>();
 const pages = new Map<string, { libraryId: string; pageId: string; eligible: boolean }>();
@@ -30,7 +30,7 @@ let rootListener: RootListener | null = null;
 
 /** Reject every pre-boundary request and forget page identities from the prior root. */
 function crossRootBoundary(rootId: string) {
-  rootGeneration += 1;
+  rootGeneration.current += 1;
   for (const cancel of pendingCalls.values()) cancel();
   pendingCalls.clear();
   pages.clear();
@@ -44,18 +44,11 @@ function noteRootBoundary(rootId: string) {
   crossRootBoundary(rootId);
 }
 
-/** Record the selected root, fencing old traffic when the host crosses a boundary. */
+/** Adopt the initial root; after that only an explicit library message may cross roots. */
 function observeRoot(rootId: string) {
-  if (rootId === "") return;
-  if (currentRoot === null) {
-    currentRoot = rootId;
-    if (rootListener) rootListener(rootId);
-    return;
-  }
-  if (currentRoot !== rootId) {
-    currentRoot = rootId;
-    crossRootBoundary(rootId);
-  }
+  if (rootId === "" || currentRoot !== null) return;
+  currentRoot = rootId;
+  crossRootBoundary(rootId);
 }
 
 window.addEventListener("message", (event) => {
@@ -71,7 +64,7 @@ window.addEventListener("message", (event) => {
 function call(message: Record<string, unknown>): Promise<Record<string, unknown>> {
   const id = `r${nextId++}`;
   const body = JSON.stringify({ ...message, id });
-  const generation = rootGeneration;
+  const generation = rootGeneration.current;
   const host = window as unknown as {
     omniAwait?: (id: string, done: (data: string) => void) => void;
   };
@@ -109,7 +102,7 @@ function call(message: Record<string, unknown>): Promise<Record<string, unknown>
         return;
       }
       if (typeof value.root === "string") observeRoot(value.root);
-      if (settled || generation !== rootGeneration) {
+      if (settled || generation !== rootGeneration.current) {
         cancel();
         return;
       }
@@ -334,7 +327,14 @@ function OmniKnowledgeBrowser() {
       if (rootListener === setRootId) rootListener = null;
     };
   }, []);
-  return <KnowledgeBrowser client={client} parentId={null} rootId={rootId} />;
+  return (
+    <KnowledgeBrowser
+      client={client}
+      parentId={null}
+      rootId={rootId}
+      rootGeneration={rootGeneration}
+    />
+  );
 }
 
 export function mount(root: HTMLElement) {

@@ -44,6 +44,9 @@ async function evaluate(expression) {
 const readNodes = `({
   ready: document.getElementById('omni-shell-ready') ? document.getElementById('omni-shell-ready').textContent : '',
   hits: document.getElementById('omni-hits') ? document.getElementById('omni-hits').textContent : '',
+  refresh: document.getElementById('omni-refresh-status') ? document.getElementById('omni-refresh-status').textContent : '',
+  grep: document.getElementById('omni-grep') ? document.getElementById('omni-grep').value : '',
+  tags: document.getElementById('omni-tags') ? document.getElementById('omni-tags').value : '',
   reader: document.getElementById('knowledge-ui') ? document.getElementById('knowledge-ui').textContent : '',
   history: (() => {
     const status = document.getElementById('omni-history-status');
@@ -128,7 +131,6 @@ async function typeInto(selector, text, enter) {
       nativeVirtualKeyCode: 13,
     };
     await send("Input.dispatchKeyEvent", { type: "keyDown", ...key });
-    await send("Input.dispatchKeyEvent", { type: "char", ...key });
     await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });
   }
 }
@@ -147,6 +149,18 @@ for await (const chunk of process.stdin) {
     if (command.deliver) {
       const encoded = JSON.stringify(command.deliver);
       await evaluate(`window.dispatchEvent(new MessageEvent('message', { data: ${encoded} }))`);
+    } else if (command.deliverBatch) {
+      const encoded = JSON.stringify(command.deliverBatch);
+      await evaluate(`for (const data of ${encoded}) window.dispatchEvent(new MessageEvent('message', { data }))`);
+    } else if (command.clickSelector) {
+      const encoded = JSON.stringify(command.clickSelector);
+      const clicked = await evaluate(`(() => {
+        const node = document.querySelector(${encoded});
+        if (!node) return false;
+        node.click();
+        return true;
+      })()`);
+      if (!clicked) throw new Error(`click selector ${command.clickSelector}`);
     } else if (command.key) {
       await typeInto(command.key.selector, command.key.text, Boolean(command.key.enter));
     } else if (command.click) {

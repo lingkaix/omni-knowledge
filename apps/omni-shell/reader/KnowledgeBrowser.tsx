@@ -33,6 +33,8 @@ export interface KnowledgeBrowserProps {
    * keeps an interrupted edit only for the root where that edit began.
    */
   rootId?: string | null;
+  /** Host-owned generation counter advanced synchronously at the library boundary. */
+  rootGeneration?: { current: number };
 }
 
 interface Listed {
@@ -119,7 +121,13 @@ function pageFactRows(read: KnowledgeRead): Array<[string, string]> {
  * Necessity: OpenKit and omni need one browse, search, preview, edit, and import surface.
  * Ablation: copying the screen into each host drifts, and governance would leak into the layout.
  */
-export function KnowledgeBrowser({ client, parentId, extensions, rootId = null }: KnowledgeBrowserProps) {
+export function KnowledgeBrowser({
+  client,
+  parentId,
+  extensions,
+  rootId = null,
+  rootGeneration: sharedRootGeneration,
+}: KnowledgeBrowserProps) {
   const phone = usePhoneLayout();
   const [folderId, setFolderId] = useState<string | null>(parentId);
   const [rows, setRows] = useState<Listed[]>([]);
@@ -137,35 +145,36 @@ export function KnowledgeBrowser({ client, parentId, extensions, rootId = null }
   const [conflict, setConflict] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
   const draftSessions = useRef(new Map<string, DraftSession>());
+  const localRootGeneration = useRef(0);
+  const rootGeneration = sharedRootGeneration ?? localRootGeneration;
   const [activeRoot, setActiveRoot] = useState<string | null>(rootId);
 
   if (rootId !== activeRoot) {
-    if (activeRoot !== null) {
-      if (editing && selected) {
-        draftSessions.current.set(draftSessionKey(activeRoot, selected.node.id), {
-          selected,
-          draft,
-          styles,
-          history,
-          endingsHold,
-        });
-      }
-      setFolderId(parentId);
-      setRows([]);
-      setNextCursor(null);
-      setLoadError(null);
-      setSelected(null);
-      setQuery('');
-      setSearchQuery(null);
-      setSearchOpen(false);
-      setEditing(false);
-      setDraft('');
-      setStyles([]);
-      setHistory([]);
-      setEndingsHold(false);
-      setConflict(null);
-      setStatus(null);
+    if (!sharedRootGeneration) rootGeneration.current += 1;
+    if (activeRoot !== null && editing && selected) {
+      draftSessions.current.set(draftSessionKey(activeRoot, selected.node.id), {
+        selected,
+        draft,
+        styles,
+        history,
+        endingsHold,
+      });
     }
+    setFolderId(parentId);
+    setRows([]);
+    setNextCursor(null);
+    setLoadError(null);
+    setSelected(null);
+    setQuery('');
+    setSearchQuery(null);
+    setSearchOpen(false);
+    setEditing(false);
+    setDraft('');
+    setStyles([]);
+    setHistory([]);
+    setEndingsHold(false);
+    setConflict(null);
+    setStatus(null);
     setActiveRoot(rootId);
   }
 
@@ -175,17 +184,20 @@ export function KnowledgeBrowser({ client, parentId, extensions, rootId = null }
 
   useEffect(() => {
     let cancelled = false;
+    const generation = rootGeneration.current;
     void client
       .list(folderId)
       .then((page) => {
-        if (cancelled) return;
+        if (cancelled || generation !== rootGeneration.current) return;
         setSearchQuery(null);
         setRows(page.nodes.map((node) => ({ node })));
         setNextCursor(page.nextCursor);
         setLoadError(null);
       })
       .catch(() => {
-        if (!cancelled) setLoadError('Could not load this folder.');
+        if (!cancelled && generation === rootGeneration.current) {
+          setLoadError('Could not load this folder.');
+        }
       });
     return () => {
       cancelled = true;
@@ -199,8 +211,10 @@ export function KnowledgeBrowser({ client, parentId, extensions, rootId = null }
       setFolderId(node.id);
       return;
     }
+    const generation = rootGeneration.current;
     try {
       const read = await client.read(node.id);
+      if (generation !== rootGeneration.current) return;
       const sessionKey = rootId === null ? null : draftSessionKey(rootId, node.id);
       const session = sessionKey === null ? undefined : draftSessions.current.get(sessionKey);
       if (sessionKey !== null && session !== undefined) {
@@ -223,15 +237,17 @@ export function KnowledgeBrowser({ client, parentId, extensions, rootId = null }
       setConflict(null);
       setStatus(null);
     } catch {
-      setStatus('Could not open that page.');
+      if (generation === rootGeneration.current) setStatus('Could not open that page.');
     }
   }
 
   async function loadEarlier() {
     if (!nextCursor) return;
+    const generation = rootGeneration.current;
     try {
       if (searchQuery) {
         const page = await client.search(searchQuery, nextCursor);
+        if (generation !== rootGeneration.current) return;
         setRows((current) => [
           ...current,
           ...page.nodes.map((hit) => ({ node: hit.node, snippet: hit.snippet })),
@@ -239,26 +255,29 @@ export function KnowledgeBrowser({ client, parentId, extensions, rootId = null }
         setNextCursor(page.nextCursor);
       } else {
         const page = await client.list(folderId, nextCursor);
+        if (generation !== rootGeneration.current) return;
         setRows((current) => [...current, ...page.nodes.map((node) => ({ node }))]);
         setNextCursor(page.nextCursor);
       }
     } catch {
-      setStatus('Could not load earlier records.');
+      if (generation === rootGeneration.current) setStatus('Could not load earlier records.');
     }
   }
 
   async function submitSearch() {
     const text = query.trim();
     if (!text) return;
+    const generation = rootGeneration.current;
     try {
       const page = await client.search(text);
+      if (generation !== rootGeneration.current) return;
       setSearchQuery(text);
       setRows(page.nodes.map((hit) => ({ node: hit.node, snippet: hit.snippet })));
       setNextCursor(page.nextCursor);
       setSelected(null);
       setLoadError(null);
     } catch {
-      setStatus('Could not search.');
+      if (generation === rootGeneration.current) setStatus('Could not search.');
     }
   }
 
@@ -270,17 +289,21 @@ export function KnowledgeBrowser({ client, parentId, extensions, rootId = null }
       setStatus('Could not keep the line endings.');
       return;
     }
+    const generation = rootGeneration.current;
     try {
       await client.saveText(selected.node.id, body, selected.version);
+      if (generation !== rootGeneration.current) return;
       let fresh: KnowledgeRead;
       try {
         fresh = await client.read(selected.node.id);
       } catch {
+        if (generation !== rootGeneration.current) return;
         setSelected(null);
         setEditing(false);
         setStatus('Saved, but the new revision is not readable.');
         return;
       }
+      if (generation !== rootGeneration.current) return;
       if (fresh.body === null) {
         setSelected(null);
         setEditing(false);
@@ -298,6 +321,7 @@ export function KnowledgeBrowser({ client, parentId, extensions, rootId = null }
       }
       setStatus(null);
     } catch (error) {
+      if (generation !== rootGeneration.current) return;
       if (isKnowledgeVersionConflict(error)) {
         setConflict(error.currentVersion);
         return;
@@ -307,12 +331,14 @@ export function KnowledgeBrowser({ client, parentId, extensions, rootId = null }
   }
 
   async function importChosen(file: File) {
+    const generation = rootGeneration.current;
     try {
       const node = await client.importFile(folderId, file);
+      if (generation !== rootGeneration.current) return;
       setRows((current) => [{ node }, ...current]);
       setStatus(null);
     } catch {
-      setStatus('Could not import that file.');
+      if (generation === rootGeneration.current) setStatus('Could not import that file.');
     }
   }
 

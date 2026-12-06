@@ -119,7 +119,7 @@ const DOCUMENT: &str = r#"<!DOCTYPE html>
 {{host_style}}
 <link rel="stylesheet" href="{{asset_base}}reader.css">
 </head>
-<body><meta name="omni-reader-pin" content="127eff70e5a3c937c77fc5034098febe3491ec48 ce9a5e1f993bfe800326285b634db116f5ae0f826fbc025c8fd2417b3928c89b 8a5d2fa242a88d9eaf7beb42f280b5dc0691f9c9076a8261822bfb57d727f714">
+<body><meta name="omni-reader-pin" content="127eff70e5a3c937c77fc5034098febe3491ec48 ce9a5e1f993bfe800326285b634db116f5ae0f826fbc025c8fd2417b3928c89b cb9e61b6007bb778665bffbf7151a7cce0a5ae7faf31286deb0bb68cd060d124">
 <div role="toolbar" aria-label="Library"><button id="omni-switch-library" type="button">Switch library</button></div>
 <p id="omni-shell-ready">Omni Knowledge</p>
 <div id="knowledge-ui"></div>
@@ -131,6 +131,8 @@ const DOCUMENT: &str = r#"<!DOCTYPE html>
 <script>
 window.__pending = {};
 window.__formSeq = 0;
+window.__hostSeq = 0;
+window.__formId = '';
 window.omniAwait = function (id, done) { window.__pending[id] = done; };
 window.__historySeq = 0;
 window.__historyRequest = null;
@@ -185,10 +187,31 @@ document.addEventListener('click', function (event) {
   omniHistoryStatus('Loading history.');
   if (window.nsh) window.nsh.postMessage(JSON.stringify({op:'history', id:window.__historyRequest, path:window.__historyPath}));
 });
+function omniResetLibraryBoundary() {
+  for (var pendingId in window.__pending) delete window.__pending[pendingId];
+  window.__formId = 'boundary-' + (++window.__formSeq);
+  window.__historyRequest = 'boundary-history-' + (++window.__historySeq);
+  window.__historyPath = null;
+  omniHistoryStatus('Select a page.');
+  var hits = document.getElementById('omni-hits');
+  if (hits) hits.textContent = '';
+  var grep = document.getElementById('omni-grep');
+  if (grep) grep.value = '';
+  var tags = document.getElementById('omni-tags');
+  if (tags) tags.value = '';
+  var refreshStatus = document.getElementById('omni-refresh-status');
+  if (refreshStatus) refreshStatus.textContent = '';
+  var ready = document.getElementById('omni-shell-ready');
+  if (ready) ready.textContent = 'Omni Knowledge';
+}
 window.addEventListener('message', function (event) {
   if (typeof event.data !== 'string') return;
   var value = null;
   try { value = JSON.parse(event.data); } catch (error) { value = null; }
+  if (value && value.op === 'library' && typeof value.root === 'string') {
+    omniResetLibraryBoundary();
+    return;
+  }
   if (value && typeof value.id === 'string' && window.__pending[value.id]) {
     var done = window.__pending[value.id];
     delete window.__pending[value.id];
@@ -209,33 +232,6 @@ window.addEventListener('message', function (event) {
     var hits = document.getElementById('omni-hits');
     if (hits) hits.textContent = event.data;
     return;
-  }
-  if (!value || !value.id) {
-    if (event.data.indexOf('ungoverned_source') >= 0) {
-      var node = document.getElementById('omni-shell-ready');
-      if (node) node.textContent = event.data;
-      if (window.nsh) window.nsh.postMessage(JSON.stringify({op:'seen', text: event.data}));
-      return;
-    }
-    if (event.data.indexOf('"op":"refresh"') >= 0) {
-      var status = document.getElementById('omni-refresh-status');
-      if (status) {
-        var refreshValue = null;
-        try { refreshValue = JSON.parse(event.data); } catch (error) { refreshValue = null; }
-        var offKey = '"embed' + 'dings":false';
-        var onKey = '"embed' + 'dings":true';
-        if (!refreshValue || refreshValue.error || event.data.indexOf(onKey) >= 0 || event.data.indexOf(offKey) < 0) {
-          status.textContent = 'Refresh failed.';
-        } else {
-          var sentence = refreshValue.complete ? 'Index refreshed.' : 'Refresh incomplete.';
-          if (refreshValue.complete && typeof refreshValue.files === 'number') {
-            sentence += ' ' + refreshValue.files + ' files.';
-          }
-          sentence += ' Embeddings off.';
-          status.textContent = sentence;
-        }
-      }
-    }
   }
 });
 </script>
@@ -281,7 +277,27 @@ window.addEventListener('message', function (event) {
 <script>
 var refresh = document.getElementById('omni-refresh');
 if (refresh) refresh.addEventListener('click', function () {
-  if (window.nsh) window.nsh.postMessage(JSON.stringify({op:'refresh'}));
+  var refreshId = 'h' + (++window.__hostSeq);
+  window.omniAwait(refreshId, function (data) {
+    if (data.indexOf('"op":"refresh"') < 0) return;
+    var status = document.getElementById('omni-refresh-status');
+    if (!status) return;
+    var refreshValue = null;
+    try { refreshValue = JSON.parse(data); } catch (error) { refreshValue = null; }
+    var offKey = '"embed' + 'dings":false';
+    var onKey = '"embed' + 'dings":true';
+    if (!refreshValue || refreshValue.error || data.indexOf(onKey) >= 0 || data.indexOf(offKey) < 0) {
+      status.textContent = 'Refresh failed. ' + data;
+    } else {
+      var sentence = refreshValue.complete ? 'Index refreshed.' : 'Refresh incomplete.';
+      if (refreshValue.complete && typeof refreshValue.files === 'number') {
+        sentence += ' ' + refreshValue.files + ' files.';
+      }
+      sentence += ' Embeddings off. ' + data;
+      status.textContent = sentence;
+    }
+  });
+  if (window.nsh) window.nsh.postMessage(JSON.stringify({op:'refresh', id: refreshId}));
 });
 var switchLibrary = document.getElementById('omni-switch-library');
 if (switchLibrary) switchLibrary.addEventListener('click', function () {
@@ -302,7 +318,14 @@ if (form) form.addEventListener('submit', function (event) {
   window.__formId = 'f' + (++window.__formSeq);
   if (window.nsh) window.nsh.postMessage(JSON.stringify({op:'filter', id: window.__formId, grep: grep ? grep.value : '', tags: list}));
 });
-if (window.nsh) window.nsh.postMessage(JSON.stringify({op:'read', path:'raw/hello.md'}));
+var initialReadId = 'h' + (++window.__hostSeq);
+window.omniAwait(initialReadId, function (data) {
+  if (data.indexOf('ungoverned_source') < 0) return;
+  var node = document.getElementById('omni-shell-ready');
+  if (node) node.textContent = data;
+  if (window.nsh) window.nsh.postMessage(JSON.stringify({op:'seen', text: data}));
+});
+if (window.nsh) window.nsh.postMessage(JSON.stringify({op:'read', path:'raw/hello.md', id: initialReadId}));
 </script>
 </body>
 </html>
@@ -376,6 +399,25 @@ mod tests {
         assert!(!html.contains("published"));
         assert!(!html.contains("Import"));
         assert!(!html.contains("Edit"));
+    }
+
+    #[test]
+    fn library_boundary_resets_host_chrome_and_pending_replies() {
+        let html = document();
+        assert!(html.contains("value.op === 'library'"));
+        assert!(html.contains("omniResetLibraryBoundary"));
+        assert!(html.contains("delete window.__pending[pendingId]"));
+        assert!(html.contains("hits.textContent = ''"));
+        assert!(html.contains("grep.value = ''"));
+        assert!(html.contains("tags.value = ''"));
+        assert!(html.contains("refreshStatus.textContent = ''"));
+        assert!(html.contains("ready.textContent = 'Omni Knowledge'"));
+        assert!(html.contains("window.__formId = 'boundary-'"));
+        assert!(html.contains("window.__historyRequest = 'boundary-history-'"));
+        assert!(html.contains("window.__historyPath = null"));
+        assert!(html.contains("omniHistoryStatus('Select a page.')"));
+        assert!(html.contains("op:'refresh', id: refreshId"));
+        assert!(html.contains("op:'read', path:'raw/hello.md', id: initialReadId"));
     }
 
     #[test]
