@@ -69,7 +69,8 @@ const readNodes = `({
     const beside = bodyBox.right <= factsBox.left + 1;
     return window.innerWidth + ':' + (beside ? 'beside' : 'stacked');
   })(),
-  draft: (() => { const el = document.querySelector('textarea[aria-label="Page body"]'); return el ? el.value : ''; })()
+  draft: (() => { const el = document.querySelector('textarea[aria-label="Page body"]'); return el ? el.value : ''; })(),
+  settings: document.getElementById('omni-refresh-status') ? document.getElementById('omni-refresh-status').textContent : ''
 })`;
 
 async function snapshot() {
@@ -291,6 +292,15 @@ for await (const chunk of process.stdin) {
         return el.value.includes(${needle}) ? "ok" : "lost";
       })()`);
       if (restored !== "ok") throw new Error(`undo ${restored}`);
+    } else if (command.press) {
+      const encoded = JSON.stringify(command.press);
+      const clicked = await evaluate(`(() => {
+        const el = document.querySelector(${encoded});
+        if (!el) return false;
+        el.click();
+        return true;
+      })()`);
+      if (!clicked) throw new Error(`press ${command.press}`);
     } else if (command.exit) {
       socket.close();
       process.exit(0);

@@ -48,6 +48,10 @@ fn main() {
             show_filter_hits();
             return;
         }
+        Some("--settings") => {
+            show_lexical_refresh();
+            return;
+        }
         _ => {}
     }
     let work = env::temp_dir().join(format!("omni-shell-harness-{}", std::process::id()));
@@ -144,6 +148,13 @@ fn main() {
     if !filters.success() {
         std::process::exit(filters.code().unwrap_or(1));
     }
+    let settings = Command::new(env::current_exe().expect("harness"))
+        .arg("--settings")
+        .status()
+        .expect("settings harness");
+    if !settings.success() {
+        std::process::exit(settings.code().unwrap_or(1));
+    }
 }
 
 #[derive(Debug)]
@@ -154,6 +165,7 @@ struct Shown {
     history: String,
     fact_pairs: BTreeMap<String, String>,
     layout: String,
+    settings: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -355,6 +367,7 @@ fn read_snap(lines: &mut impl Iterator<Item = std::io::Result<String>>) -> Snap 
             history: text_at(&value, "/nodes/history"),
             fact_pairs: fact_pairs_at(&value, "/nodes/factPairs"),
             layout: text_at(&value, "/nodes/layout"),
+            settings: text_at(&value, "/nodes/settings"),
         },
         draft: text_at(&value, "/nodes/draft"),
     }
@@ -2040,6 +2053,200 @@ fn prove_line_endings(
     if failed {
         std::process::exit(1);
     }
+}
+
+/// Answer refresh through the native owner, then the existing filter and bridge replies.
+fn reply_settings(library: &ui_bridge::Library, post: &str) -> Option<String> {
+    let reply = ui_settings::answer(library, post)
+        .or_else(|| ui_filters::answer(library, post))
+        .or_else(|| ui_bridge::answer(library, post))?;
+    Some(omni_shell_page::with_request_id(post, reply))
+}
+
+/// The settings screen reported a complete lexical refresh with embeddings off and a file count.
+fn settings_refreshed(shown: &Shown) -> bool {
+    shown.settings.contains("Index refreshed.")
+        && shown.settings.contains("Embeddings off.")
+        && shown.settings.contains(" files.")
+        && !shown.settings.contains(" 0 files.")
+        && !shown.settings.contains("Refresh failed.")
+}
+
+/// Change a fixture, refresh from the settings screen, and require the new text to be searchable.
+fn show_lexical_refresh() {
+    let work = env::temp_dir().join(format!("omni-shell-settings-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work);
+    fs::create_dir_all(&work).expect("settings dir");
+    let cache = work.join("cache");
+    fs::create_dir(&cache).expect("cache");
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o700)).expect("cache mode");
+    unsafe {
+        env::set_var("OMNI_CACHE_DIR", &cache);
+    }
+    let dir = work.join("library");
+    omni_knowledge::KnowledgeBase::init(&dir, "Settings").expect("library");
+    fs::write(dir.join("raw/hello.md"), "bridge raw hello\n").expect("hello");
+    note(&dir, "raw/kept.md", "note", "servedtoken\n");
+    let library = ui_bridge::open(&dir).expect("open");
+    let indexed = ui_settings::refresh(&library, ui_settings::WALL_MILLIS).expect("seed index");
+    assert!(indexed.complete && !indexed.embeddings && indexed.files > 0);
+    note(&dir, "raw/added.md", "note", "settingsrefreshtoken\n");
+    fs::write(
+        work.join("reader.js"),
+        include_str!("../../reader/dist/reader.js"),
+    )
+    .expect("reader");
+    fs::write(
+        work.join("reader.css"),
+        include_str!("../../reader/dist/reader.css"),
+    )
+    .expect("css");
+    let shown = drive_settings(&work, &library);
+    if !settings_refreshed(&shown)
+        || !shown.reader.contains("settingsrefreshtoken")
+        || !shown.reader.contains("raw/added.md")
+        || shown.reader.contains("Import file")
+    {
+        eprintln!("settings refresh did not make the changed fixture searchable\n{shown:?}");
+        std::process::exit(1);
+    }
+    println!("chromium harness refreshed the changed fixture and found it with embeddings off");
+    let _ = fs::remove_dir_all(&work);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsStage {
+    List,
+    Miss,
+    Refresh,
+    Hit,
+}
+
+/// Drive the settings screen: the new fixture misses, Refresh index publishes it, then search hits.
+fn drive_settings(dir: &Path, library: &ui_bridge::Library) -> Shown {
+    let page = omni_shell_page::document();
+    let stub = "<head><script>window.__posts=[];window.nsh={postMessage:function(data){window.__posts.push(String(data));}};</script>";
+    let page = page.replacen("<head>", stub, 1);
+    let html = dir.join("settings.html");
+    fs::write(&html, page).expect("html");
+    let profile = dir.join("profile-settings");
+    fs::create_dir_all(&profile).expect("profile");
+    let chromium = env::var("CHROMIUM").unwrap_or_else(|_| chromium_bin());
+    let user_data = format!("--user-data-dir={}", profile.display());
+    let mut browser = Command::new(&chromium)
+        .args([
+            "--headless=new",
+            "--disable-gpu",
+            "--no-sandbox",
+            "--window-size=1280,800",
+            "--remote-debugging-port=0",
+            "--remote-allow-origins=*",
+            user_data.as_str(),
+            "about:blank",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap_or_else(|error| {
+            eprintln!("chromium failed to start: {error}");
+            std::process::exit(2);
+        });
+    let port_file = profile.join("DevToolsActivePort");
+    let started = Instant::now();
+    while !port_file.exists() {
+        if started.elapsed() > Duration::from_secs(30) {
+            let _ = browser.kill();
+            let _ = browser.wait();
+            eprintln!("chromium did not open a debugging port");
+            std::process::exit(2);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let node = env::var("NODE").unwrap_or_else(|_| "node".into());
+    let driver = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("drive.mjs");
+    let mut drive = Command::new(node)
+        .arg(driver)
+        .arg(&port_file)
+        .arg(html_url(&html))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("node");
+    let mut input = drive.stdin.take().expect("stdin");
+    let output = drive.stdout.take().expect("stdout");
+    let mut lines = BufReader::new(output).lines();
+    let mut snap = read_snap(&mut lines);
+    let mut seen = 0usize;
+    let mut searched = false;
+    let mut stage = SettingsStage::List;
+    let deadline = Instant::now();
+    loop {
+        if deadline.elapsed() > Duration::from_secs(120) {
+            let _ = browser.kill();
+            let _ = browser.wait();
+            eprintln!("harness timed out before settings refresh finished\n{snap:?}");
+            std::process::exit(1);
+        }
+        while seen < snap.posts.len() {
+            let post = snap.posts[seen].clone();
+            seen += 1;
+            if post.contains("\"op\":\"search\"") {
+                searched = true;
+            }
+            if let Some(reply) = reply_settings(library, &post) {
+                writeln!(input, "{}", serde_json::json!({"deliver": reply})).expect("deliver");
+                snap = read_snap(&mut lines);
+            }
+        }
+        match stage {
+            SettingsStage::List
+                if snap.shown.reader.contains("raw/hello.md")
+                    && snap.shown.reader.contains("raw/added.md") =>
+            {
+                writeln!(
+                    input,
+                    "{}",
+                    serde_json::json!({"key": {"selector": "#knowledge-ui input", "text": "settingsrefreshtoken", "enter": true}})
+                )
+                .expect("search");
+                snap = read_snap(&mut lines);
+                stage = SettingsStage::Miss;
+            }
+            SettingsStage::Miss
+                if searched
+                    && !snap.shown.reader.contains("raw/added.md")
+                    && !snap.shown.reader.contains("settingsrefreshtoken") =>
+            {
+                writeln!(input, "{}", serde_json::json!({"press": "#omni-refresh"}))
+                    .expect("refresh");
+                snap = read_snap(&mut lines);
+                stage = SettingsStage::Refresh;
+            }
+            SettingsStage::Refresh if settings_refreshed(&snap.shown) => {
+                writeln!(input, "{}", serde_json::json!({"click": "Search pages"})).expect("again");
+                snap = read_snap(&mut lines);
+                stage = SettingsStage::Hit;
+            }
+            SettingsStage::Hit
+                if snap.shown.reader.contains("settingsrefreshtoken")
+                    && snap.shown.reader.contains("raw/added.md")
+                    && settings_refreshed(&snap.shown) =>
+            {
+                break;
+            }
+            _ => {
+                std::thread::sleep(Duration::from_millis(50));
+                writeln!(input, "{}", serde_json::json!({"snap": true})).expect("snap");
+                snap = read_snap(&mut lines);
+            }
+        }
+    }
+    writeln!(input, "{}", serde_json::json!({"exit": true})).expect("exit");
+    let _ = drive.wait();
+    let _ = browser.kill();
+    let _ = browser.wait();
+    snap.shown
 }
 
 fn note(dir: &Path, rel: &str, tags: &str, body: &str) {

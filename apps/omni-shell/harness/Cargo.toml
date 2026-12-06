@@ -11,6 +11,7 @@ omni-shell-page = { path = "../page" }
 omni-knowledge = { path = "../../.." }
 ui-bridge = { path = "../../../crates/ui-bridge" }
 ui-filters = { path = "../../../crates/ui-filters" }
+ui-settings = { path = "../../../crates/ui-settings" }
 knowledge-core = { path = "../../../crates/knowledge-core" }
 knowledge-history = { path = "../../../crates/knowledge-history" }
 knowledge-storage = { path = "../../../crates/knowledge-storage" }

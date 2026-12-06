@@ -11,8 +11,12 @@ pub const WALL_MILLIS: u64 = 60_000;
 /// Result of one native lexical refresh.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Status {
+    /// True when this call published a generation.
     pub complete: bool,
+    /// Always false. A native report that enables embeddings is [`Error::Native`].
     pub embeddings: bool,
+    /// Admitted files in the generation this call published. Zero when `complete` is false.
+    pub files: usize,
 }
 
 /// A reader refresh failed closed.
@@ -36,6 +40,7 @@ pub fn refresh(library: &ui_bridge::Library, max_millis: u64) -> Result<Status, 
     Ok(Status {
         complete: report.complete,
         embeddings: false,
+        files: report.files,
     })
 }
 
@@ -54,6 +59,7 @@ pub fn answer(library: &ui_bridge::Library, message: &str) -> Option<String> {
             "op": "refresh",
             "complete": status.complete,
             "embeddings": status.embeddings,
+            "files": status.files,
         })
         .to_string(),
         Err(error) => serde_json::json!({
@@ -70,6 +76,7 @@ pub fn answer(library: &ui_bridge::Library, message: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// A changed fixture stays unsearchable until refresh, and a refused refresh publishes nothing.
     #[test]
     fn fixture_refresh_is_searchable_and_a_budget_refusal_keeps_the_previous_generation() {
         let dir = tempfile_dir();
@@ -83,6 +90,7 @@ mod tests {
         let indexed = refresh(&library, WALL_MILLIS).unwrap();
         assert!(indexed.complete);
         assert!(!indexed.embeddings);
+        assert!(indexed.files > 0);
         assert!(hit(&dir, "raw/kept.md", "servedtoken", "grep"));
 
         std::fs::write(
@@ -93,6 +101,7 @@ mod tests {
         let incomplete = refresh(&library, 0).unwrap();
         assert!(!incomplete.complete);
         assert!(!incomplete.embeddings);
+        assert_eq!(incomplete.files, 0);
         assert!(
             hit(&dir, "raw/kept.md", "servedtoken", "grep"),
             "previous generation still serves the indexed file"
@@ -105,12 +114,19 @@ mod tests {
         let done = refresh(&library, WALL_MILLIS).unwrap();
         assert!(done.complete);
         assert!(!done.embeddings);
+        assert!(
+            done.files > indexed.files,
+            "published files did not grow: {} then {}",
+            indexed.files,
+            done.files
+        );
         assert!(hit(&dir, "raw/added.md", "unservedtoken", "grep"));
         assert!(hit(&dir, "raw/added.md", "unservedtoken", "bm25"));
 
         let reply = answer(&library, r#"{"op":"refresh","max_millis":0}"#).unwrap();
         assert!(reply.contains("\"complete\":false"), "{reply}");
         assert!(reply.contains("\"embeddings\":false"), "{reply}");
+        assert!(reply.contains("\"files\":0"), "{reply}");
         assert!(!reply.contains("published"), "{reply}");
         assert!(answer(&library, r#"{"op":"read"}"#).is_none());
         let _ = std::fs::remove_dir_all(&dir);

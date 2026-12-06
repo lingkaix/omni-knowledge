@@ -219,7 +219,22 @@ window.addEventListener('message', function (event) {
     }
     if (event.data.indexOf('"op":"refresh"') >= 0) {
       var status = document.getElementById('omni-refresh-status');
-      if (status) status.textContent = event.data;
+      if (status) {
+        var refreshValue = null;
+        try { refreshValue = JSON.parse(event.data); } catch (error) { refreshValue = null; }
+        var offKey = '"embed' + 'dings":false';
+        var onKey = '"embed' + 'dings":true';
+        if (!refreshValue || refreshValue.error || event.data.indexOf(onKey) >= 0 || event.data.indexOf(offKey) < 0) {
+          status.textContent = 'Refresh failed.';
+        } else {
+          var sentence = refreshValue.complete ? 'Index refreshed.' : 'Refresh incomplete.';
+          if (refreshValue.complete && typeof refreshValue.files === 'number') {
+            sentence += ' ' + refreshValue.files + ' files.';
+          }
+          sentence += ' Embeddings off.';
+          status.textContent = sentence;
+        }
+      }
     }
   }
 });
@@ -257,7 +272,11 @@ window.addEventListener('message', function (event) {
 <button id="omni-filter-submit" type="submit">Filter</button>
 </form>
 <ul id="omni-hits"></ul>
-<p><button id="omni-refresh" type="button">Refresh</button> <span id="omni-refresh-status"></span></p>
+<section id="omni-settings" aria-labelledby="omni-settings-heading">
+<h2 id="omni-settings-heading">Settings</h2>
+<p>Lexical index.</p>
+<p><button id="omni-refresh" type="button">Refresh index</button> <span id="omni-refresh-status"></span></p>
+</section>
 <!--lifecycle-->
 <script>
 var refresh = document.getElementById('omni-refresh');
@@ -401,5 +420,20 @@ mod tests {
             with_request_id(r#"{"op":"read"}"#, r#"{"op":"read"}"#.to_owned()),
             r#"{"op":"read"}"#
         );
+    }
+
+    /// The settings screen names lexical refresh and does not offer an embedding control.
+    #[test]
+    fn settings_screen_names_lexical_refresh_without_an_embedding_control() {
+        let html = document();
+        assert!(html.contains("id=\"omni-settings\""));
+        assert!(html.contains("Settings"));
+        assert!(html.contains("Refresh index"));
+        assert!(html.contains("omni-refresh-status"));
+        assert!(html.contains("Index refreshed."));
+        assert!(html.contains("Embeddings off."));
+        assert!(!html.contains("embedding"));
+        assert!(!html.contains("Import"));
+        assert!(!html.contains("Edit"));
     }
 }

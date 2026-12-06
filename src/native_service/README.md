@@ -194,6 +194,7 @@ Retain that same live Claim until the last archive/range/result is destroyed, th
 `prepare_corpus_refresh` initializes the existing kernel runtime before queue admission and returns the existing owned refresh job.
 Its `activate_corpus` builds, seals, selects and retires through the existing tuple owner; the caller still settles the same real job after all consumers.
 `reader_settings::refresh_lexical` and the ordinary lexical CLI index select the local owner directly and share one deadline between inventory and activation.
+A complete refresh reports that generation's admitted file count and does not enable embeddings.
 The CLI index uses the native stream and returns a bounded warning summary.
 Local CLI list and status can read the published native generation without refreshing it.
 An expired preselection draft keeps the previous selector and retains its native failure through collection and job settlement.

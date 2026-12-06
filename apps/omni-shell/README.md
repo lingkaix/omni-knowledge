@@ -19,6 +19,7 @@ A grep with no tags returns each file that contains the text and omits each file
 Tag intersection keeps a file that has every requested tag and omits a file that misses one.
 
 Refresh calls the native refresh owner for this library. Embeddings stay off. The reader does not build an index. A refresh that hits the native wall-time budget is incomplete, and search keeps serving the previous generation.
+The Settings screen's Refresh index control is that call. A complete refresh shows the published file count, and a file written after the previous generation becomes searchable only then.
 
 The editor's native Save action can bind an exact `saveText` message with `ui_bridge::bind_curator` on the selected bridge library.
 Send the approved message to `ui_bridge::answer` with `library_id`, the logical `page_id` from the published read, `expected_version` set to the accepted OID, and `body` set to the full authored Markdown.

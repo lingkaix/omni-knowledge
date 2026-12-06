@@ -752,20 +752,29 @@ pub struct LexicalRefresh {
     pub complete: bool,
     /// Whether embedding work was enabled. Lexical refresh always reports false.
     pub embeddings: bool,
+    /// Admitted files in the generation this call published.
+    ///
+    /// Zero when this call did not publish a generation. Search keeps the previous selector.
+    pub files: usize,
 }
 
 /// Refreshes one local library within the caller's wall-time budget using the native owner.
+///
 /// A budget refusal or incomplete inventory returns an incomplete result with the previous selector.
+/// Embeddings stay off. `files` counts the generation this call published.
 pub fn refresh_lexical(root: &Path, max_millis: u64) -> Result<LexicalRefresh> {
     let result = index_local(root, max_millis, false);
-    let complete = match result {
-        Ok(_) => true,
-        Err(error) if refresh_budget_refused(&error) || error.is::<IncompleteInventory>() => false,
+    let (complete, files) = match result {
+        Ok(report) => (true, report.files),
+        Err(error) if refresh_budget_refused(&error) || error.is::<IncompleteInventory>() => {
+            (false, 0)
+        }
         Err(error) => return Err(error),
     };
     Ok(LexicalRefresh {
         complete,
         embeddings: false,
+        files,
     })
 }
 
