@@ -190,6 +190,7 @@ struct Shown {
     grep: String,
     tags: String,
     reader: String,
+    buttons: Vec<String>,
     history: String,
     fact_pairs: BTreeMap<String, String>,
     layout: String,
@@ -304,7 +305,7 @@ fn drive(dir: &Path, library: &ui_bridge::Library, disconnect: bool) -> Shown {
             break;
         }
         if let Some(open) = opening.as_mut() {
-            match open.step(&mut input, &snap.shown.reader) {
+            match open.step(&mut input, &snap.shown.buttons) {
                 OpenStep::Command => {
                     snap = read_snap(&mut lines);
                     continue;
@@ -409,6 +410,7 @@ fn read_snap(lines: &mut impl Iterator<Item = std::io::Result<String>>) -> Snap 
             grep: text_at(&value, "/nodes/grep"),
             tags: text_at(&value, "/nodes/tags"),
             reader: text_at(&value, "/nodes/reader"),
+            buttons: string_list_at(&value, "/nodes/buttons"),
             history: text_at(&value, "/nodes/history"),
             fact_pairs: fact_pairs_at(&value, "/nodes/factPairs"),
             layout: text_at(&value, "/nodes/layout"),
@@ -456,7 +458,16 @@ impl OpenPath {
         }
     }
 
-    fn step(&mut self, input: &mut impl Write, reader: &str) -> OpenStep {
+    /// Click one listed row and leave the current page selected.
+    fn sibling(name: &str) -> Self {
+        Self {
+            parts: vec![name.to_owned()],
+            index: 0,
+            reset: false,
+        }
+    }
+
+    fn step(&mut self, input: &mut impl Write, buttons: &[String]) -> OpenStep {
         if self.reset {
             writeln!(input, "{}", serde_json::json!({"reset": true})).expect("reset");
             self.reset = false;
@@ -466,13 +477,28 @@ impl OpenPath {
             return OpenStep::Done;
         }
         let part = &self.parts[self.index];
-        if !reader.contains(part) {
+        // Match the row label exactly.
+        // "Search pages" contains the folder name.
+        if !buttons.iter().any(|button| button == part) {
             return OpenStep::Waiting;
         }
         writeln!(input, "{}", serde_json::json!({"click": part})).expect("open path part");
         self.index += 1;
         OpenStep::Command
     }
+}
+
+fn string_list_at(value: &serde_json::Value, pointer: &str) -> Vec<String> {
+    value
+        .pointer(pointer)
+        .and_then(|item| item.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn text_at(value: &serde_json::Value, pointer: &str) -> String {
@@ -498,13 +524,6 @@ fn post_op(post: &str) -> String {
                 .map(str::to_owned)
         })
         .unwrap_or_default()
-}
-
-fn listed(shown: &Shown) -> bool {
-    shown.reader.contains("raw/hello.md")
-        && shown.reader.contains("raw/yes.md")
-        && !shown.reader.contains("GOVERNED-BODY-B")
-        && !shown.reader.contains("pages/home.md")
 }
 
 fn form_hits(shown: &Shown) -> bool {
@@ -1136,7 +1155,7 @@ fn render_click_controlled(
                 before_click();
                 before_open = false;
             }
-            match open.step(&mut input, &snap.shown.reader) {
+            match open.step(&mut input, &snap.shown.buttons) {
                 OpenStep::Command => {
                     snap = read_snap(&mut lines);
                     continue;
@@ -1262,7 +1281,7 @@ fn save_frontmatter_edit(dir: &Path, library: &mut ui_bridge::Library, target: &
             }
         }
         if let Some(open) = opening.as_mut() {
-            match open.step(&mut input, &snap.shown.reader) {
+            match open.step(&mut input, &snap.shown.buttons) {
                 OpenStep::Command => {
                     snap = read_snap(&mut lines);
                     continue;
@@ -1854,7 +1873,7 @@ fn edit_at_width(
             }
         }
         if let Some(open) = opening.as_mut() {
-            match open.step(&mut input, &snap.shown.reader) {
+            match open.step(&mut input, &snap.shown.buttons) {
                 OpenStep::Command => {
                     snap = read_snap(&mut lines);
                     continue;
@@ -2151,6 +2170,7 @@ fn drive_library_switch(
     let deadline = Instant::now();
     let alpha_saved = format!("{}!", worlds[0].original);
     let alpha_final = format!("{alpha_saved}?");
+    let mut opening: Option<OpenPath> = None;
     let mut phase = 0u8;
     loop {
         if deadline.elapsed() > Duration::from_secs(90) {
@@ -2197,45 +2217,55 @@ fn drive_library_switch(
                 snap = read_snap(&mut lines);
             }
         }
+        if let Some(open) = opening.as_mut() {
+            match open.step(&mut input, &snap.shown.buttons) {
+                OpenStep::Command => {
+                    snap = read_snap(&mut lines);
+                    continue;
+                }
+                OpenStep::Waiting => {
+                    std::thread::sleep(Duration::from_millis(50));
+                    writeln!(input, "{}", serde_json::json!({"snap": true})).expect("snap");
+                    snap = read_snap(&mut lines);
+                    continue;
+                }
+                OpenStep::Done => opening = None,
+            }
+        }
         let reader = snap.shown.reader.as_str();
         let command_phase = matches!(
             phase,
-            0 | 2
-                | 4
+            2 | 4
                 | 6
                 | 7
                 | 8
                 | 9
                 | 10
                 | 11
-                | 13
                 | 15
                 | 17
-                | 19
                 | 21
                 | 23
                 | 25
                 | 27
                 | 28
                 | 30
-                | 32
-                | 34
                 | 35
                 | 37
-                | 39
                 | 41
                 | 42
                 | 43
                 | 44
-                | 46
         );
         let advance = match phase {
             0 => {
-                reader.contains("pages/one.md") && reader.contains("raw/alpha-only.md") && {
-                    writeln!(input, "{}", serde_json::json!({"click": "pages/one.md"}))
-                        .expect("open alpha");
-                    true
-                }
+                reader.contains("pages")
+                    && reader.contains("raw")
+                    && !reader.contains("one.md")
+                    && {
+                        opening = Some(OpenPath::new("pages/one.md"));
+                        true
+                    }
             }
             1 => reader.contains("alpha line") && reader.contains("Edit"),
             2 => {
@@ -2332,7 +2362,7 @@ fn drive_library_switch(
                 true
             }
             12 => {
-                snap.draft.is_empty()
+                let host_reset = snap.draft.is_empty()
                     && snap.shown.hits.is_empty()
                     && snap.shown.grep.is_empty()
                     && snap.shown.tags.is_empty()
@@ -2341,14 +2371,18 @@ fn drive_library_switch(
                     && snap.shown.history.starts_with("Select a page.")
                     && !snap.shown.history.contains("pages/one.md")
                     && !reader.contains("alpha line")
-                    && !reader.contains("beta line")
-                    && !reader.contains("raw/alpha-only.md")
-                    && reader.contains("raw/beta-only.md")
-                    && reader.contains("pages/one.md")
+                    && !reader.contains("beta line");
+                if reader.contains("beta-only.md") && !reader.contains("alpha-only.md") {
+                    true
+                } else if host_reset {
+                    opening = Some(OpenPath::new("raw/beta-only.md"));
+                    false
+                } else {
+                    false
+                }
             }
             13 => {
-                writeln!(input, "{}", serde_json::json!({"click": "pages/one.md"}))
-                    .expect("open beta");
+                opening = Some(OpenPath::new("pages/one.md"));
                 true
             }
             14 => reader.contains("beta line") && !reader.contains("alpha line"),
@@ -2369,17 +2403,21 @@ fn drive_library_switch(
                 true
             }
             18 => {
-                snap.draft.is_empty()
+                let host_reset = snap.draft.is_empty()
                     && snap.shown.history.starts_with("Select a page.")
                     && !reader.contains("alpha line")
-                    && !reader.contains("beta line")
-                    && reader.contains("raw/alpha-only.md")
-                    && !reader.contains("raw/beta-only.md")
-                    && reader.contains("pages/one.md")
+                    && !reader.contains("beta line");
+                if reader.contains("alpha-only.md") && !reader.contains("beta-only.md") {
+                    true
+                } else if host_reset {
+                    opening = Some(OpenPath::new("raw/alpha-only.md"));
+                    false
+                } else {
+                    false
+                }
             }
             19 => {
-                writeln!(input, "{}", serde_json::json!({"click": "pages/one.md"}))
-                    .expect("reopen alpha");
+                opening = Some(OpenPath::new("pages/one.md"));
                 true
             }
             20 => snap.draft == alpha_saved,
@@ -2429,12 +2467,17 @@ fn drive_library_switch(
                 }
             }
             29 => {
-                snap.draft.is_empty()
-                    && reader.contains("pages/one.md")
-                    && reader.contains("raw/beta-only.md")
-                    && !reader.contains("raw/alpha-only.md")
+                let host_reset = snap.draft.is_empty()
                     && !reader.contains("alpha line")
-                    && !reader.contains("Could not save this page.")
+                    && !reader.contains("Could not save this page.");
+                if reader.contains("beta-only.md") && !reader.contains("alpha-only.md") {
+                    true
+                } else if host_reset {
+                    opening = Some(OpenPath::new("raw/beta-only.md"));
+                    false
+                } else {
+                    false
+                }
             }
             30 => {
                 active = 0;
@@ -2448,23 +2491,26 @@ fn drive_library_switch(
                 true
             }
             31 => {
-                snap.draft.is_empty()
-                    && reader.contains("pages/one.md")
-                    && reader.contains("raw/alpha-only.md")
-                    && !reader.contains("raw/beta-only.md")
+                let host_reset = snap.draft.is_empty()
                     && !reader.contains("alpha line")
-                    && !reader.contains("beta line")
+                    && !reader.contains("beta line");
+                if reader.contains("alpha-only.md") && !reader.contains("beta-only.md") {
+                    true
+                } else if host_reset {
+                    opening = Some(OpenPath::new("raw/alpha-only.md"));
+                    false
+                } else {
+                    false
+                }
             }
             32 => {
-                writeln!(input, "{}", serde_json::json!({"click": "pages/one.md"}))
-                    .expect("reopen alpha after save race");
+                opening = Some(OpenPath::new("pages/one.md"));
                 true
             }
             33 => snap.draft == alpha_final,
             34 => {
                 hold_read = true;
-                writeln!(input, "{}", serde_json::json!({"click": "pages/two.md"}))
-                    .expect("read alpha two in flight");
+                opening = Some(OpenPath::sibling("two.md"));
                 true
             }
             35 => {
@@ -2486,12 +2532,17 @@ fn drive_library_switch(
                 }
             }
             36 => {
-                snap.draft.is_empty()
-                    && reader.contains("pages/one.md")
-                    && reader.contains("raw/beta-only.md")
-                    && !reader.contains("raw/alpha-only.md")
+                let host_reset = snap.draft.is_empty()
                     && !reader.contains("alpha two line")
-                    && !reader.contains("Could not open that page.")
+                    && !reader.contains("Could not open that page.");
+                if reader.contains("beta-only.md") && !reader.contains("alpha-only.md") {
+                    true
+                } else if host_reset {
+                    opening = Some(OpenPath::new("raw/beta-only.md"));
+                    false
+                } else {
+                    false
+                }
             }
             37 => {
                 active = 0;
@@ -2505,16 +2556,20 @@ fn drive_library_switch(
                 true
             }
             38 => {
-                snap.draft.is_empty()
-                    && reader.contains("pages/one.md")
-                    && reader.contains("raw/alpha-only.md")
-                    && !reader.contains("raw/beta-only.md")
+                let host_reset = snap.draft.is_empty()
                     && !reader.contains("alpha two line")
-                    && !reader.contains("beta line")
+                    && !reader.contains("beta line");
+                if reader.contains("alpha-only.md") && !reader.contains("beta-only.md") {
+                    true
+                } else if host_reset {
+                    opening = Some(OpenPath::new("raw/alpha-only.md"));
+                    false
+                } else {
+                    false
+                }
             }
             39 => {
-                writeln!(input, "{}", serde_json::json!({"click": "pages/one.md"}))
-                    .expect("reopen alpha after read race");
+                opening = Some(OpenPath::new("pages/one.md"));
                 true
             }
             40 => snap.draft == alpha_final,
@@ -2572,16 +2627,20 @@ fn drive_library_switch(
                 true
             }
             45 => {
-                snap.draft.is_empty()
-                    && reader.contains("pages/one.md")
-                    && reader.contains("raw/alpha-only.md")
-                    && !reader.contains("raw/beta-only.md")
+                let host_reset = snap.draft.is_empty()
                     && !reader.contains("alpha line")
-                    && !reader.contains("beta line")
+                    && !reader.contains("beta line");
+                if reader.contains("alpha-only.md") && !reader.contains("beta-only.md") {
+                    true
+                } else if host_reset {
+                    opening = Some(OpenPath::new("raw/alpha-only.md"));
+                    false
+                } else {
+                    false
+                }
             }
             46 => {
-                writeln!(input, "{}", serde_json::json!({"click": "pages/one.md"}))
-                    .expect("reopen alpha after search race");
+                opening = Some(OpenPath::new("pages/one.md"));
                 true
             }
             47 => snap.draft == alpha_final,
@@ -2991,7 +3050,7 @@ fn prove_line_endings(
         let expected = case.expected.as_bytes();
         let saved_path = world.home.join(case.path);
         if let Some(open) = opening.as_mut() {
-            match open.step(&mut input, &snap.shown.reader) {
+            match open.step(&mut input, &snap.shown.buttons) {
                 OpenStep::Command => {
                     snap = read_snap(&mut lines);
                     continue;

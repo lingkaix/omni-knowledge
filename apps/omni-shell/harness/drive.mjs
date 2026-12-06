@@ -49,6 +49,7 @@ const readNodes = `({
   grep: document.getElementById('omni-grep') ? document.getElementById('omni-grep').value : '',
   tags: document.getElementById('omni-tags') ? document.getElementById('omni-tags').value : '',
   reader: document.getElementById('knowledge-ui') ? document.getElementById('knowledge-ui').textContent : '',
+  buttons: [...document.querySelectorAll('#knowledge-ui button')].map((item) => item.textContent.trim()),
   history: (() => {
     const status = document.getElementById('omni-history-status');
     const rows = [...document.querySelectorAll('#omni-history-list li')].map((item) => item.textContent);
