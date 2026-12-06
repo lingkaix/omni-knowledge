@@ -281,6 +281,28 @@ impl Fixture {
             result.prepared.unwrap().candidate.unwrap()
         })
     }
+
+    /// Apply one native Storage change set to the cited page outside the body-only UI writer.
+    fn apply_native(&self, id: &str, text: Option<String>) {
+        self.check(id, |history, store, scope| {
+            let request = Request {
+                operation_id: id.into(),
+                base: Some(self.base.clone()),
+                destination: Destination::Accepted,
+                changes: vec![Change {
+                    path: PAGE_PATH.into(),
+                    text,
+                }],
+            };
+            let expected = vec![Expected {
+                path: PAGE_PATH.into(),
+                version: store.observe(PAGE_PATH, scope).unwrap(),
+            }];
+            let result = store.apply(history, &request, &expected, scope).unwrap();
+            assert_eq!(result.phase, Phase::SavedLocal);
+            assert!(result.current_matches);
+        })
+    }
 }
 
 /// Exclude one published page through the real manifest exposure boundary.
@@ -1100,6 +1122,74 @@ fn corrupt_history_is_failed() {
         assert_eq!(reply["status"], "failed", "{reply}");
         assert_eq!(reply["entries"], json!([]), "{reply}");
     });
+}
+
+/// A multi-page commit never lists a sibling path that current exposure excludes.
+#[test]
+fn history_drops_sibling_paths_the_reader_cannot_see() {
+    isolated(
+        "history_drops_sibling_paths_the_reader_cannot_see",
+        |fixture| {
+            exclude_page(&fixture.home, NESTED_PAGE_PATH);
+            let reply = answer(&fixture.bridge(), &json!({"op":"history","path":PAGE_PATH}));
+            assert_eq!(reply["status"], "ok", "{reply}");
+            let encoded = reply.to_string();
+            assert!(
+                !encoded.contains("research/sources/cited"),
+                "excluded sibling path leaked into the history payload: {encoded}"
+            );
+            let entries = reply["entries"].as_array().unwrap();
+            assert!(
+                entries.iter().any(|entry| entry["paths"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|path| path == PAGE_PATH)),
+                "the visible requested path stays listed: {reply}"
+            );
+        },
+    );
+}
+
+/// A governed page withheld from the current reader view gets the denied result, never rows.
+#[test]
+fn history_of_a_withheld_page_is_denied() {
+    isolated("history_of_a_withheld_page_is_denied", |fixture| {
+        let withheld = fixture
+            .base_text
+            .replace("sensitivity: normal", "sensitivity: confidential");
+        fixture.apply_native("native-confidential", Some(withheld));
+        let reply = answer(&fixture.bridge(), &json!({"op":"history","path":PAGE_PATH}));
+        assert_eq!(reply["status"], "denied", "{reply}");
+        assert_eq!(reply["entries"], json!([]), "{reply}");
+    });
+}
+
+/// A page missing from the current accepted tree reports absent rather than exposing its past.
+#[test]
+fn history_of_a_deleted_page_is_absent() {
+    isolated("history_of_a_deleted_page_is_absent", |fixture| {
+        fixture.apply_native("native-deletion", None);
+        let reply = answer(&fixture.bridge(), &json!({"op":"history","path":PAGE_PATH}));
+        assert_eq!(reply["status"], "absent", "{reply}");
+        assert_eq!(reply["entries"], json!([]), "{reply}");
+    });
+}
+
+/// A governed library whose external History repository is missing reports failed, not absent.
+#[test]
+fn missing_history_repository_is_failed_not_absent() {
+    isolated(
+        "missing_history_repository_is_failed_not_absent",
+        |fixture| {
+            let held = fixture.repo.with_file_name("repository-held");
+            fs::rename(&fixture.repo, &held).unwrap();
+            let reply = answer(&fixture.bridge(), &json!({"op":"history","path":PAGE_PATH}));
+            fs::rename(&held, &fixture.repo).unwrap();
+            assert_eq!(reply["status"], "failed", "{reply}");
+            assert_eq!(reply["entries"], json!([]), "{reply}");
+        },
+    );
 }
 
 /// Unopenable History must fail with the same offline status on each governed bridge operation.

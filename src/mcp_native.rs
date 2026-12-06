@@ -160,17 +160,7 @@ impl NativeQueryHost {
         Self::with_notebook_scope(kb, |kb, permit, library| {
             Ok(governed_query::accepted_history(kb, permit, library, path))
         })
-        .map_err(|error| {
-            if error.chain().any(|cause| {
-                cause
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied)
-            }) {
-                crate::publication::AcceptedHistoryError::Denied
-            } else {
-                crate::publication::AcceptedHistoryError::Failed
-            }
-        })?
+        .map_err(governed_query::accepted_history_error)?
     }
 
     /// Hold the selected notebook's native read permit throughout a foreground operation.

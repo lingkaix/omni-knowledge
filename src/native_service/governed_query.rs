@@ -713,7 +713,7 @@ pub(crate) fn editable_body(
 
 /// Map an owning read failure to the shell's three-way absence/permission/failure contract.
 /// Git diagnostics and identity-bearing text remain inside the original error chain.
-fn accepted_history_error(error: anyhow::Error) -> AcceptedHistoryError {
+pub(crate) fn accepted_history_error(error: anyhow::Error) -> AcceptedHistoryError {
     if error.chain().any(|cause| {
         matches!(
             cause.downcast_ref::<knowledge_history::Error>(),
@@ -747,6 +747,10 @@ fn accepted_history_permission(code: wire::ErrorCode) -> AcceptedHistoryError {
 /// Read redacted accepted commits affecting one published path under the current native permit.
 /// The History owner remains the only commit reader; this function supplies its existing
 /// selected-library admission, bounded claim, and current path permission.
+/// Visibility never exceeds a normal read of the same reader: the requested path must be a
+/// currently visible governed page, and every retained commit path is dropped unless the same
+/// reader could see it now. A page missing from the accepted tree is absent; a page present
+/// but withheld by sensitivity, lifecycle, holds, references, or exclusion is denied.
 pub(crate) fn accepted_history(
     kb: &KnowledgeBase,
     permit: &Permit,
@@ -771,24 +775,98 @@ pub(crate) fn accepted_history(
     )
     .map_err(accepted_history_error)?;
     let scope = job.scope();
-    let history = match LocalHistory::open(kb, &job.claim) {
+    // `LocalHistory::governs` selected this library, so a missing or unreadable configured
+    // repository is a failed governance read; absence is impossible evidence here.
+    let history = match LocalHistory::open(kb, &job.claim).inspect_err(collect_history_error) {
         Ok(Some(history)) => history,
-        Ok(None) => return Err(AcceptedHistoryError::Absent),
+        Ok(None) => return Err(AcceptedHistoryError::Failed),
         Err(error) => return Err(accepted_history_error(error)),
     };
     history
         .check_published_path(path, &scope)
         .map_err(accepted_history_error)?;
+    let snapshot = history
+        .accepted_snapshot(&scope)
+        .inspect_err(collect_history_error)
+        .map_err(accepted_history_error)?
+        .ok_or(AcceptedHistoryError::Absent)?;
+    let revision = snapshot.revision().clone();
+    let now = time::OffsetDateTime::now_utc();
+    let mut spend = InputSpend::default();
+    let view = refresh_pages(
+        &snapshot,
+        permit,
+        library,
+        &scope,
+        &mut spend,
+        now,
+        RefreshSelection::default(),
+    )
+    .map_err(accepted_history_error)?;
+    let visible_pages: BTreeSet<&str> = view.pages.iter().map(|(page, _)| page.as_str()).collect();
+    if !visible_pages.contains(path) {
+        let in_tree = snapshot
+            .page_paths()
+            .map_err(|error| accepted_history_error(error.into()))?
+            .iter()
+            .any(|page| page == path);
+        return Err(if in_tree {
+            AcceptedHistoryError::Denied
+        } else {
+            AcceptedHistoryError::Absent
+        });
+    }
+    let prefix = format!("{}/", snapshot.text_root());
+    // The same disclosure boundary as a normal read of each candidate path: governed pages
+    // must be in the current visible view; every other path must pass the current permit.
+    let reader_sees = |candidate: &str| {
+        if visible_pages.contains(candidate) {
+            return true;
+        }
+        let governed_page = candidate.starts_with(prefix.as_str())
+            && !matches!(candidate.rsplit('/').next(), Some("index.md" | "log.md"));
+        if governed_page {
+            return false;
+        }
+        wire::RelativePath::new(candidate)
+            .map(|relative| permit.check_path(library, &relative).is_ok())
+            .unwrap_or(false)
+    };
     let mut page = history
         .accepted_commits(None, MAX_OBJECTS as usize, &scope)
+        .inspect_err(collect_history_error)
         .map_err(accepted_history_error)?;
     page.entries
         .retain(|entry| entry.affected_paths.iter().any(|affected| affected == path));
+    for entry in &mut page.entries {
+        entry
+            .affected_paths
+            .retain(|affected| reader_sees(affected));
+    }
     job.check().map_err(accepted_history_error)?;
     permit.check().map_err(accepted_history_permission)?;
+    snapshot
+        .check()
+        .map_err(|error| accepted_history_error(error.into()))?;
     history
         .check_published_path(path, &scope)
         .map_err(accepted_history_error)?;
+    if !history
+        .check_accepted_head(&scope, &revision)
+        .map_err(accepted_history_error)?
+    {
+        return Err(AcceptedHistoryError::Failed);
+    }
+    for entry in &page.entries {
+        for affected in &entry.affected_paths {
+            if !reader_sees(affected) {
+                return Err(AcceptedHistoryError::Failed);
+            }
+            history
+                .check_published_path(affected, &scope)
+                .map_err(accepted_history_error)?;
+        }
+    }
     job.completed = true;
     Ok(page)
 }
