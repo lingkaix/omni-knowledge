@@ -47,6 +47,7 @@ fn completed_operation_releases_writer_before_unrelated_child_exec() {
         );
         std::thread::sleep(Duration::from_millis(1));
     };
+    provider.set_nonblocking(false).unwrap();
     provider
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
