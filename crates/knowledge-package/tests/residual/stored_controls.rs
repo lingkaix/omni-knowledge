@@ -23,9 +23,9 @@ fn held_stored_range_reads_real_zip64_extent_above_four_gib() {
         expected: None,
         reader: &mut file,
     }];
-    drop(run(&limits, &cancel, |job| {
+    let mut captured = run(&limits, &cancel, |job| {
         capture(&mut request, &mut inputs, job).unwrap()
-    }));
+    });
     let mut zip = zip::ZipArchive::new(File::open(&plain).unwrap()).unwrap();
     let mut manifest = Vec::new();
     zip.by_name("manifest.json")
@@ -33,11 +33,12 @@ fn held_stored_range_reads_real_zip64_extent_above_four_gib() {
         .read_to_end(&mut manifest)
         .unwrap();
     let sparse = root.join("sparse.zip");
+    let fixture = Fixture::adopt(root);
     write_sparse_zip64(&sparse, &manifest, b"media/a.bin", b"hi");
     let logical = fs::metadata(&sparse).unwrap().len();
     assert!(logical > 1 << 32);
     let limits = bounds(logical);
-    let held = run(&limits, &cancel, |job| {
+    captured.with_work(&limits, &cancel, |_, job| {
         let mut frozen = FrozenArchive::open(File::open(&sparse).unwrap(), job).unwrap();
         frozen
             .with_stored(&rel("media/a.bin"), |range| {
@@ -54,9 +55,9 @@ fn held_stored_range_reads_real_zip64_extent_above_four_gib() {
             "the sparse hole was not streamed"
         );
     });
-    drop(held);
     drop(zip);
-    fs::remove_dir_all(root).unwrap();
+    drop(fixture);
+    drop(captured);
 }
 
 /// Exhausted examination quota refuses before a fresh metadata pass or user callback.

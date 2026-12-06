@@ -247,6 +247,25 @@ fn dir(name: &str) -> PathBuf {
     path
 }
 
+/// Remove only this test's own fixture directory when the guard ends.
+struct Fixture(PathBuf);
+impl Fixture {
+    /// Allocate one isolated fixture directory.
+    fn new(name: &str) -> Self {
+        Self(dir(name))
+    }
+
+    /// Adopt a directory already created by this test before its large fixture exists.
+    fn adopt(path: PathBuf) -> Self {
+        Self(path)
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).expect("remove owned fixture");
+    }
+}
+
 fn window() -> Window {
     Window {
         start: "2026-11-05T00:00:00Z".into(),
@@ -596,7 +615,7 @@ fn zip64_sparse_offset_reads_the_payload() {
     request.operation_id = "zip64src";
     let limits = bounds(1_000_000);
     let cancel = AtomicBool::new(false);
-    run(&limits, &cancel, |job| {
+    let mut captured = run(&limits, &cancel, |job| {
         capture(&mut request, &mut inputs, job).unwrap()
     });
     let mut plain_zip = zip::ZipArchive::new(File::open(&plain).unwrap()).unwrap();
@@ -607,6 +626,7 @@ fn zip64_sparse_offset_reads_the_payload() {
         .read_to_string(&mut manifest)
         .unwrap();
     let path = root.join("sparse.zip");
+    let fixture = Fixture::adopt(root);
     write_sparse_zip64(&path, manifest.as_bytes(), b"media/a.bin", payload);
     let len = fs::metadata(&path).unwrap().len();
     assert!(len > (1 << 32));
@@ -614,16 +634,26 @@ fn zip64_sparse_offset_reads_the_payload() {
     limits.budget.max_bytes = len;
     let mut archive = File::open(&path).unwrap();
     let cancel = AtomicBool::new(false);
-    let mut session = open_account();
-    let preview = inspect(
-        &mut archive,
-        &mut work(&limits, &mut session.holding, &cancel),
-        &[],
-    )
-    .expect("zip64");
+    let preview = captured.with_work(&limits, &cancel, |_, job| {
+        inspect(&mut archive, job, &[]).expect("zip64")
+    });
     assert_eq!(preview.manifest.entries.len(), 1);
     assert_eq!(preview.manifest.entries[0].size_bytes, 2);
-    assert!(session.holding.remaining().expect("remaining").memory_bytes < 2_000_000);
+    assert!(
+        captured
+            .session
+            .as_ref()
+            .expect("session")
+            .holding
+            .remaining()
+            .expect("remaining")
+            .memory_bytes
+            < 2_000_000
+    );
+    drop(archive);
+    drop(plain_zip);
+    drop(fixture);
+    drop(captured);
 }
 
 #[test]

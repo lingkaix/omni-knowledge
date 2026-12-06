@@ -9,20 +9,6 @@ mod stored_controls;
 use super::*;
 use sha2::{Digest, Sha256};
 
-/// Remove only this test's own fixture after all native resources and holdings drop.
-struct Fixture(PathBuf);
-impl Fixture {
-    /// Allocate one isolated fixture directory.
-    fn new(name: &str) -> Self {
-        Self(dir(name))
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).expect("remove owned fixture");
-    }
-}
-
 /// Hash real file bytes with a fixed-size window for the independent content oracle.
 fn file_hash(path: &Path) -> Vec<u8> {
     let mut file = File::open(path).unwrap();
