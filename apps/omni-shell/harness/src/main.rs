@@ -3275,6 +3275,7 @@ fn drive_settings(dir: &Path, library: &ui_bridge::Library) -> Shown {
     let mut seen = 0usize;
     let mut searched = false;
     let mut stage = SettingsStage::List;
+    let mut opening = Some(OpenPath::new("raw"));
     let deadline = Instant::now();
     loop {
         if deadline.elapsed() > Duration::from_secs(120) {
@@ -3294,10 +3295,25 @@ fn drive_settings(dir: &Path, library: &ui_bridge::Library) -> Shown {
                 snap = read_snap(&mut lines);
             }
         }
+        if let Some(open) = opening.as_mut() {
+            match open.step(&mut input, &snap.shown.buttons) {
+                OpenStep::Command => {
+                    snap = read_snap(&mut lines);
+                    continue;
+                }
+                OpenStep::Waiting => {
+                    std::thread::sleep(Duration::from_millis(50));
+                    writeln!(input, "{}", serde_json::json!({"snap": true})).expect("snap");
+                    snap = read_snap(&mut lines);
+                    continue;
+                }
+                OpenStep::Done => opening = None,
+            }
+        }
         match stage {
             SettingsStage::List
-                if snap.shown.reader.contains("raw/hello.md")
-                    && snap.shown.reader.contains("raw/added.md") =>
+                if snap.shown.buttons.iter().any(|button| button == "hello.md")
+                    && snap.shown.buttons.iter().any(|button| button == "added.md") =>
             {
                 writeln!(
                     input,
