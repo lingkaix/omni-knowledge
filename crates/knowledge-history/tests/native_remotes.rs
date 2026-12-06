@@ -325,9 +325,29 @@ impl Drop for Fixture {
         }
     }
 }
+/// Choose the real installed Git fixture observer rather than Darwin's xcode-select launcher.
+fn git_program() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        for candidate in [
+            "/opt/homebrew/bin/git",
+            "/usr/local/bin/git",
+            "/Library/Developer/CommandLineTools/usr/bin/git",
+            "/Applications/Xcode.app/Contents/Developer/usr/bin/git",
+        ] {
+            if fs::metadata(candidate).is_ok_and(|metadata| {
+                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+            }) {
+                return candidate;
+            }
+        }
+    }
+    "/usr/bin/git"
+}
+
 /// Real bounded fixture observation, never a mocked successful Git process.
 fn git(repo: &Path, args: &[&str]) -> Vec<u8> {
-    let out = Command::new("/usr/bin/git")
+    let out = Command::new(git_program())
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("GIT_CONFIG_NOSYSTEM", "1")

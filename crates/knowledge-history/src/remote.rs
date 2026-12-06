@@ -355,11 +355,22 @@ impl History {
             "{}:refs/heads/omni-proposals/{operation_id}",
             consent.reference
         );
-        let mut command =
-            consent.command(&quarantine, scratch.path(), self.runtime.git_program(call)?);
-        command.args(["fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--no-auto-maintenance",
-            "--upload-pack=/usr/bin/git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c gc.auto=0 -c maintenance.auto=false -c pack.threads=1 -c pack.windowMemory=1m upload-pack",
-            "--", consent.target.to_str().ok_or(Error::Invalid)?, &refspec]);
+        let program = self.runtime.git_program(call)?;
+        let upload_pack = format!(
+            "--upload-pack={program} -c core.hooksPath=/dev/null -c core.fsmonitor=false -c gc.auto=0 -c maintenance.auto=false -c pack.threads=1 -c pack.windowMemory=1m upload-pack"
+        );
+        let mut command = consent.command(&quarantine, scratch.path(), program);
+        command.args([
+            "fetch",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--no-recurse-submodules",
+            "--no-auto-maintenance",
+            &upload_pack,
+            "--",
+            consent.target.to_str().ok_or(Error::Invalid)?,
+            &refspec,
+        ]);
         let output = self.runtime.execute(command, b"", call)?;
         if !output.status.success() {
             return Err(Error::Git);
@@ -574,11 +585,22 @@ impl History {
             expected.map_or("", Oid::as_str)
         );
         let refspec = format!("{}:{}", candidate.as_str(), consent.reference);
-        let mut command =
-            consent.command(&self.repo, scratch.path(), self.runtime.git_program(call)?);
-        command.args(["push", "--porcelain", "--no-verify", "--recurse-submodules=no", &lease,
-            "--receive-pack=/usr/bin/git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c receive.unpackLimit=0 -c receive.autogc=false -c gc.auto=0 -c maintenance.auto=false -c transfer.fsckObjects=true -c pack.threads=1 receive-pack",
-            "--", consent.target.to_str().ok_or(Error::Invalid)?, &refspec]);
+        let program = self.runtime.git_program(call)?;
+        let receive_pack = format!(
+            "--receive-pack={program} -c core.hooksPath=/dev/null -c core.fsmonitor=false -c receive.unpackLimit=0 -c receive.autogc=false -c gc.auto=0 -c maintenance.auto=false -c transfer.fsckObjects=true -c pack.threads=1 receive-pack"
+        );
+        let mut command = consent.command(&self.repo, scratch.path(), program);
+        command.args([
+            "push",
+            "--porcelain",
+            "--no-verify",
+            "--recurse-submodules=no",
+            &lease,
+            &receive_pack,
+            "--",
+            consent.target.to_str().ok_or(Error::Invalid)?,
+            &refspec,
+        ]);
         let output = match self.runtime.execute(command, b"", call) {
             Ok(output) => output,
             Err(error @ Error::Unsettled(_)) => return Err(error),
