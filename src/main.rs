@@ -559,7 +559,9 @@ fn run(arguments: &Arguments) -> Result<()> {
         Operation::List { pages: true } => {
             omni_knowledge::mcp_native::NativeQueryHost::write_notebook_cli(
                 kb,
-                omni_knowledge::mcp_native::NotebookCommand::List,
+                omni_knowledge::mcp_native::NotebookCommand::List {
+                    include_inactive: false,
+                },
                 arguments.json,
                 &mut std::io::stdout().lock(),
             )
@@ -570,6 +572,7 @@ fn run(arguments: &Arguments) -> Result<()> {
                 omni_knowledge::mcp_native::NotebookCommand::Read {
                     page_id,
                     revision: revision.as_deref(),
+                    include_inactive: false,
                 },
                 arguments.json,
                 &mut std::io::stdout().lock(),

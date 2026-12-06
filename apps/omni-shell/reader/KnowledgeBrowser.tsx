@@ -62,6 +62,40 @@ function acceptedRevision(version: string): boolean {
   return /^[0-9a-f]{40}$/.test(version);
 }
 
+/** Project exact read facts into display rows without lifecycle fallback or invention. */
+function pageFactRows(read: KnowledgeRead): Array<[string, string]> {
+  const facts = read.facts;
+  if (!facts) {
+    return read.label === 'ungoverned_source' ? [['label', 'ungoverned_source']] : [];
+  }
+  const rows: Array<[string, string]> = [
+    ['type', facts.type],
+    ['title', facts.title],
+    ['openkit_status', facts.openkitStatus],
+    ['status', facts.status],
+    ['review_state', facts.reviewState],
+    ['sensitivity', facts.sensitivity],
+    ['freshness', facts.freshness],
+    ['validity', facts.validity],
+    ['eligible', String(facts.eligible)],
+  ];
+  if (facts.staleAfter !== undefined) rows.push(['stale_after', facts.staleAfter]);
+  if (facts.staleAfterExpired !== undefined) {
+    rows.push(['stale_after_expired', String(facts.staleAfterExpired)]);
+  }
+  if (facts.validUntilEvent !== undefined) {
+    rows.push(['valid_until_event', facts.validUntilEvent]);
+  }
+  if (facts.eventFired !== undefined) rows.push(['event_fired', String(facts.eventFired)]);
+  if (facts.reviewBy !== undefined) rows.push(['review_by', facts.reviewBy]);
+  if (facts.staleReview !== undefined) rows.push(['stale_review', String(facts.staleReview)]);
+  if (facts.supersedes.length > 0) rows.push(['supersedes', facts.supersedes.join(', ')]);
+  if (facts.supersededBy.length > 0) {
+    rows.push(['superseded_by', facts.supersededBy.join(', ')]);
+  }
+  return rows;
+}
+
 /**
  * Shared knowledge browser.
  * Necessity: OpenKit and omni need one browse, search, preview, edit, and import surface.
@@ -304,12 +338,29 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
                 Download
               </a>
             ) : null}
+            {!isImage(selected.node.mediaType) &&
+            !isPdf(selected.node.mediaType) &&
+            selected.body !== null ? (
+              <div className="knowledge-ui-document">
+                <div className="knowledge-ui-body">
+                  <p>{selected.body}</p>
+                </div>
+                {pageFactRows(selected).length > 0 ? (
+                  <aside className="knowledge-ui-facts" aria-label="Page facts">
+                    <dl>
+                      {pageFactRows(selected).map(([name, value]) => (
+                        <div key={name}>
+                          <dt>{name}</dt>
+                          <dd>{value}</dd>
+                        </div>
+                      ))}
+                    </dl>
+                  </aside>
+                ) : null}
+              </div>
+            ) : null}
             {reading && extensions?.node ? (
-              extensions.node(selected.node)
-            ) : !isImage(selected.node.mediaType) &&
-              !isPdf(selected.node.mediaType) &&
-              selected.body ? (
-              <p>{selected.body}</p>
+              <div className="knowledge-ui-extension">{extensions.node(selected.node)}</div>
             ) : null}
             {allowEdit &&
             selected.body !== null &&

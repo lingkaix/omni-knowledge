@@ -704,6 +704,52 @@ pub struct NotebookPageEntry {
     pub title: String,
 }
 
+/// Lifecycle and validity facts projected from the same admitted page bytes.
+#[derive(Debug, Serialize)]
+pub struct NotebookPageFacts {
+    /// Validated concept type.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// Authored display title.
+    pub title: String,
+    /// Exact governed lifecycle value.
+    pub openkit_status: String,
+    /// Derived or authored standard OKF lifecycle display value.
+    pub status: String,
+    /// Exact review provenance value.
+    pub review_state: String,
+    /// Exact disclosure sensitivity value.
+    pub sensitivity: String,
+    /// Exact authored freshness value.
+    pub freshness: String,
+    /// Published-page conformance through the governing parser.
+    pub validity: String,
+    /// Optional calendar withdrawal instant.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale_after: Option<String>,
+    /// Whether that instant has passed when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale_after_expired: Option<bool>,
+    /// Optional event key whose firing withdraws the page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub valid_until_event: Option<String>,
+    /// Whether the selected schema records that event as fired when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_fired: Option<bool>,
+    /// Optional review due instant, which does not withdraw the page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_by: Option<String>,
+    /// Whether that review is due when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale_review: Option<bool>,
+    /// Authored predecessor page IDs.
+    pub supersedes: Vec<String>,
+    /// Derived successor page IDs.
+    pub superseded_by: Vec<String>,
+    /// Whether the page passes the current default eligibility gate.
+    pub eligible: bool,
+}
+
 /// An exact admitted Markdown page at one verified local publication.
 #[derive(Debug, Serialize)]
 pub struct NotebookPageRead {
@@ -717,6 +763,8 @@ pub struct NotebookPageRead {
     pub content_digest: Digest,
     /// Exact UTF-8 Markdown as published, including front matter and line endings.
     pub content: String,
+    /// Facts from the same parser projection as the admitted bytes.
+    pub facts: NotebookPageFacts,
 }
 
 /// Classification of a match included as source evidence outside the governed notebook.

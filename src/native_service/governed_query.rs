@@ -413,6 +413,7 @@ struct PageRow {
     facts: okf::PublishedPage,
     content: String,
     digest: wire::Digest,
+    current_eligible: bool,
 }
 
 /// Accepted pages and their disposable subject and reverse link indexes.
@@ -432,6 +433,7 @@ struct PublishedProjection {
 struct RefreshSelection<'a> {
     search: Option<&'a wire::SearchRequest>,
     current_visible: Option<&'a BTreeSet<String>>,
+    include_inactive: bool,
 }
 
 /// Refresh the governed corpus after current access, validation and conflict holds are known.
@@ -500,14 +502,15 @@ fn refresh_pages(
         }
         let digest = wire::Digest::new(hex::encode(Sha256::digest(content.as_bytes())))?;
         conforming.insert(path.clone(), digest.clone());
-        let eligible = facts.eligible(
-            now,
-            selection
-                .search
-                .is_some_and(|request| request.include_inactive),
-        ) && selection
+        let tags = selection
             .search
             .is_none_or(|request| tags_match(request, &facts.tags));
+        let current_eligible = facts.eligible(now, false) && tags;
+        let include_inactive = selection.include_inactive
+            || selection
+                .search
+                .is_some_and(|request| request.include_inactive);
+        let eligible = facts.eligible(now, include_inactive) && tags;
         let conflict = selection.search.is_none() && facts.unresolved_conflict(now);
         if eligible || conflict {
             rows.push((
@@ -516,6 +519,7 @@ fn refresh_pages(
                     facts,
                     content,
                     digest,
+                    current_eligible,
                 },
                 eligible,
             ));
@@ -565,9 +569,9 @@ fn refresh_pages(
                 view.applies_to.entry(subject).or_default().insert(index);
             }
         }
-        for target in std::mem::take(&mut facts.supersedes) {
+        for target in &facts.supersedes {
             view.superseded_by
-                .entry(okf::page_id_path(text_root, &target))
+                .entry(okf::page_id_path(text_root, target))
                 .or_default()
                 .insert(index);
         }
@@ -612,6 +616,7 @@ fn project(
         RefreshSelection {
             search: Some(request),
             current_visible: None,
+            include_inactive: false,
         },
     )?;
     let text_root = snapshot.text_root();
@@ -886,13 +891,18 @@ pub(crate) fn accepted_history(
 #[derive(serde::Serialize)]
 pub enum NotebookCommand<'a> {
     /// List currently eligible pages at the selected accepted revision.
-    List,
+    List {
+        /// Include inspectable pages outside the active lifecycle under the same disclosure checks.
+        include_inactive: bool,
+    },
     /// Return exact published bytes by logical page ID and optional accepted revision.
     Read {
         /// Logical page ID relative to the notebook bundle.
         page_id: &'a str,
         /// Full lowercase OID in this library's accepted History.
         revision: Option<&'a str>,
+        /// Include inspectable pages outside the active lifecycle under the same disclosure checks.
+        include_inactive: bool,
     },
 }
 
@@ -950,12 +960,73 @@ fn notebook_listing(
     })
 }
 
+/// Format an exact governed timestamp for the native read DTO.
+fn page_time(value: time::OffsetDateTime) -> Result<String> {
+    value
+        .format(&time::format_description::well_known::Rfc3339)
+        .map_err(|_| refused_error(wire::ErrorCode::Internal))
+}
+
+/// Build the public facts DTO from the admitted row and the reverse successor index.
+fn page_facts(
+    view: &PublishedProjection,
+    path: &str,
+    text_root: &str,
+    row: &PageRow,
+    now: time::OffsetDateTime,
+) -> Result<wire::NotebookPageFacts> {
+    let logical_id = |full_path: &str| {
+        full_path
+            .strip_prefix(&format!("{text_root}/"))
+            .and_then(|id| id.strip_suffix(".md"))
+            .map(str::to_owned)
+    };
+    let ids = view
+        .pages
+        .iter()
+        .map(|(candidate, _)| logical_id(candidate))
+        .collect::<Vec<_>>();
+    let superseded_by = view
+        .superseded_by
+        .get(path)
+        .into_iter()
+        .flatten()
+        .filter_map(|source| ids.get(*source))
+        .flatten()
+        .cloned()
+        .collect();
+    Ok(wire::NotebookPageFacts {
+        kind: row.facts.kind.clone(),
+        title: row.facts.title.clone(),
+        openkit_status: row.facts.openkit_status.clone(),
+        status: row.facts.status.clone(),
+        review_state: row.facts.review_state.clone(),
+        sensitivity: row.facts.sensitivity.clone(),
+        freshness: row.facts.freshness.clone(),
+        validity: "valid".to_owned(),
+        stale_after: row.facts.stale_after_time().map(page_time).transpose()?,
+        stale_after_expired: row.facts.stale_after_expired(now),
+        valid_until_event: row.facts.valid_until_event.clone(),
+        event_fired: row
+            .facts
+            .valid_until_event
+            .as_ref()
+            .map(|_| row.facts.fired_event()),
+        review_by: row.facts.review_by.map(page_time).transpose()?,
+        stale_review: row.facts.review_by.map(|review| now >= review),
+        supersedes: row.facts.supersedes.clone(),
+        superseded_by,
+        eligible: row.current_eligible,
+    })
+}
+
 /// Encode one exact page from a revision-bound projection.
 fn notebook_read(
     view: PublishedProjection,
     snapshot: &AcceptedSnapshot<'_, LocalHistoryPolicy>,
     library: &wire::Id,
     page_id: &str,
+    now: time::OffsetDateTime,
     json: bool,
 ) -> Result<NotebookOutput> {
     let id = wire::RelativePath::new(page_id)
@@ -963,23 +1034,26 @@ fn notebook_read(
     let path = format!("{}/{}.md", snapshot.text_root(), id.as_str());
     let Some((path, row)) = view
         .pages
-        .into_iter()
+        .iter()
         .find(|(candidate, _)| candidate == &path)
+        .map(|(path, row)| (path.clone(), row))
     else {
         return Err(refused_error(wire::ErrorCode::NotExposed));
     };
+    let facts = page_facts(&view, &path, snapshot.text_root(), row, now)?;
     let bytes = if json {
         let mut bytes = serde_json::to_vec(&wire::NotebookPageRead {
             library_id: library.clone(),
             notebook_revision: wire::Id::new(snapshot.revision().as_str())?,
             page_id: id,
-            content_digest: row.digest,
-            content: row.content,
+            content_digest: row.digest.clone(),
+            content: row.content.clone(),
+            facts,
         })?;
         bytes.push(b'\n');
         bytes
     } else {
-        row.content.into_bytes()
+        row.content.clone().into_bytes()
     };
     Ok(NotebookOutput {
         bytes,
@@ -1020,6 +1094,12 @@ pub(crate) fn write_notebook(
         let current_revision = current.revision().clone();
         let now = time::OffsetDateTime::now_utc();
         let mut spend = InputSpend::default();
+        let inspect_inactive = match &command {
+            NotebookCommand::List { include_inactive }
+            | NotebookCommand::Read {
+                include_inactive, ..
+            } => *include_inactive,
+        };
         let current_view = refresh_pages(
             &current,
             permit,
@@ -1027,11 +1107,20 @@ pub(crate) fn write_notebook(
             &scope,
             &mut spend,
             now,
-            RefreshSelection::default(),
+            RefreshSelection {
+                include_inactive: inspect_inactive,
+                ..RefreshSelection::default()
+            },
         )?;
         let response = match command {
-            NotebookCommand::List => notebook_listing(current_view, &current, library, json)?,
-            NotebookCommand::Read { page_id, revision } => {
+            NotebookCommand::List { .. } => {
+                notebook_listing(current_view, &current, library, json)?
+            }
+            NotebookCommand::Read {
+                page_id,
+                revision,
+                include_inactive,
+            } => {
                 let revision = revision
                     .map(Oid::parse)
                     .transpose()
@@ -1040,7 +1129,7 @@ pub(crate) fn write_notebook(
                     .as_ref()
                     .is_none_or(|revision| revision == current.revision())
                 {
-                    notebook_read(current_view, &current, library, page_id, json)?
+                    notebook_read(current_view, &current, library, page_id, now, json)?
                 } else {
                     let pinned_revision = revision
                         .as_ref()
@@ -1063,9 +1152,10 @@ pub(crate) fn write_notebook(
                         RefreshSelection {
                             search: None,
                             current_visible: Some(&visible),
+                            include_inactive,
                         },
                     )?;
-                    notebook_read(pinned_view, &pinned, library, page_id, json)?
+                    notebook_read(pinned_view, &pinned, library, page_id, now, json)?
                 }
             }
         };

@@ -50,6 +50,16 @@ const readNodes = `({
     const rows = [...document.querySelectorAll('#omni-history-list li')].map((item) => item.textContent);
     return (status ? status.textContent : '') + '\\n' + rows.join('\\n');
   })(),
+  facts: (() => { const el = document.querySelector('.knowledge-ui-facts'); return el ? el.textContent : ''; })(),
+  layout: (() => {
+    const body = document.querySelector('.knowledge-ui-body');
+    const facts = document.querySelector('.knowledge-ui-facts');
+    if (!body || !facts) return '';
+    const bodyBox = body.getBoundingClientRect();
+    const factsBox = facts.getBoundingClientRect();
+    const beside = bodyBox.right <= factsBox.left + 1;
+    return window.innerWidth + ':' + (beside ? 'beside' : 'stacked');
+  })(),
   draft: (() => { const el = document.querySelector('textarea[aria-label="Page body"]'); return el ? el.value : ''; })()
 })`;
 

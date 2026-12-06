@@ -23,12 +23,37 @@ export interface KnowledgeSearchPage {
   nextCursor: string | null;
 }
 
+/** Governed facts projected from the exact accepted page bytes. */
+export interface KnowledgePageFacts {
+  type: string;
+  title: string;
+  openkitStatus: string;
+  status: string;
+  reviewState: string;
+  sensitivity: string;
+  freshness: string;
+  validity: string;
+  staleAfter?: string;
+  staleAfterExpired?: boolean;
+  validUntilEvent?: string;
+  eventFired?: boolean;
+  reviewBy?: string;
+  staleReview?: boolean;
+  supersedes: string[];
+  supersededBy: string[];
+  eligible: boolean;
+}
+
 /** A read. Binary previews use `contentUrl` and leave `body` null. */
 export interface KnowledgeRead {
   node: KnowledgeNode;
   body: string | null;
   version: string;
   contentUrl?: string;
+  /** Exact host read label, when the host exposes governance. */
+  label?: string;
+  /** Facts from the same accepted bytes; absent for raw and ungoverned reads. */
+  facts?: KnowledgePageFacts;
 }
 
 /** Thrown by `saveText` when `expectedVersion` is no longer current. */

@@ -6,8 +6,22 @@ use time::OffsetDateTime;
 
 /// Read facts from one conforming, non-navigation page. Current admission belongs to the caller.
 pub struct PublishedPage {
+    /// Validated concept type.
+    pub kind: String,
     /// Authored display title.
     pub title: String,
+    /// Exact governed lifecycle value.
+    pub openkit_status: String,
+    /// Derived or authored standard OKF lifecycle display value.
+    pub status: String,
+    /// Exact review provenance value.
+    pub review_state: String,
+    /// Exact disclosure sensitivity value.
+    pub sensitivity: String,
+    /// Exact authored freshness value.
+    pub freshness: String,
+    /// Optional event key whose firing withdraws the page.
+    pub valid_until_event: Option<String>,
     /// Authored text description, when supplied.
     pub description: String,
     /// Authored tag values.
@@ -42,6 +56,21 @@ impl PublishedPage {
     /// Whether this page's sensitivity permits disclosure in a native notebook query.
     pub fn visible_sensitivity(&self) -> bool {
         self.visible_sensitivity
+    }
+
+    /// Exact optional calendar withdrawal instant.
+    pub fn stale_after_time(&self) -> Option<OffsetDateTime> {
+        self.stale_after
+    }
+
+    /// Whether the optional calendar deadline has passed at `now`; absent evidence stays absent.
+    pub fn stale_after_expired(&self, now: OffsetDateTime) -> Option<bool> {
+        self.stale_after.map(|expiry| now >= expiry)
+    }
+
+    /// Whether the selected scope schema records this page's event as fired.
+    pub fn fired_event(&self) -> bool {
+        self.fired
     }
 
     /// Evaluate governed visibility at one query instant, with an optional lifecycle inspection.
@@ -150,12 +179,20 @@ pub fn inspect_published_page(
             .map(str::to_owned)
             .collect()
     };
-    let active = get("openkit_status") == Some("active");
+    let openkit_status = get("openkit_status")?.to_owned();
+    let active = openkit_status == "active";
     let conflict = get("conflict_status") == Some("unresolved")
         && matches!(get("type"), Some("Claim" | "Observation"));
     local_links.retain(|target| target.ends_with(".md"));
     Some(PublishedPage {
+        kind: get("type")?.to_owned(),
         title: get("title")?.to_owned(),
+        openkit_status: openkit_status.clone(),
+        status: get("status").unwrap_or("stable").to_owned(),
+        review_state: get("review_state")?.to_owned(),
+        sensitivity: get("sensitivity")?.to_owned(),
+        freshness: get("freshness")?.to_owned(),
+        valid_until_event: get("valid_until_event").map(str::to_owned),
         description: get("description").unwrap_or_default().to_owned(),
         tags: list("tags"),
         source_refs: list("source_refs"),

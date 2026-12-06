@@ -1,7 +1,12 @@
 import { createRoot } from "react-dom/client";
 import { KnowledgeBrowser } from "./KnowledgeBrowser";
 import { allowEdit } from "./capabilities";
-import type { KnowledgeClient, KnowledgeNode, KnowledgeRead } from "./client";
+import type {
+  KnowledgeClient,
+  KnowledgeNode,
+  KnowledgePageFacts,
+  KnowledgeRead,
+} from "./client";
 
 interface Bridge {
   postMessage: (data: string) => void;
@@ -85,6 +90,80 @@ function acceptedRevision(version: string): boolean {
   return /^[0-9a-f]{40}$/.test(version);
 }
 
+/** Return a string array or null when the transport shape is wrong. */
+function stringList(value: unknown): string[] | null {
+  return Array.isArray(value) && value.every((item) => typeof item === "string")
+    ? (value as string[])
+    : null;
+}
+
+/** Preserve an optional string; null marks malformed transport evidence. */
+function optionalString(value: unknown): string | undefined | null {
+  return value === undefined || typeof value === "string" ? value : null;
+}
+
+/** Preserve an optional boolean; null marks malformed transport evidence. */
+function optionalBoolean(value: unknown): boolean | undefined | null {
+  return value === undefined || typeof value === "boolean" ? value : null;
+}
+
+/** Validate the exact facts object instead of inventing fallback lifecycle values. */
+function pageFacts(value: unknown): KnowledgePageFacts {
+  if (typeof value !== "object" || value === null) throw new Error("invalid");
+  const fact = value as Record<string, unknown>;
+  const required = [
+    "type",
+    "title",
+    "openkit_status",
+    "status",
+    "review_state",
+    "sensitivity",
+    "freshness",
+    "validity",
+  ];
+  if (required.some((key) => typeof fact[key] !== "string")) throw new Error("invalid");
+  const supersedes = stringList(fact.supersedes);
+  const supersededBy = stringList(fact.superseded_by);
+  const staleAfter = optionalString(fact.stale_after);
+  const validUntilEvent = optionalString(fact.valid_until_event);
+  const reviewBy = optionalString(fact.review_by);
+  const staleAfterExpired = optionalBoolean(fact.stale_after_expired);
+  const eventFired = optionalBoolean(fact.event_fired);
+  const staleReview = optionalBoolean(fact.stale_review);
+  if (
+    !supersedes ||
+    !supersededBy ||
+    staleAfter === null ||
+    validUntilEvent === null ||
+    reviewBy === null ||
+    staleAfterExpired === null ||
+    eventFired === null ||
+    staleReview === null ||
+    typeof fact.eligible !== "boolean"
+  ) {
+    throw new Error("invalid");
+  }
+  return {
+    type: fact.type as string,
+    title: fact.title as string,
+    openkitStatus: fact.openkit_status as string,
+    status: fact.status as string,
+    reviewState: fact.review_state as string,
+    sensitivity: fact.sensitivity as string,
+    freshness: fact.freshness as string,
+    validity: fact.validity as string,
+    staleAfter,
+    staleAfterExpired,
+    validUntilEvent,
+    eventFired,
+    reviewBy,
+    staleReview,
+    supersedes,
+    supersededBy,
+    eligible: fact.eligible,
+  };
+}
+
 const client: KnowledgeClient = {
   async list() {
     const reply = await call({ op: "browse", path: "", limit: 1000 });
@@ -119,9 +198,19 @@ const client: KnowledgeClient = {
         libraryId: reply.library_id,
         pageId: reply.page_id,
       });
-      return { node: node(id), body: reply.text, version: reply.version };
+      if (typeof reply.facts !== "object" || reply.facts === null) throw new Error("invalid");
+      return {
+        node: node(id),
+        body: reply.text,
+        version: reply.version,
+        label: reply.label,
+        facts: pageFacts(reply.facts),
+      };
     }
-    return { node: node(id), body: reply.text, version: "0" };
+    if (reply.label !== "ungoverned_source" || reply.facts !== undefined) {
+      throw new Error("invalid");
+    }
+    return { node: node(id), body: reply.text, version: "0", label: reply.label };
   },
   async search(query: string) {
     const reply = await call({ op: "search", query });

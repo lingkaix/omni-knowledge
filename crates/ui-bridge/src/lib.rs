@@ -73,6 +73,8 @@ pub struct Body {
     pub page_id: Option<String>,
     /// Library that owns the accepted page. Absent for a raw or ungoverned read.
     pub library_id: Option<String>,
+    /// Governed facts projected from the same accepted bytes. Absent for a raw or ungoverned read.
+    pub facts: Option<serde_json::Value>,
 }
 
 /// A scoped read failed closed.
@@ -242,6 +244,7 @@ pub fn read(library: &Library, path: &str, offset: u64, length: u64) -> Result<B
                 version: None,
                 page_id: None,
                 library_id: None,
+                facts: None,
             })
         }
     }
@@ -287,6 +290,9 @@ pub fn answer(library: &Library, message: &str) -> Option<String> {
                     }
                     if let Some(library_id) = body.library_id {
                         reply["library_id"] = serde_json::Value::String(library_id);
+                    }
+                    if let Some(facts) = body.facts {
+                        reply["facts"] = facts;
                     }
                     reply.to_string()
                 }
@@ -504,7 +510,9 @@ fn admitted_pages(kb: omni_knowledge::KnowledgeBase) -> Result<Vec<String>, Erro
     let mut output = Vec::new();
     omni_knowledge::mcp_native::NativeQueryHost::write_notebook_cli(
         kb,
-        omni_knowledge::mcp_native::NotebookCommand::List,
+        omni_knowledge::mcp_native::NotebookCommand::List {
+            include_inactive: true,
+        },
         true,
         &mut output,
     )
@@ -543,6 +551,7 @@ fn accepted_body(
         omni_knowledge::mcp_native::NotebookCommand::Read {
             page_id: id,
             revision: None,
+            include_inactive: true,
         },
         true,
         &mut output,
@@ -571,6 +580,7 @@ fn accepted_body(
         .and_then(|item| item.as_str())
         .ok_or(Error::Invalid)?
         .to_owned();
+    let facts = value.get("facts").cloned().ok_or(Error::Invalid)?;
     let truncated = text.len() as u64 > length;
     if truncated {
         let mut end = length as usize;
@@ -588,6 +598,7 @@ fn accepted_body(
         version: Some(version),
         page_id: Some(page_id),
         library_id: Some(library_id),
+        facts: Some(facts),
     })
 }
 

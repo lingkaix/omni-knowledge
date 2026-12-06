@@ -39,6 +39,10 @@ fn main() {
             show_line_endings();
             return;
         }
+        Some("--page-meta") => {
+            show_page_meta();
+            return;
+        }
         _ => {}
     }
     let work = env::temp_dir().join(format!("omni-shell-harness-{}", std::process::id()));
@@ -121,6 +125,13 @@ fn main() {
     if !endings.success() {
         std::process::exit(endings.code().unwrap_or(1));
     }
+    let meta = Command::new(env::current_exe().expect("harness"))
+        .arg("--page-meta")
+        .status()
+        .expect("page metadata harness");
+    if !meta.success() {
+        std::process::exit(meta.code().unwrap_or(1));
+    }
 }
 
 #[derive(Debug)]
@@ -129,6 +140,8 @@ struct Shown {
     hits: String,
     reader: String,
     history: String,
+    facts: String,
+    layout: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -328,6 +341,8 @@ fn read_snap(lines: &mut impl Iterator<Item = std::io::Result<String>>) -> Snap 
             hits: text_at(&value, "/nodes/hits"),
             reader: text_at(&value, "/nodes/reader"),
             history: text_at(&value, "/nodes/history"),
+            facts: text_at(&value, "/nodes/facts"),
+            layout: text_at(&value, "/nodes/layout"),
         },
         draft: text_at(&value, "/nodes/draft"),
     }
@@ -430,7 +445,7 @@ fn prepare_accepted_fixture(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
 fn show_accepted_revision() {
     let (work, dir, _) = prepare_accepted_fixture("positive");
     let library = ui_bridge::open(&dir).expect("open");
-    let shown = render_click(&work, &library, "pages/home.md");
+    let shown = render_click(&work, &library, "pages/home.md", 1280, "ACCEPTED-BODY-A");
     let commit_shown = commit_tokens(&shown.history) != 0;
     if !shown.reader.contains("ACCEPTED-BODY-A")
         || shown.reader.contains("WORKING-BODY-B")
@@ -461,6 +476,7 @@ fn show_history_denied() {
         &work,
         &library,
         "pages/home.md",
+        1280,
         None,
         "Reading history is denied.",
         &mut || {
@@ -491,6 +507,7 @@ fn show_history_failed() {
         &work,
         &library,
         "pages/home.md",
+        1280,
         None,
         "Reading history failed.",
         &mut || {
@@ -649,21 +666,21 @@ fn hex_sha(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn render_click(dir: &Path, library: &ui_bridge::Library, target: &str) -> Shown {
-    render_click_controlled(
-        dir,
-        library,
-        target,
-        Some("ACCEPTED-BODY-A"),
-        "pages/home.md",
-        &mut || {},
-    )
+fn render_click(
+    dir: &Path,
+    library: &ui_bridge::Library,
+    target: &str,
+    width: u32,
+    expected: &str,
+) -> Shown {
+    render_click_controlled(dir, library, target, width, Some(expected), "", &mut || {})
 }
 
 fn render_click_controlled(
     dir: &Path,
     library: &ui_bridge::Library,
     target: &str,
+    width: u32,
     body_marker: Option<&str>,
     history_marker: &str,
     before_click: &mut dyn FnMut(),
@@ -674,15 +691,17 @@ fn render_click_controlled(
     let html = dir.join("accepted.html");
     fs::write(&html, page).expect("html");
     let profile = dir.join("profile-accepted");
+    let _ = fs::remove_dir_all(&profile);
     fs::create_dir_all(&profile).expect("profile");
     let chromium = env::var("CHROMIUM").unwrap_or_else(|_| chromium_bin());
     let user_data = format!("--user-data-dir={}", profile.display());
+    let window = format!("--window-size={width},800");
     let mut browser = Command::new(&chromium)
         .args([
             "--headless=new",
             "--disable-gpu",
             "--no-sandbox",
-            "--window-size=1280,800",
+            window.as_str(),
             "--remote-debugging-port=0",
             "--remote-allow-origins=*",
             user_data.as_str(),
@@ -773,6 +792,169 @@ fn fixture_text(library_id: &str) -> String {
          required_features: [openkit.knowledge-owner-scope.v1, openkit.knowledge-git-notebook.v1]\n\
          source_refs: []\nx-kept: yes\n---\n# Section\nsecond line\n"
     )
+}
+
+/// One synthetic governed page with the exact lifecycle fields used by the metadata fixture.
+fn meta_page(
+    library_id: &str,
+    title: &str,
+    openkit_status: &str,
+    status: &str,
+    extra: &str,
+    body: &str,
+) -> String {
+    let workspace = knowledge_storage::okf::workspace_id(library_id.parse().unwrap());
+    format!(
+        "---\ntype: Rule\ntitle: {title}\nschema_version: openkit-scope-knowledge-schema-v1\n\
+         openkit_status: {openkit_status}\nstatus: {status}\nreview_state: user-authored\nsensitivity: normal\nfreshness: current\napplies_to: [fixture]\n\
+         created_at: 2024-01-01T00:00:00Z\nupdated_at: 2024-01-01T00:00:00Z\n\
+         scope: {{kind: workspace, workspaceId: {workspace}}}\n\
+         required_features: [openkit.knowledge-owner-scope.v1, openkit.knowledge-git-notebook.v1]\n\
+         source_refs: []\n{extra}---\n{body}\n"
+    )
+}
+
+/// Open current, superseded, expired, and raw fixture pages at wide and narrow widths.
+fn show_page_meta() {
+    let work = env::temp_dir().join(format!("omni-shell-page-meta-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work);
+    fs::create_dir_all(&work).expect("metadata dir");
+    for name in ["cache", "history", "home", "scratch"] {
+        let path = work.join(name);
+        fs::create_dir(&path).expect("private dir");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("mode");
+    }
+    let work = work.canonicalize().expect("canonical");
+    unsafe {
+        env::set_var("OMNI_CACHE_DIR", work.join("cache"));
+        env::set_var("OMNI_HISTORY_ROOT", work.join("history"));
+    }
+    let dir = work.join("library");
+    let kb = omni_knowledge::KnowledgeBase::init(&dir, "Page metadata").expect("library");
+    let library_id = kb.config.library_id.clone().expect("library id");
+    let repo = work.join("history").join(&library_id);
+    fs::write(dir.join("raw/hello.md"), "RAW-META-BODY\n").expect("raw");
+    let current = meta_page(
+        &library_id,
+        "Current",
+        "active",
+        "stable",
+        "",
+        "CURRENT-META-BODY",
+    );
+    let superseded = meta_page(
+        &library_id,
+        "Superseded",
+        "superseded",
+        "deprecated",
+        "",
+        "SUPERSEDED-META-BODY",
+    );
+    let successor = meta_page(
+        &library_id,
+        "Successor",
+        "active",
+        "stable",
+        "supersedes: [superseded]\n",
+        "SUCCESSOR-META-BODY",
+    );
+    let expired = meta_page(
+        &library_id,
+        "Expired",
+        "active",
+        "stable",
+        "stale_after: 2000-01-01T00:00:00Z\n",
+        "EXPIRED-META-BODY",
+    );
+    let index = "---\nokf_version: \"0.2\"\n---\n# Fixture navigation\n";
+    let log = "# Fixture update log\n";
+    publish_changes(
+        edit_account(),
+        &dir,
+        &repo,
+        &library_id,
+        "page-meta-init",
+        true,
+        &[
+            (
+                "schema/scope-schema.yaml",
+                "schema_version: openkit-scope-knowledge-schema-v1\nallowed_types: [Rule, Observation]\nallowed_statuses: [draft, active, archived, superseded, invalid, deleted]\nallowed_review_states: [unreviewed, user-authored, delegated, accepted, rejected, deferred, needs-review]\nallowed_sensitivities: [public, normal, internal, confidential, restricted]\nallowed_freshness: [evergreen, time-bound, stale, expired, unknown, current]\nfired_events: []\n",
+            ),
+            ("pages/current.md", current.as_str()),
+            ("pages/superseded.md", superseded.as_str()),
+            ("pages/successor.md", successor.as_str()),
+            ("pages/expired.md", expired.as_str()),
+            ("pages/index.md", index),
+            ("pages/log.md", log),
+        ],
+    );
+    fs::write(
+        work.join("reader.js"),
+        include_str!("../../reader/dist/reader.js"),
+    )
+    .expect("reader");
+    fs::write(
+        work.join("reader.css"),
+        include_str!("../../reader/dist/reader.css"),
+    )
+    .expect("css");
+    let library = ui_bridge::open(&dir).expect("open");
+    let cases: [(&str, &str, &[&str], &[&str]); 4] = [
+        (
+            "pages/current.md",
+            "CURRENT-META-BODY",
+            &["openkit_status", "active"],
+            &[],
+        ),
+        (
+            "pages/superseded.md",
+            "SUPERSEDED-META-BODY",
+            &["openkit_status", "superseded", "superseded_by", "successor"],
+            &[],
+        ),
+        (
+            "pages/expired.md",
+            "EXPIRED-META-BODY",
+            &[
+                "openkit_status",
+                "active",
+                "stale_after",
+                "2000-01-01T00:00:00Z",
+            ],
+            &[],
+        ),
+        (
+            "raw/hello.md",
+            "RAW-META-BODY",
+            &["ungoverned_source"],
+            &["openkit_status"],
+        ),
+    ];
+    for width in [1100_u32, 600] {
+        for (path, body, required, forbidden) in cases {
+            let shown = render_click(&work, &library, path, width, body);
+            let missing = required
+                .iter()
+                .filter(|fact| !shown.facts.contains(**fact))
+                .collect::<Vec<_>>();
+            let invented = forbidden
+                .iter()
+                .filter(|fact| shown.facts.contains(**fact))
+                .collect::<Vec<_>>();
+            if !shown.reader.contains(body)
+                || !missing.is_empty()
+                || !invented.is_empty()
+                || shown.layout != format!("{width}:beside")
+            {
+                eprintln!(
+                    "page metadata failed for {path} at {width}; missing {missing:?}; invented {invented:?}\n{shown:?}"
+                );
+                std::process::exit(1);
+            }
+        }
+    }
+    println!("chromium harness showed page facts at 1100 and 600");
+    let _ = fs::remove_dir_all(&work);
 }
 
 struct EditWorld {
