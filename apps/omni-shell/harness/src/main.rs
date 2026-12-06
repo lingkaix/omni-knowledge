@@ -1228,6 +1228,7 @@ fn save_frontmatter_edit(dir: &Path, library: &mut ui_bridge::Library, target: &
     let mut lines = BufReader::new(output).lines();
     let mut snap = read_snap(&mut lines);
     let mut seen = 0usize;
+    let mut opening = Some(OpenPath::new(target));
     let mut phase = 0usize;
     let deadline = Instant::now();
     loop {
@@ -1260,10 +1261,25 @@ fn save_frontmatter_edit(dir: &Path, library: &mut ui_bridge::Library, target: &
                 snap = read_snap(&mut lines);
             }
         }
-        let command = match phase {
-            0 if snap.shown.reader.contains(target) => {
-                Some((serde_json::json!({"click": target}), 1))
+        if let Some(open) = opening.as_mut() {
+            match open.step(&mut input, &snap.shown.reader) {
+                OpenStep::Command => {
+                    snap = read_snap(&mut lines);
+                    continue;
+                }
+                OpenStep::Waiting => {
+                    std::thread::sleep(Duration::from_millis(50));
+                    writeln!(input, "{}", serde_json::json!({"snap": true})).expect("snap");
+                    snap = read_snap(&mut lines);
+                    continue;
+                }
+                OpenStep::Done => {
+                    opening = None;
+                    phase = 1;
+                }
             }
+        }
+        let command = match phase {
             1 if snap.shown.reader.contains("CURRENT-META-BODY")
                 && snap.shown.reader.contains("Edit") =>
             {
