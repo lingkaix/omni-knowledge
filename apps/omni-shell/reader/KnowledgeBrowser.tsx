@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useState } from 'react';
+import { type ReactNode, useEffect, useRef, useState } from 'react';
 import { Button, Input, Label, TextField } from 'react-aria-components';
 import {
   isKnowledgeVersionConflict,
@@ -28,11 +28,29 @@ export interface KnowledgeBrowserProps {
   client: KnowledgeClient;
   parentId: string | null;
   extensions?: KnowledgeExtensions;
+  /**
+   * Current library boundary. A changed non-null value clears ordinary browser state and
+   * keeps an interrupted edit only for the root where that edit began.
+   */
+  rootId?: string | null;
 }
 
 interface Listed {
   node: KnowledgeNode;
   snippet?: string;
+}
+
+/** Editing state owned by one root and page. The map holding it is memory-only. */
+interface DraftSession {
+  selected: KnowledgeRead;
+  draft: string;
+  styles: string[];
+  history: DraftMark[];
+  endingsHold: boolean;
+}
+
+function draftSessionKey(rootId: string, nodeId: string): string {
+  return `${rootId}\0${nodeId}`;
 }
 
 /** Phone width matches the shell break. Absent matchMedia stays desktop so jsdom does too. */
@@ -101,7 +119,7 @@ function pageFactRows(read: KnowledgeRead): Array<[string, string]> {
  * Necessity: OpenKit and omni need one browse, search, preview, edit, and import surface.
  * Ablation: copying the screen into each host drifts, and governance would leak into the layout.
  */
-export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrowserProps) {
+export function KnowledgeBrowser({ client, parentId, extensions, rootId = null }: KnowledgeBrowserProps) {
   const phone = usePhoneLayout();
   const [folderId, setFolderId] = useState<string | null>(parentId);
   const [rows, setRows] = useState<Listed[]>([]);
@@ -118,6 +136,38 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
   const [endingsHold, setEndingsHold] = useState(false);
   const [conflict, setConflict] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
+  const draftSessions = useRef(new Map<string, DraftSession>());
+  const [activeRoot, setActiveRoot] = useState<string | null>(rootId);
+
+  if (rootId !== activeRoot) {
+    if (activeRoot !== null) {
+      if (editing && selected) {
+        draftSessions.current.set(draftSessionKey(activeRoot, selected.node.id), {
+          selected,
+          draft,
+          styles,
+          history,
+          endingsHold,
+        });
+      }
+      setFolderId(parentId);
+      setRows([]);
+      setNextCursor(null);
+      setLoadError(null);
+      setSelected(null);
+      setQuery('');
+      setSearchQuery(null);
+      setSearchOpen(false);
+      setEditing(false);
+      setDraft('');
+      setStyles([]);
+      setHistory([]);
+      setEndingsHold(false);
+      setConflict(null);
+      setStatus(null);
+    }
+    setActiveRoot(rootId);
+  }
 
   useEffect(() => {
     setFolderId(parentId);
@@ -140,7 +190,7 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
     return () => {
       cancelled = true;
     };
-  }, [client, folderId]);
+  }, [client, folderId, rootId]);
 
   async function openNode(node: KnowledgeNode) {
     if (node.kind === 'folder') {
@@ -151,13 +201,25 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
     }
     try {
       const read = await client.read(node.id);
-      const opened = openAccepted(read.body ?? '');
-      setSelected(read);
-      setDraft(opened.draft);
-      setStyles(opened.styles);
-      setHistory(rememberDraft([], opened));
-      setEndingsHold(false);
-      setEditing(false);
+      const sessionKey = rootId === null ? null : draftSessionKey(rootId, node.id);
+      const session = sessionKey === null ? undefined : draftSessions.current.get(sessionKey);
+      if (sessionKey !== null && session !== undefined) {
+        draftSessions.current.delete(sessionKey);
+        setSelected(session.selected);
+        setDraft(session.draft);
+        setStyles(session.styles);
+        setHistory(session.history);
+        setEndingsHold(session.endingsHold);
+        setEditing(true);
+      } else {
+        const opened = openAccepted(read.body ?? '');
+        setSelected(read);
+        setDraft(opened.draft);
+        setStyles(opened.styles);
+        setHistory(rememberDraft([], opened));
+        setEndingsHold(false);
+        setEditing(false);
+      }
       setConflict(null);
       setStatus(null);
     } catch {
@@ -231,6 +293,9 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
       setHistory(rememberDraft([], opened));
       setSelected(fresh);
       setEditing(false);
+      if (rootId !== null) {
+        draftSessions.current.delete(draftSessionKey(rootId, selected.node.id));
+      }
       setStatus(null);
     } catch (error) {
       if (isKnowledgeVersionConflict(error)) {

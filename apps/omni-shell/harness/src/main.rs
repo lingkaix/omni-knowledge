@@ -52,6 +52,10 @@ fn main() {
             show_lexical_refresh();
             return;
         }
+        Some("--libraries") => {
+            show_library_switch();
+            return;
+        }
         _ => {}
     }
     let work = env::temp_dir().join(format!("omni-shell-harness-{}", std::process::id()));
@@ -154,6 +158,13 @@ fn main() {
         .expect("settings harness");
     if !settings.success() {
         std::process::exit(settings.code().unwrap_or(1));
+    }
+    let libraries = Command::new(env::current_exe().expect("harness"))
+        .arg("--libraries")
+        .status()
+        .expect("library switch harness");
+    if !libraries.success() {
+        std::process::exit(libraries.code().unwrap_or(1));
     }
 }
 
@@ -1613,6 +1624,275 @@ fn edit_at_width(
     let _ = drive.wait();
     let _ = browser.kill();
     let _ = browser.wait();
+}
+
+struct LibraryWorld {
+    home: PathBuf,
+    original: String,
+}
+
+/// Two governed roots share `pages/one.md`; a draft and save must remain with the first root.
+fn show_library_switch() {
+    let work = env::temp_dir().join(format!("omni-shell-libraries-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work);
+    fs::create_dir_all(&work).expect("libraries dir");
+    for name in ["cache", "history", "home", "scratch"] {
+        let path = work.join(name);
+        fs::create_dir(&path).expect("private dir");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("mode");
+    }
+    let work = work.canonicalize().expect("canonical");
+    unsafe {
+        env::set_var("OMNI_CACHE_DIR", work.join("cache"));
+        env::set_var("OMNI_HISTORY_ROOT", work.join("history"));
+    }
+    let account = edit_account();
+    let mut worlds = Vec::new();
+    for (name, marker) in [("alpha", "alpha line\n"), ("beta", "beta line\n")] {
+        let home = work.join(format!("library-{name}"));
+        let kb = omni_knowledge::KnowledgeBase::init(&home, "Libraries").expect("library");
+        let library_id = kb.config.library_id.clone().expect("library id");
+        let repo = work.join("history").join(&library_id);
+        let original = fixture_text(&library_id).replace("second line\n", marker);
+        publish_changes(
+            account,
+            &home,
+            &repo,
+            &library_id,
+            &format!("library-{name}-init"),
+            true,
+            &[
+                ("pages/one.md", original.as_str()),
+                (
+                    "pages/index.md",
+                    "---\nokf_version: \"0.2\"\n---\n# Fixture navigation\n",
+                ),
+                ("pages/log.md", "# Fixture update log\n"),
+            ],
+        );
+        worlds.push(LibraryWorld { home, original });
+    }
+    fs::write(
+        work.join("reader.js"),
+        include_str!("../../reader/dist/editor.js"),
+    )
+    .expect("editor");
+    fs::write(
+        work.join("reader.css"),
+        include_str!("../../reader/dist/reader.css"),
+    )
+    .expect("css");
+    let mut alpha = ui_bridge::open(&worlds[0].home).expect("open alpha");
+    let mut beta = ui_bridge::open(&worlds[1].home).expect("open beta");
+    drive_library_switch(&work, &worlds, &mut alpha, &mut beta);
+    println!("chromium harness reset browser state at the library boundary");
+    println!("chromium harness kept the draft on the root where the edit began");
+    println!("chromium harness kept the later save on the root where the edit began");
+    let _ = fs::remove_dir_all(&work);
+}
+
+fn drive_library_switch(
+    dir: &Path,
+    worlds: &[LibraryWorld],
+    alpha: &mut ui_bridge::Library,
+    beta: &mut ui_bridge::Library,
+) {
+    let page = omni_shell_page::document();
+    let stub = "<head><script>window.__posts=[];window.nsh={postMessage:function(data){window.__posts.push(String(data));}};</script>";
+    let page = page.replacen("<head>", stub, 1);
+    let html = dir.join("libraries.html");
+    fs::write(&html, page).expect("html");
+    let profile = dir.join("profile-libraries");
+    fs::create_dir_all(&profile).expect("profile");
+    let chromium = env::var("CHROMIUM").unwrap_or_else(|_| chromium_bin());
+    let user_data = format!("--user-data-dir={}", profile.display());
+    let mut browser = Command::new(&chromium)
+        .args([
+            "--headless=new",
+            "--disable-gpu",
+            "--no-sandbox",
+            "--remote-debugging-port=0",
+            "--remote-allow-origins=*",
+            "--window-size=1100,800",
+            user_data.as_str(),
+            "about:blank",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("chromium");
+    let port_file = profile.join("DevToolsActivePort");
+    let started = Instant::now();
+    while !port_file.exists() {
+        if started.elapsed() > Duration::from_secs(30) {
+            let _ = browser.kill();
+            let _ = browser.wait();
+            eprintln!("chromium did not open a debugging port");
+            std::process::exit(2);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let node = env::var("NODE").unwrap_or_else(|_| "node".into());
+    let driver = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("drive.mjs");
+    let mut drive = Command::new(node)
+        .arg(driver)
+        .arg(&port_file)
+        .arg(html_url(&html))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("node");
+    let mut input = drive.stdin.take().expect("stdin");
+    let output = drive.stdout.take().expect("stdout");
+    let mut lines = BufReader::new(output).lines();
+    let mut snap = read_snap(&mut lines);
+    let mut seen = 0usize;
+    let mut active = 0usize;
+    let deadline = Instant::now();
+    let alpha_saved = format!("{}!", worlds[0].original);
+    let mut phase = 0u8;
+    loop {
+        if deadline.elapsed() > Duration::from_secs(90) {
+            let _ = browser.kill();
+            let _ = browser.wait();
+            eprintln!("library harness timed out at phase {phase}\n{snap:?}");
+            std::process::exit(1);
+        }
+        while seen < snap.posts.len() {
+            let post = snap.posts[seen].clone();
+            seen += 1;
+            let reply = if active == 0 {
+                reply_library(alpha, &post)
+            } else {
+                reply_library(beta, &post)
+            };
+            if let Some(reply) = reply {
+                writeln!(input, "{}", serde_json::json!({"deliver": reply})).expect("deliver");
+                snap = read_snap(&mut lines);
+            }
+        }
+        let reader = snap.shown.reader.as_str();
+        let command_phase = matches!(phase, 0 | 2 | 4 | 6 | 8 | 10 | 12 | 14 | 16);
+        let advance = match phase {
+            0 => {
+                reader.contains("pages/one.md") && {
+                    writeln!(input, "{}", serde_json::json!({"click": "pages/one.md"}))
+                        .expect("open alpha");
+                    true
+                }
+            }
+            1 => reader.contains("alpha line") && reader.contains("Edit"),
+            2 => {
+                writeln!(input, "{}", serde_json::json!({"click": "Edit"})).expect("edit alpha");
+                true
+            }
+            3 => snap.draft == worlds[0].original,
+            4 => {
+                writeln!(
+                    input,
+                    "{}",
+                    serde_json::json!({"append": {"selector": "textarea[aria-label=\"Page body\"]", "text": "!"}})
+                )
+                .expect("append alpha");
+                true
+            }
+            5 => snap.draft == alpha_saved,
+            6 => {
+                active = 1;
+                let boundary = serde_json::json!({
+                    "op": "library",
+                    "root": worlds[1].home.to_string_lossy(),
+                })
+                .to_string();
+                writeln!(input, "{}", serde_json::json!({"deliver": boundary}))
+                    .expect("boundary beta");
+                true
+            }
+            7 => {
+                snap.draft.is_empty()
+                    && !reader.contains("alpha line")
+                    && !reader.contains("beta line")
+                    && reader.contains("pages/one.md")
+            }
+            8 => {
+                writeln!(input, "{}", serde_json::json!({"click": "pages/one.md"}))
+                    .expect("open beta");
+                true
+            }
+            9 => reader.contains("beta line") && !reader.contains("alpha line"),
+            10 => {
+                writeln!(input, "{}", serde_json::json!({"click": "Edit"})).expect("edit beta");
+                true
+            }
+            11 => snap.draft == worlds[1].original,
+            12 => {
+                active = 0;
+                let boundary = serde_json::json!({
+                    "op": "library",
+                    "root": worlds[0].home.to_string_lossy(),
+                })
+                .to_string();
+                writeln!(input, "{}", serde_json::json!({"deliver": boundary}))
+                    .expect("boundary alpha");
+                true
+            }
+            13 => {
+                snap.draft.is_empty()
+                    && !reader.contains("alpha line")
+                    && !reader.contains("beta line")
+                    && reader.contains("pages/one.md")
+            }
+            14 => {
+                writeln!(input, "{}", serde_json::json!({"click": "pages/one.md"}))
+                    .expect("reopen alpha");
+                true
+            }
+            15 => snap.draft == alpha_saved,
+            16 => {
+                writeln!(input, "{}", serde_json::json!({"click": "Save"})).expect("save alpha");
+                true
+            }
+            17 => snap.draft.is_empty() && reader.contains("alpha line"),
+            _ => false,
+        };
+        if advance {
+            phase += 1;
+            if phase > 17 {
+                let alpha_bytes = fs::read(worlds[0].home.join("pages/one.md")).unwrap_or_default();
+                let beta_bytes = fs::read(worlds[1].home.join("pages/one.md")).unwrap_or_default();
+                if alpha_bytes != alpha_saved.as_bytes()
+                    || beta_bytes != worlds[1].original.as_bytes()
+                {
+                    eprintln!("library save crossed or missed its root");
+                    std::process::exit(1);
+                }
+                break;
+            }
+            if command_phase {
+                snap = read_snap(&mut lines);
+            }
+            continue;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        writeln!(input, "{}", serde_json::json!({"snap": true})).expect("snap");
+        snap = read_snap(&mut lines);
+    }
+    writeln!(input, "{}", serde_json::json!({"exit": true})).expect("exit");
+    let _ = drive.wait();
+    let _ = browser.kill();
+    let _ = browser.wait();
+}
+
+fn reply_library(library: &mut ui_bridge::Library, post: &str) -> Option<String> {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(post)
+        && value.get("op").and_then(|op| op.as_str()) == Some("saveText")
+        && let Err(error) = ui_bridge::bind_curator(library, post)
+    {
+        eprintln!("library save bind failed: {error:?}");
+        return None;
+    }
+    reply_for(library, post)
 }
 
 fn reply_edit(

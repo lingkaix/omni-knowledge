@@ -27,19 +27,20 @@ fn native(registry: &mut Registry) {
 pub fn Shell() -> impl IntoElement {
     let library = signal(initial_library_state());
     let picking = stored(false);
+    let web_target = stored(None::<ElementRef>);
     desktop::set_application_menu(vec![MenuItem::submenu(
         "File",
         [
             MenuItem::new("Open Library...")
                 .shortcut("mod+o")
-                .on_select(move || request_library_pick(library, picking)),
+                .on_select(move || request_library_pick(library, picking, web_target)),
             MenuItem::separator(),
             MenuItem::role(MenuRole::Quit),
         ],
     )]);
     app_window()
         .id("main")
-        .content(move || window_content(library, picking))
+        .content(move || window_content(library, picking, web_target))
 }
 
 /// The shell's library state. `Choose` is also the fail-closed state for a bad stored or
@@ -83,8 +84,13 @@ impl LibraryProblem {
 }
 
 /// Mount the reader and route messages between the page and the selected library.
-fn window_content(library: Signal<LibraryState>, picking: Stored<bool>) -> impl IntoElement {
+fn window_content(
+    library: Signal<LibraryState>,
+    picking: Stored<bool>,
+    web_target: Stored<Option<ElementRef>>,
+) -> impl IntoElement {
     let web = element_ref();
+    web_target.replace(Some(web));
     view().flex_1().child(
         web_view_html(move || page_for_state(&library.get()), None)
             .url_scheme(omni_shell_page::READER_SCHEME, serve_reader_asset)
@@ -92,7 +98,7 @@ fn window_content(library: Signal<LibraryState>, picking: Stored<bool>) -> impl 
             .flex_1()
             .on_message(move |data: &str| {
                 if op_is(data, "chooseLibrary") {
-                    request_library_pick(library, picking);
+                    request_library_pick(library, picking, web_target);
                     return;
                 }
                 if op_is(data, "style-proof")
@@ -126,13 +132,11 @@ fn window_content(library: Signal<LibraryState>, picking: Stored<bool>) -> impl 
     )
 }
 
-/// Render the state as a document. A changed valid root changes the reader document metadata,
-/// which reloads the WebView and clears rows from the old library.
+/// Render the state as a document. Ready roots deliberately share one document: a switch is
+/// announced in-band so the page can reset its browser state without depending on navigation.
 fn page_for_state(state: &LibraryState) -> String {
     match state {
-        LibraryState::Ready(root) => {
-            omni_shell_page::bundled_reader_document(&root.display().to_string())
-        }
+        LibraryState::Ready(_) => omni_shell_page::bundled_reader_document(""),
         LibraryState::Choose { problem } => {
             let problem = problem.as_ref().map(problem_text);
             omni_shell_page::bundled_open_library_document(problem.as_deref())
@@ -163,7 +167,11 @@ fn op_is(data: &str, op: &str) -> bool {
 }
 
 /// Ask for a library folder once, validate it, remember a valid choice, and show failures.
-fn request_library_pick(library: Signal<LibraryState>, picking: Stored<bool>) {
+fn request_library_pick(
+    library: Signal<LibraryState>,
+    picking: Stored<bool>,
+    web_target: Stored<Option<ElementRef>>,
+) {
     let already_picking = picking.with(|active| {
         if *active {
             true
@@ -202,7 +210,25 @@ fn request_library_pick(library: Signal<LibraryState>, picking: Stored<bool>) {
             }),
         };
         if let Some(next) = next {
+            let changed_root = match (&next, library.with_untracked(|state| state.root().cloned()))
+            {
+                (LibraryState::Ready(next), Some(current)) if next == &current => None,
+                (LibraryState::Ready(next), _) => Some(next.clone()),
+                _ => None,
+            };
             library.set(next);
+            if let Some(root) = changed_root {
+                let message = serde_json::json!({
+                    "op": "library",
+                    "root": root.to_string_lossy(),
+                })
+                .to_string();
+                web_target.with(|target| {
+                    if let Some(web) = target {
+                        web.post_message(message);
+                    }
+                });
+            }
         }
         picking.with(|active| *active = false);
     });
@@ -437,8 +463,8 @@ pub fn library_root_from(args: &[String], env_root: Option<&std::ffi::OsStr>) ->
 #[cfg(test)]
 mod tests {
     use super::{
-        WebResourceRequest, library_root_from, remember_library_to, remembered_library_from,
-        serve_reader_asset, validate_library,
+        LibraryState, WebResourceRequest, library_root_from, page_for_state, remember_library_to,
+        remembered_library_from, serve_reader_asset, validate_library,
     };
     use std::path::PathBuf;
 
@@ -465,6 +491,14 @@ mod tests {
         assert!(request("GET", "omni-reader://bundle/editor.js").is_none());
         assert!(request("GET", "omni-reader://other/reader.js").is_none());
         assert!(request("POST", "omni-reader://bundle/reader.js").is_none());
+    }
+
+    /// Ready roots share one document so a switch reaches the in-memory root boundary instead of reloading it.
+    #[test]
+    fn ready_reader_documents_do_not_depend_on_the_root() {
+        let alpha = page_for_state(&LibraryState::Ready(PathBuf::from("/alpha")));
+        let beta = page_for_state(&LibraryState::Ready(PathBuf::from("/beta")));
+        assert_eq!(alpha, beta);
     }
 
     #[test]

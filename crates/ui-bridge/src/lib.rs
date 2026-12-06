@@ -118,6 +118,11 @@ pub fn root(library: &Library) -> &Path {
     &library.root
 }
 
+/// Stable in-session root key sent to the page so it can fence traffic at a library switch.
+fn root_key(library: &Library) -> String {
+    library.root.to_string_lossy().into_owned()
+}
+
 /// U2 and U3 plug in here. Part 1 returns [`Error::NotLanded`] and does not open `relative_path`.
 pub fn governed_body(relative_path: &str) -> Result<Body, Error> {
     let _ = relative_path;
@@ -275,6 +280,7 @@ pub fn answer(library: &Library, message: &str) -> Option<String> {
                 Ok(body) => {
                     let mut reply = serde_json::json!({
                         "op": "read",
+                        "root": root_key(library),
                         "label": body.label,
                         "path": body.path,
                         "text": body.text,
@@ -314,6 +320,7 @@ pub fn answer(library: &Library, message: &str) -> Option<String> {
             Some(match search(library, query) {
                 Ok(hits) => serde_json::json!({
                     "op": "search",
+                    "root": root_key(library),
                     "hits": hits.iter().map(|hit| serde_json::json!({
                         "path": hit.path,
                         "text": hit.text,
@@ -337,6 +344,7 @@ pub fn answer(library: &Library, message: &str) -> Option<String> {
             Some(match browse(library, path, cursor, limit) {
                 Ok(entries) => serde_json::json!({
                     "op": "browse",
+                    "root": root_key(library),
                     "text_root": library.text_root,
                     "history": matches!(governed_library(library), Ok(Some(_))),
                     "limit": limit,

@@ -1,4 +1,5 @@
 import { createRoot } from "react-dom/client";
+import { useEffect, useState } from "react";
 import { KnowledgeBrowser } from "./KnowledgeBrowser";
 import { allowEdit } from "./capabilities";
 import type {
@@ -19,29 +20,100 @@ function bridge(): Bridge {
 }
 
 let nextId = 1;
+let rootGeneration = 0;
+let currentRoot: string | null = null;
+const pendingCalls = new Map<string, () => void>();
+const pages = new Map<string, { libraryId: string; pageId: string; eligible: boolean }>();
+
+type RootListener = (rootId: string) => void;
+let rootListener: RootListener | null = null;
+
+/** Reject every pre-boundary request and forget page identities from the prior root. */
+function crossRootBoundary(rootId: string) {
+  rootGeneration += 1;
+  for (const cancel of pendingCalls.values()) cancel();
+  pendingCalls.clear();
+  pages.clear();
+  if (rootListener) rootListener(rootId);
+}
+
+/** Apply an explicit host boundary, even when it arrives before the first bridge reply. */
+function noteRootBoundary(rootId: string) {
+  if (rootId === "" || currentRoot === rootId) return;
+  currentRoot = rootId;
+  crossRootBoundary(rootId);
+}
+
+/** Record the selected root, fencing old traffic when the host crosses a boundary. */
+function observeRoot(rootId: string) {
+  if (rootId === "") return;
+  if (currentRoot === null) {
+    currentRoot = rootId;
+    if (rootListener) rootListener(rootId);
+    return;
+  }
+  if (currentRoot !== rootId) {
+    currentRoot = rootId;
+    crossRootBoundary(rootId);
+  }
+}
+
+window.addEventListener("message", (event) => {
+  if (typeof event.data !== "string") return;
+  try {
+    const value = JSON.parse(event.data) as { op?: unknown; root?: unknown };
+    if (value.op === "library" && typeof value.root === "string") noteRootBoundary(value.root);
+  } catch {
+    // A non-JSON host message is not a root boundary.
+  }
+});
 
 function call(message: Record<string, unknown>): Promise<Record<string, unknown>> {
   const id = `r${nextId++}`;
   const body = JSON.stringify({ ...message, id });
+  const generation = rootGeneration;
   const host = window as unknown as {
     omniAwait?: (id: string, done: (data: string) => void) => void;
   };
   return new Promise((resolve, reject) => {
-    const timer = window.setTimeout(() => reject(new Error("timeout")), 20000);
-    if (!host.omniAwait) {
+    let settled = false;
+    const timer = window.setTimeout(() => {
+      pendingCalls.delete(id);
+      settled = true;
+      reject(new Error("timeout"));
+    }, 20000);
+    const cancel = () => {
+      if (settled) return;
+      settled = true;
       window.clearTimeout(timer);
+      reject(new Error("root-changed"));
+    };
+    pendingCalls.set(id, cancel);
+    if (!host.omniAwait) {
+      pendingCalls.delete(id);
+      window.clearTimeout(timer);
+      settled = true;
       reject(new Error("no bridge"));
       return;
     }
     host.omniAwait(id, (data) => {
+      if (settled) return;
+      pendingCalls.delete(id);
       window.clearTimeout(timer);
       let value: Record<string, unknown>;
       try {
         value = JSON.parse(data) as Record<string, unknown>;
       } catch {
+        settled = true;
         reject(new Error("invalid"));
         return;
       }
+      if (typeof value.root === "string") observeRoot(value.root);
+      if (settled || generation !== rootGeneration) {
+        cancel();
+        return;
+      }
+      settled = true;
       if (value.op === "error") {
         if (
           value.kind === "version-conflict" &&
@@ -56,7 +128,9 @@ function call(message: Record<string, unknown>): Promise<Record<string, unknown>
     try {
       bridge().postMessage(body);
     } catch (error) {
+      pendingCalls.delete(id);
       window.clearTimeout(timer);
+      settled = true;
       reject(error);
     }
   });
@@ -83,8 +157,6 @@ function listed(
   if (entry.kind !== "original" && entry.kind !== "ungoverned") return false;
   return entry.path !== textRoot && !entry.path.startsWith(`${textRoot}/`);
 }
-
-const pages = new Map<string, { libraryId: string; pageId: string; eligible: boolean }>();
 
 function acceptedRevision(version: string): boolean {
   return /^[0-9a-f]{40}$/.test(version);
@@ -253,8 +325,20 @@ const client: KnowledgeClient = {
   },
 };
 
+/** Browser whose host adapter marks the current library boundary. */
+function OmniKnowledgeBrowser() {
+  const [rootId, setRootId] = useState<string | null>(currentRoot);
+  useEffect(() => {
+    rootListener = setRootId;
+    return () => {
+      if (rootListener === setRootId) rootListener = null;
+    };
+  }, []);
+  return <KnowledgeBrowser client={client} parentId={null} rootId={rootId} />;
+}
+
 export function mount(root: HTMLElement) {
-  createRoot(root).render(<KnowledgeBrowser client={client} parentId={null} />);
+  createRoot(root).render(<OmniKnowledgeBrowser />);
 }
 
 const host = document.getElementById("knowledge-ui");
