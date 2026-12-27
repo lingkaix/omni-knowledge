@@ -101,6 +101,10 @@ Reserved navigation and history pages are outside governed retrieval.
 Use the existing-page rules when optional authoring fields are absent.
 Explicit inactive inspection keeps current access, sensitivity, review, validation and conflict checks.
 Explicit source inclusion admits readable raw originals and source pointers, labelled `ungoverned_source`.
+When optional source inclusion exhausts the governed 1,000-object, 8 MiB input, 4 MiB lexical projection, or claim-memory ceiling (or any tighter request ceiling), the accepted notebook remains searchable over the eligible pages and verified sources admitted within those limits.
+Canonical CLI and MCP mark that group `enumeration: partial` with `stopped_reason: "budget_exhausted"` (even when zero hits match), reserving `"bounded_search"` for requested or planned limits and keeping `limit_reached` and `result_extent` distinct from scan completeness.
+Non-canonical CLI `search --include-sources --json` preserves the legacy JSON result array on stdout and writes an explicit incomplete notice to stderr.
+Missing or damaged accepted snapshots, access loss, revocation, drift, cancellation, and non-budget search failures still stop delivery without falling back to a wider live tree.
 
 Every query pins an immutable complete generation tuple and current admitted library/source mappings.
 Process-local caches recheck library ownership, configuration/exposure, selected generation, and manifest identity under a fresh reader lease.

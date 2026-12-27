@@ -675,3 +675,278 @@ fn unavailable_history_is_a_typed_query_failure() {
     fs::set_permissions(f.dir.path().join("history"), Permissions::from_mode(0o755)).unwrap();
     check("history");
 }
+
+/// Issue #7 scale (23 pages + 2,407 sources): bounded source scans return ranked hits and truthful partial coverage.
+#[test]
+fn include_sources_returns_bounded_results_at_issue_7_scale() {
+    let f = Fixture::new();
+    let hit_term = "issue7boundedquartz";
+    let miss_term = "issue7absentobsidian";
+
+    let mut page_files = vec![(SCHEMA_PATH.to_owned(), SCHEMA.to_owned())];
+    for idx in 0..23 {
+        let body = if idx == 0 {
+            format!(
+                "# {hit_term}\n\nPrimary accepted rule {hit_term} {hit_term} {hit_term} {hit_term} {hit_term}."
+            )
+        } else {
+            format!("Accepted notebook page {idx} without the probe term.")
+        };
+        page_files.push((format!("pages/page-{idx:02}.md"), f.page(&body, json!({}))));
+    }
+    let refs: Vec<(&str, &str)> = page_files
+        .iter()
+        .map(|(path, content)| (path.as_str(), content.as_str()))
+        .collect();
+    f.publish(&refs);
+
+    // Exclude one matching raw source so hidden material cannot leak name, count, or snippet.
+    f.exclude(&["raw/a-hidden-secret.md"]);
+    fs::write(
+        f.home.join("raw/a-hidden-secret.md"),
+        format!("Hidden raw {hit_term} secret-canary-999"),
+    )
+    .unwrap();
+    // Seed 2,407 total source entries (2,406 visible + 1 excluded) to exceed the 1,000-object cap.
+    // Put the match term in >1,500 visible raw files with typical prose length so accepted page-00
+    // and admitted raw hits both rank inside --limit 5 regardless of readdir order.
+    for idx in 0..2406 {
+        let body = if idx < 1600 {
+            format!(
+                "Admitted raw source document {idx} containing ordinary background notes, calibration logs, sensor telemetry readings, archive details, and one reference to {hit_term}.\n"
+            )
+        } else {
+            format!("ordinary raw source {idx}\n")
+        };
+        fs::write(f.home.join(format!("raw/src-{idx:04}.txt")), body).unwrap();
+    }
+
+    // Default page-only search remains complete and unaffected.
+    let page_only = f.cli(hit_term, &["--limit", "5"]);
+    assert_eq!(
+        page_only["groups"][0]["coverage"]["enumeration"],
+        "complete"
+    );
+    assert_eq!(
+        page_only["groups"][0]["coverage"]["stopped_reason"],
+        Value::Null
+    );
+    expect(&page_only, &["pages/page-00.md"], &[]);
+
+    // Canonical CLI with --include-sources returns ranked hits and marks partial enumeration.
+    let canonical = f.cli(hit_term, &["--include-sources", "--limit", "5"]);
+    let group = &canonical["groups"][0];
+    assert_eq!(group["coverage"]["enumeration"], "partial", "{canonical}");
+    assert_eq!(
+        group["coverage"]["stopped_reason"], "budget_exhausted",
+        "{canonical}"
+    );
+    let canonical_json = canonical.to_string();
+    assert!(!canonical_json.contains("a-hidden-secret.md"));
+    assert!(!canonical_json.contains("secret-canary-999"));
+    let canonical_rows = rows(&canonical);
+    assert!(
+        canonical_rows.len() <= 5,
+        "result limit must still bound returned hits: {canonical}"
+    );
+    assert_eq!(
+        canonical_rows.get("pages/page-00.md"),
+        Some(&None),
+        "accepted page hit must survive partial source scan: {canonical}"
+    );
+    assert!(
+        canonical_rows
+            .values()
+            .any(|gov| gov.as_deref() == Some("ungoverned_source")),
+        "admitted raw hits must be returned and labelled ungoverned_source: {canonical}"
+    );
+    assert_eq!(group["limit_reached"], true, "{canonical}");
+
+    // Canonical stdio MCP reports the same partial enumeration and keeps page + raw hits.
+    let stdio = f.mcp("history", hit_term, 5, false, true);
+    let stdio_group = &stdio["search"]["groups"][0];
+    assert_eq!(stdio_group["coverage"]["enumeration"], "partial", "{stdio}");
+    assert_eq!(
+        stdio_group["coverage"]["stopped_reason"], "budget_exhausted",
+        "{stdio}"
+    );
+    let stdio_rows = rows(&stdio["search"]);
+    assert_eq!(stdio_rows.get("pages/page-00.md"), Some(&None));
+    assert!(
+        stdio_rows
+            .values()
+            .any(|gov| gov.as_deref() == Some("ungoverned_source"))
+    );
+
+    // Legacy CLI --include-sources --json keeps its result array on stdout and warns on stderr.
+    let legacy = f
+        .command("history")
+        .args([
+            "search",
+            hit_term,
+            "--include-sources",
+            "--mode",
+            "bm25",
+            "--limit",
+            "5",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(legacy.status.success(), "{legacy:?}");
+    let legacy_hits: Vec<Value> = serde_json::from_slice(&legacy.stdout).unwrap();
+    assert!(
+        legacy_hits.iter().any(|h| h["path"] == "pages/page-00.md"),
+        "{legacy_hits:?}"
+    );
+    let stderr = String::from_utf8(legacy.stderr).unwrap();
+    assert!(
+        stderr.contains("incomplete") && stderr.contains("partial"),
+        "legacy stderr must report partial scan: {stderr:?}"
+    );
+
+    // An exhausted scan with zero matches still reports partial enumeration (and limit_reached=false).
+    let empty_canonical = f.cli(miss_term, &["--include-sources", "--limit", "5"]);
+    let empty_group = &empty_canonical["groups"][0];
+    assert_eq!(empty_group["files"].as_array().unwrap().len(), 0);
+    assert_eq!(empty_group["limit_reached"], false);
+    assert_eq!(empty_group["coverage"]["enumeration"], "partial");
+    assert_eq!(
+        empty_group["coverage"]["stopped_reason"],
+        "budget_exhausted"
+    );
+
+    let empty_legacy = f
+        .command("history")
+        .args([
+            "search",
+            miss_term,
+            "--include-sources",
+            "--mode",
+            "bm25",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(empty_legacy.status.success(), "{empty_legacy:?}");
+    let empty_array: Vec<Value> = serde_json::from_slice(&empty_legacy.stdout).unwrap();
+    assert!(empty_array.is_empty());
+    assert!(
+        String::from_utf8(empty_legacy.stderr)
+            .unwrap()
+            .contains("incomplete")
+    );
+}
+
+/// Small complete scans stay complete; input and projection limits mark partial; access loss refuses.
+#[test]
+fn include_sources_distinguishes_complete_input_projection_and_access_failure() {
+    let f = Fixture::new();
+    let term = "capacityboundaryjasper";
+    f.publish(&[
+        (SCHEMA_PATH, SCHEMA),
+        ("pages/active.md", &f.page(term, json!({}))),
+    ]);
+    fs::write(f.home.join("raw/small.md"), format!("Small raw {term}")).unwrap();
+
+    // Small complete scan stays complete and produces no legacy stderr notice.
+    let small = f.cli(term, &["--include-sources"]);
+    assert_eq!(small["groups"][0]["coverage"]["enumeration"], "complete");
+    assert_eq!(
+        small["groups"][0]["coverage"]["stopped_reason"],
+        Value::Null
+    );
+    expect(&small, &["pages/active.md"], &["raw/small.md"]);
+    let small_legacy = f
+        .command("history")
+        .args([
+            "search",
+            term,
+            "--include-sources",
+            "--mode",
+            "bm25",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(small_legacy.status.success());
+    assert!(
+        String::from_utf8(small_legacy.stderr).unwrap().is_empty(),
+        "complete legacy scan should not emit incomplete notice"
+    );
+
+    // Input byte capacity (> 8 MiB read spend) keeps admitted work and marks budget_exhausted.
+    let big = "x".repeat(4 * 1024 * 1024);
+    fs::write(f.home.join("raw/zzz-large.txt"), &big).unwrap();
+    let input_capped = f.cli(term, &["--include-sources"]);
+    assert_eq!(
+        input_capped["groups"][0]["coverage"]["enumeration"],
+        "partial"
+    );
+    assert_eq!(
+        input_capped["groups"][0]["coverage"]["stopped_reason"],
+        "budget_exhausted"
+    );
+    expect(&input_capped, &["pages/active.md"], &["raw/small.md"]);
+    fs::remove_file(f.home.join("raw/zzz-large.txt")).unwrap();
+
+    // Projection capacity (> 4 MiB JSON ScopeView within 8 MiB input spend) marks budget_exhausted
+    // for lexical queries (BM25), while files-only queries never pay the unused lexical frame ceiling.
+    let quoted_2_4m = "\"".repeat(2_400_000);
+    fs::write(f.home.join("raw/aa-scopecheck.txt"), &quoted_2_4m).unwrap();
+    fs::write(f.home.join("raw/zz-scopecheck.txt"), "scopecheck").unwrap();
+
+    let files_output = f
+        .command("history")
+        .args([
+            "search",
+            "scopecheck",
+            "--canonical",
+            "--json",
+            "--mode",
+            "files",
+            "--include-sources",
+            "--limit",
+            "5",
+        ])
+        .output()
+        .unwrap();
+    assert!(files_output.status.success(), "{files_output:?}");
+    let files_only: Value = serde_json::from_slice(&files_output.stdout).unwrap();
+    assert_eq!(
+        files_only["groups"][0]["coverage"]["enumeration"], "complete",
+        "{files_only}"
+    );
+    assert_eq!(
+        files_only["groups"][0]["coverage"]["stopped_reason"],
+        Value::Null,
+        "{files_only}"
+    );
+    expect(
+        &files_only,
+        &[],
+        &["raw/aa-scopecheck.txt", "raw/zz-scopecheck.txt"],
+    );
+
+    let proj_capped = f.cli(term, &["--include-sources"]);
+    assert_eq!(
+        proj_capped["groups"][0]["coverage"]["enumeration"], "partial",
+        "{proj_capped}"
+    );
+    assert_eq!(
+        proj_capped["groups"][0]["coverage"]["stopped_reason"], "budget_exhausted",
+        "{proj_capped}"
+    );
+    assert!(rows(&proj_capped).contains_key("pages/active.md"));
+    fs::remove_file(f.home.join("raw/aa-scopecheck.txt")).unwrap();
+    fs::remove_file(f.home.join("raw/zz-scopecheck.txt")).unwrap();
+
+    // Access failure on a readable raw file still stops delivery rather than returning partial success.
+    fs::set_permissions(f.home.join("raw/small.md"), Permissions::from_mode(0o000)).unwrap();
+    let denied = f.search("history", term, &["--include-sources"]);
+    fs::set_permissions(f.home.join("raw/small.md"), Permissions::from_mode(0o644)).unwrap();
+    assert!(
+        !denied.status.success(),
+        "access failure must stop delivery: {denied:?}"
+    );
+}

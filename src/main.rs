@@ -527,6 +527,11 @@ fn run(arguments: &Arguments) -> Result<()> {
             }
             let mut output = std::io::stdout().lock();
             host.with_query(&request, |reply| {
+                let notice = if !*canonical && !reply.is_error() {
+                    reply.partial_notice()?
+                } else {
+                    None
+                };
                 if *canonical && !reply.is_error() {
                     reply.write_search(&mut output)?;
                 } else if arguments.json {
@@ -538,6 +543,11 @@ fn run(arguments: &Arguments) -> Result<()> {
                 output.flush()?;
                 if let Some(cause) = reply.error_cause() {
                     bail!("native query refused: {cause:#}");
+                }
+                if let Some(notice) = notice {
+                    let mut stderr = std::io::stderr().lock();
+                    writeln!(stderr, "{notice}")?;
+                    stderr.flush()?;
                 }
                 Ok(())
             })

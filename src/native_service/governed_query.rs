@@ -33,10 +33,49 @@ const MAX_INPUT: u64 = 8 * MIB;
 const MAX_FRAME: u64 = 4 * MIB;
 const STORAGE_SCRATCH: u64 = 16 * MIB;
 
+/// Verified stat witness for an admitted raw source, rechecked at delivery without holding FDs.
+struct RawWitness {
+    path: wire::RelativePath,
+    stat: (u64, u64, u64, i64, i64, i64, i64),
+}
+
+/// Report whether the request executes lexical payload search through the kernel frame.
+fn uses_lexical_frame(request: &wire::SearchRequest) -> bool {
+    !request.keywords.is_empty()
+        && request.methods.iter().any(|method| {
+            matches!(
+                method,
+                wire::SearchMethod::Bm25 | wire::SearchMethod::Literal | wire::SearchMethod::Regex
+            )
+        })
+}
+
+/// Deterministic test callback run between the raw-listing budget check and `open_claim`.
+#[cfg(test)]
+type RawOpenHook = Box<dyn FnMut(&wire::RelativePath)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Deterministic test hook run right between raw-listing budget check and `open_claim`.
+    static TEST_BEFORE_RAW_OPEN: std::cell::RefCell<Option<RawOpenHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Invoke the deterministic test hook before opening a listed raw file, if installed.
+#[cfg(test)]
+fn run_before_raw_open_hook(path: &wire::RelativePath) {
+    TEST_BEFORE_RAW_OPEN.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook(path);
+        }
+    });
+}
+
 /// Actual current access, results and execution credit held through their last delivery.
 pub(crate) struct PublishedDelivery {
     pub(crate) result: wire::SearchResult,
-    raw: Vec<NativeSource>,
+    library: wire::Id,
+    raw: Vec<RawWitness>,
     permit: Permit,
     history: LocalHistory,
     reference_paths: BTreeSet<String>,
@@ -49,7 +88,19 @@ impl PublishedDelivery {
         self.job.check()?;
         self.permit.check().map_err(refused_error)?;
         for original in &self.raw {
-            original.check()?;
+            self.permit
+                .check_path(&self.library, &original.path)
+                .map_err(refused_error)?;
+            self.permit
+                .with_root(&self.library, |root| {
+                    let file = LibraryHost::open_root(root, original.path.as_str())?;
+                    let meta = file.metadata().map_err(|_| wire::ErrorCode::Changed)?;
+                    if !meta.is_file() || LibraryHost::stat(&meta) != original.stat {
+                        return Err(wire::ErrorCode::Changed);
+                    }
+                    Ok(())
+                })
+                .map_err(refused_error)?;
         }
         let scope = self.job.scope();
         self.history
@@ -335,6 +386,14 @@ impl InputSpend {
         }
         Ok(())
     }
+
+    /// Record actual observed progress after a budget-stopped partial listing without clamping.
+    fn record_exhausted(&mut self, scope: &Scope<'_>, objects: u64, bytes: u64) -> Result<()> {
+        check_scope(scope)?;
+        self.objects = self.objects.saturating_add(objects);
+        self.bytes = self.bytes.saturating_add(bytes);
+        Ok(())
+    }
 }
 
 /// Check the prepaid claim's deadline and cooperative cancellation before reading immutable input.
@@ -369,6 +428,7 @@ pub(crate) fn execute(
         library,
         Some(projection.revision),
         projection.candidates,
+        projection.source_partial,
         &job,
     )?;
     let result = wire::SearchResult {
@@ -377,6 +437,7 @@ pub(crate) fn execute(
     };
     Ok(PublishedDelivery {
         result,
+        library: library.clone(),
         raw: projection.raw,
         permit,
         history,
@@ -404,8 +465,9 @@ fn collect_history_error(error: &anyhow::Error) {
 struct Projection {
     revision: wire::Id,
     candidates: Vec<Candidate>,
-    raw: Vec<NativeSource>,
+    raw: Vec<RawWitness>,
     reference_paths: BTreeSet<String>,
+    source_partial: Option<&'static str>,
 }
 
 /// One admitted page at the accepted revision and its parsed, validated facts.
@@ -667,8 +729,26 @@ fn project(
     }
     let mut eligible = eligible.into_iter().collect::<Result<Vec<_>>>()?;
     let mut raw = Vec::new();
+    let mut source_partial = None;
     if request.include_sources {
+        let mut projected_frame_bytes = if uses_lexical_frame(request) {
+            let page_view = ScopeView {
+                scope: "published".into(),
+                documents: eligible
+                    .iter()
+                    .filter(|item| item.body.is_some())
+                    .map(Candidate::document)
+                    .collect(),
+                unavailable_objects: 0,
+            };
+            Some(serde_json::to_vec(&page_view)?.len() as u64)
+        } else {
+            None
+        };
         for bucket in ["raw", "sources"] {
+            if source_partial.is_some() {
+                break;
+            }
             add_bucket(
                 kb,
                 permit,
@@ -679,6 +759,8 @@ fn project(
                 bucket,
                 &mut eligible,
                 &mut raw,
+                &mut projected_frame_bytes,
+                &mut source_partial,
             )?;
         }
     }
@@ -688,6 +770,7 @@ fn project(
         candidates: eligible,
         raw,
         reference_paths: view.reference_paths,
+        source_partial,
     })
 }
 
@@ -1364,6 +1447,8 @@ impl LocalReadPolicy for BucketPolicy<'_> {
 }
 
 /// Add readable requested originals and pointers through the native listing and verified source owners.
+/// Capacity exhaustion marks the optional source scan partial without discarding admitted pages or work.
+/// Access loss, drift, revocation, cancellation, and non-budget failures still stop delivery.
 #[allow(clippy::too_many_arguments)]
 fn add_bucket(
     kb: &KnowledgeBase,
@@ -1374,7 +1459,9 @@ fn add_bucket(
     spend: &mut InputSpend,
     bucket: &str,
     candidates: &mut Vec<Candidate>,
-    sources: &mut Vec<NativeSource>,
+    sources: &mut Vec<RawWitness>,
+    projected_frame_bytes: &mut Option<u64>,
+    partial_reason: &mut Option<&'static str>,
 ) -> Result<()> {
     let prefix = wire::RelativePath::new(bucket)?;
     if !readable(permit, library, &prefix)? {
@@ -1413,11 +1500,13 @@ fn add_bucket(
     )?;
     let budget = job.claim.budget();
     let spend_scope = job.scope();
+    let remaining_objects = budget.max_files.saturating_sub(spend.objects);
+    let remaining_bytes = budget.max_bytes.saturating_sub(spend.bytes);
     let listing = mount.list(
         None,
         Budget {
-            max_files: budget.max_files.saturating_sub(spend.objects),
-            max_bytes: budget.max_bytes.saturating_sub(spend.bytes),
+            max_files: remaining_objects,
+            max_bytes: remaining_bytes,
             max_millis: (job
                 .claim
                 .deadline()
@@ -1427,11 +1516,24 @@ fn add_bucket(
             max_memory_bytes: 4 * MIB,
         },
     )?;
-    let (entries, progress) = match listing {
-        Enumeration::Complete { entries, progress } => (entries, progress),
+    let mut entries = match listing {
+        Enumeration::Complete { entries, progress } => {
+            spend.add(&spend_scope, progress.examined, progress.bytes_read)?;
+            entries
+        }
+        Enumeration::Partial {
+            entries,
+            progress,
+            stopped: EnumerationStop::BudgetExhausted,
+            ..
+        } => {
+            spend.record_exhausted(&spend_scope, progress.examined, progress.bytes_read)?;
+            job.check()?;
+            partial_reason.get_or_insert("budget_exhausted");
+            entries
+        }
         Enumeration::Partial { stopped, .. } => {
             let code = match stopped {
-                EnumerationStop::BudgetExhausted => wire::ErrorCode::BudgetExhausted,
                 EnumerationStop::Cancelled => wire::ErrorCode::Cancelled,
                 EnumerationStop::Offline => wire::ErrorCode::Offline,
                 EnumerationStop::Denied => wire::ErrorCode::NotExposed,
@@ -1439,11 +1541,12 @@ fn add_bucket(
                 EnumerationStop::Unsupported | EnumerationStop::Unknown => {
                     wire::ErrorCode::Unsupported
                 }
+                EnumerationStop::BudgetExhausted => unreachable!("handled above"),
             };
             return Err(refused_error(code).context("explicit source listing was incomplete"));
         }
     };
-    spend.add(&spend_scope, progress.examined, progress.bytes_read)?;
+    entries.sort_unstable_by(|a, b| a.path.as_str().cmp(b.path.as_str()));
     for entry in entries {
         if entry.kind != EntryKind::File {
             continue;
@@ -1452,20 +1555,33 @@ fn add_bucket(
         if !readable(permit, library, &path)? {
             continue;
         }
-        let read_limit = budget.max_bytes.saturating_sub(spend.bytes) / 2;
-        let scope = permit
-            .fork_processing_scope(
-                &job.claim,
-                job.key(),
-                Reservation {
-                    // The permit owns its base scope as well as the source's version witness.
-                    memory_bytes: 512 * 1024 + path.as_str().len() as u64 * 32,
-                    temporary_bytes: 0,
-                },
-            )
-            .map_err(refused_error)
-            .context("explicit source scope")?;
-        let source = NativeSource::open_claim(
+        let remaining_input = budget.max_bytes.saturating_sub(spend.bytes);
+        let listed_size = entry.stat.snapshot.as_ref().map(|stat| stat.size_bytes);
+        if listed_size.is_some_and(|size| size.saturating_mul(2) > remaining_input) {
+            partial_reason.get_or_insert("budget_exhausted");
+            break;
+        }
+        #[cfg(test)]
+        run_before_raw_open_hook(&path);
+        let per_source_memory = 512 * 1024 + path.as_str().len() as u64 * 32;
+        let read_limit = remaining_input / 2;
+        let scope = match permit.fork_processing_scope(
+            &job.claim,
+            job.key(),
+            Reservation {
+                // The permit owns its base scope as well as the source's version witness.
+                memory_bytes: per_source_memory,
+                temporary_bytes: 0,
+            },
+        ) {
+            Ok(scope) => scope,
+            Err(wire::ErrorCode::BudgetExhausted) => {
+                partial_reason.get_or_insert("budget_exhausted");
+                break;
+            }
+            Err(error) => return Err(refused_error(error).context("explicit source scope")),
+        };
+        let source = match NativeSource::open_claim(
             library,
             &path,
             &scope,
@@ -1482,44 +1598,72 @@ fn add_bucket(
             },
             &job.claim,
             job.key(),
-        )
-        .context("explicit source verification")?;
+        ) {
+            Ok(source) => source,
+            Err(error) => {
+                let _ = scope.rejoin_processing_scope(&job.claim, job.key());
+                return Err(error.context("explicit source verification"));
+            }
+        };
         drop(scope);
         let file = source.file()?;
-        let size = file.metadata()?.len();
+        let meta = file.metadata()?;
+        let size = meta.len();
+        let stat = LibraryHost::stat(&meta);
+        if listed_size.is_some_and(|listed| listed != size) {
+            source
+                .into_query_scope()
+                .rejoin_processing_scope(&job.claim, job.key())
+                .map_err(|_| anyhow::anyhow!("raw source loan rejoin"))?;
+            return Err(refused_error(wire::ErrorCode::Changed)
+                .context("explicit source size changed after listing"));
+        }
         spend.add(&spend_scope, 0, size.saturating_mul(2))?;
         let mut bytes = Vec::new();
         file.take(size + 1).read_to_end(&mut bytes)?;
         source.check()?;
+        let digest = wire::Digest::new(source.version().as_str())?;
         anyhow::ensure!(
-            hex::encode(Sha256::digest(&bytes)) == source.version().as_str(),
+            bytes.len() as u64 == size && hex::encode(Sha256::digest(&bytes)) == digest.as_str(),
             "source changed during governed query"
         );
+        // Release the per-source FDs and scope loan once verified; delivery rechecks path + stat.
+        source
+            .into_query_scope()
+            .rejoin_processing_scope(&job.claim, job.key())
+            .map_err(|_| anyhow::anyhow!("raw source loan rejoin"))?;
         let text = String::from_utf8(bytes).ok();
         let (title, descriptions, tags, _) = text
             .as_deref()
             .map(super::inventory::parse_frontmatter_fields)
             .unwrap_or_default();
         if !tags_match(request, &tags) {
-            source
-                .into_query_scope()
-                .rejoin_processing_scope(&job.claim, job.key())
-                .map_err(|_| anyhow::anyhow!("raw source loan rejoin"))?;
             continue;
         }
-        candidates.push(Candidate {
+        let candidate = Candidate {
             title: title
                 .unwrap_or_else(|| path.as_str().rsplit('/').next().unwrap_or_default().into()),
-            path,
+            path: path.clone(),
             description: descriptions.join("\n"),
             tags,
             body: text,
-            digest: wire::Digest::new(source.version().as_str())?,
+            digest,
             size,
             ungoverned: true,
             notebook: None,
-        });
-        sources.push(source);
+        };
+        if let Some(frame_bytes) = projected_frame_bytes.as_mut()
+            && candidate.body.is_some()
+        {
+            let doc_bytes = serde_json::to_vec(&candidate.document())?.len() as u64 + 1;
+            if frame_bytes.saturating_add(doc_bytes) > MAX_FRAME {
+                partial_reason.get_or_insert("budget_exhausted");
+                break;
+            }
+            *frame_bytes = frame_bytes.saturating_add(doc_bytes);
+        }
+        candidates.push(candidate);
+        sources.push(RawWitness { path, stat });
     }
     Ok(())
 }
@@ -1532,6 +1676,7 @@ struct Match {
 }
 
 /// Share the native scorer and scanners. The temporary kernel view contains only eligible bodies.
+#[allow(clippy::too_many_arguments)]
 fn rank(
     kb: &KnowledgeBase,
     permit: &Permit,
@@ -1539,24 +1684,19 @@ fn rank(
     library: &wire::Id,
     revision: Option<wire::Id>,
     candidates: Vec<Candidate>,
+    source_partial: Option<&'static str>,
     job: &PublishedJob,
 ) -> Result<wire::SearchGroup> {
     let mut matches = BTreeMap::<String, Match>::new();
     let mut lists = Vec::new();
     let mut limited = false;
-    let mut complete = true;
+    let mut complete = source_partial.is_none();
     let by_path: BTreeMap<_, _> = candidates
         .iter()
         .map(|item| (item.path.as_str(), item))
         .collect();
-    let payload_search = !request.keywords.is_empty()
-        && request.methods.iter().any(|method| {
-            matches!(
-                method,
-                wire::SearchMethod::Bm25 | wire::SearchMethod::Literal | wire::SearchMethod::Regex
-            )
-        })
-        && candidates.iter().any(|item| item.body.is_some());
+    let payload_search =
+        uses_lexical_frame(request) && candidates.iter().any(|item| item.body.is_some());
     if payload_search {
         kernel_matches(
             kb,
@@ -1672,7 +1812,9 @@ fn rank(
                 wire::Enumeration::Partial
             },
             result_extent: wire::ResultExtent::TopK,
-            stopped_reason: (!complete).then_some("bounded_search".into()),
+            stopped_reason: source_partial
+                .map(str::to_owned)
+                .or_else(|| (!complete).then_some("bounded_search".into())),
         },
     })
 }
@@ -1952,4 +2094,297 @@ fn metadata_matches(
         paths.push(path);
     }
     Ok(paths)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    /// Guard that clears the thread-local raw-open hook when dropped.
+    struct HookGuard;
+    impl Drop for HookGuard {
+        /// Always remove the test hook even if an assertion panics.
+        fn drop(&mut self) {
+            TEST_BEFORE_RAW_OPEN.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    /// Install a one-shot hook executed right after the raw-listing budget check and before open.
+    fn install_before_raw_open(hook: impl FnMut(&wire::RelativePath) + 'static) -> HookGuard {
+        TEST_BEFORE_RAW_OPEN.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        HookGuard
+    }
+
+    /// Publish one active governed page through the real History and Storage apply path.
+    fn seed_published_library(
+        root: &std::path::Path,
+        history_root: &std::path::Path,
+    ) -> KnowledgeBase {
+        use knowledge_history::{Change, Destination, History, Mode, OwnerContext, Request};
+        use knowledge_storage::{Phase, Store, WriteContext, WritePolicy};
+        use std::os::unix::fs::PermissionsExt;
+
+        /// Explicit owner admission for the disposable Storage publisher in this unit test.
+        struct TestWritePolicy(String);
+        impl WritePolicy for TestWritePolicy {
+            /// Supply the selected native write context for the disposable test library.
+            fn current(&self) -> std::result::Result<WriteContext, knowledge_storage::Error> {
+                Ok(WriteContext {
+                    library_id: self.0.clone(),
+                    revision: 0,
+                    text_root: "pages".into(),
+                    writable: true,
+                    raw_original_writes: false,
+                    outside_scope: vec![],
+                })
+            }
+        }
+
+        let kb = KnowledgeBase::init(root, "Growth Drift Test").unwrap();
+        let id = kb.config.library_id.clone().unwrap();
+        let workspace = okf::workspace_id(Uuid::parse_str(&id).unwrap());
+        let page = format!(
+            "---\n\
+type: Entity\n\
+title: Active page\n\
+schema_version: openkit-scope-knowledge-schema-v1\n\
+openkit_status: active\n\
+scope: {{kind: workspace, workspaceId: {workspace}}}\n\
+required_features: [openkit.knowledge-owner-scope.v1, openkit.knowledge-git-notebook.v1]\n\
+source_refs: []\n\
+review_state: user-authored\n\
+sensitivity: normal\n\
+freshness: current\n\
+created_at: 2026-12-01T00:00:00Z\n\
+updated_at: 2026-12-01T00:00:00Z\n\
+---\n\n\
+driftprobequartz\n"
+        );
+        let schema = "schema_version: openkit-scope-knowledge-schema-v1\n\
+allowed_types: [Entity]\n\
+allowed_statuses: [active]\n\
+allowed_review_states: [user-authored]\n\
+allowed_sensitivities: [normal]\n\
+allowed_freshness: [current]\n";
+        crate::admitted::start_configured_account(Some(&kb.root)).unwrap();
+        let account = Account::current().unwrap();
+        let identity = ContentDigest::new(hex::encode(Sha256::digest(
+            std::fs::read(kb.root.join(CONFIG_FILE)).unwrap(),
+        )))
+        .unwrap();
+        let operation = Uuid::new_v4().to_string();
+        let key = Key {
+            context: "o4-drift-seed",
+            library: &id,
+            mount: None,
+            source: CONFIG_FILE,
+            version: &identity,
+            recipe: &identity,
+            processor: &identity,
+        };
+        let budget = Budget {
+            max_files: 64,
+            max_bytes: 8 * MIB,
+            max_millis: 60_000,
+            max_memory_bytes: 96 * MIB,
+        };
+        let submission = account
+            .submit(Submission {
+                key,
+                operation_id: &operation,
+                job_id: &operation,
+                budget,
+                reservation: History::required_resources(&budget).unwrap(),
+                priority: Priority::Normal,
+                max_attempts: 1,
+            })
+            .unwrap();
+        let claim = account.queue().claim(Instant::now()).unwrap().unwrap();
+        assert_eq!(claim.job(), submission.job);
+        let scope = Scope {
+            claim: &claim,
+            key,
+            scratch_bytes: STORAGE_SCRATCH,
+        };
+        let repo = history_root.join(&id);
+        let owner = OwnerContext {
+            name: "Fixture".into(),
+            email: "fixture@example.invalid".into(),
+            agent: None,
+            tool: None,
+            session: None,
+            mode: Mode::UnsignedExplicit,
+        };
+        let history = History::init(&repo, &kb.root, "pages", owner, &claim).unwrap();
+        std::fs::set_permissions(&repo, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let edits = [
+            ("schema/scope-schema.yaml", schema),
+            ("pages/active.md", page.as_str()),
+        ];
+        let store = Store::open(&kb.root, &id, "history", TestWritePolicy(id.clone())).unwrap();
+        let request = Request {
+            operation_id: operation.clone(),
+            base: history.head(&claim).unwrap(),
+            destination: Destination::Accepted,
+            changes: edits
+                .iter()
+                .map(|(path, text)| Change {
+                    path: (*path).into(),
+                    text: Some((*text).into()),
+                })
+                .collect(),
+        };
+        let expected: Vec<_> = edits
+            .iter()
+            .map(|(path, _)| knowledge_storage::Expected {
+                path: (*path).into(),
+                version: store.observe(path, &scope).unwrap(),
+            })
+            .collect();
+        let saved = store.apply(&history, &request, &expected, &scope).unwrap();
+        assert_eq!(saved.phase, Phase::SavedLocal);
+        account
+            .queue()
+            .settle(&claim, key, Outcome::Completed)
+            .unwrap();
+        account.queue().retire(claim.job(), key).unwrap();
+        kb
+    }
+
+    /// Run a native governed query with an explicit request input ceiling and return result or error.
+    fn run_query(
+        kb: &KnowledgeBase,
+        max_bytes: u64,
+    ) -> std::result::Result<wire::SearchGroup, String> {
+        let host = crate::mcp_native::NativeQueryHost::open(vec![kb.clone()], true).unwrap();
+        let mut request = crate::mcp_native::legacy_request(
+            &host,
+            "driftprobequartz",
+            "bm25",
+            &[],
+            5,
+            false,
+            false,
+        )
+        .unwrap();
+        if let wire::Command::Query { query } = &mut request.command {
+            query.include_sources = true;
+            query.budget.max_bytes = wire::U64::new(max_bytes);
+        }
+        host.with_query(&request, |reply| {
+            if let Some(cause) = reply.error_cause() {
+                return Ok(Err(format!("{cause:#}")));
+            }
+            let mut buf = Vec::new();
+            reply.write_search(&mut buf)?;
+            let value: serde_json::Value = serde_json::from_slice(&buf)?;
+            let group: wire::SearchGroup = serde_json::from_value(value["groups"][0].clone())?;
+            Ok(Ok(group))
+        })
+        .unwrap()
+    }
+
+    /// Stable oversize stops as partial, while growth between listing and open fails as drift.
+    #[test]
+    fn growth_between_listing_and_open_stops_delivery_as_drift() {
+        if std::env::var_os("OMNI_O4_DRIFT_CHILD").is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = dir.path().join("cache");
+            let history = dir.path().join("history");
+            let tmp = dir.path().join("tmp");
+            for path in [&cache, &history, &tmp] {
+                std::fs::create_dir(path).unwrap();
+                std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+                    .unwrap();
+            }
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "native_service::governed_query::tests::growth_between_listing_and_open_stops_delivery_as_drift",
+                    "--nocapture",
+                ])
+                .env("OMNI_O4_DRIFT_CHILD", "1")
+                .env("OMNI_CACHE_DIR", &cache)
+                .env("OMNI_HISTORY_ROOT", &history)
+                .env("TMPDIR", &tmp)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success(),
+                "child failed: {}\n{stdout}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(stdout.contains("running 1 test"), "{stdout}");
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let history_root = std::path::PathBuf::from(std::env::var_os("OMNI_HISTORY_ROOT").unwrap());
+        let kb = seed_published_library(&dir.path().join("lib"), &history_root);
+        let raw_dir = kb.root.join("raw");
+        std::fs::create_dir_all(&raw_dir).unwrap();
+        // Remove init seed files under raw/ so the tight byte budget tests exact raw files.
+        for entry in std::fs::read_dir(&raw_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+        let target = raw_dir.join("probe.txt");
+
+        // Tight budget leaves ~12 KiB after reading schema + active.md (~1.5 KiB total).
+        let tight_budget = 16 * 1024;
+
+        // 1. Unchanged stable oversize (12 KiB * 2 = 24 KiB > remaining) stops cleanly as partial.
+        std::fs::write(&target, "x".repeat(12 * 1024)).unwrap();
+        let stable = run_query(&kb, tight_budget).expect("stable oversize must return partial");
+        assert_eq!(stable.coverage.enumeration, wire::Enumeration::Partial);
+        assert_eq!(
+            stable.coverage.stopped_reason.as_deref(),
+            Some("budget_exhausted")
+        );
+        assert!(
+            stable
+                .files
+                .iter()
+                .any(|hit| hit.source.path.as_str() == "pages/active.md")
+        );
+
+        // 2. Listed at 100 bytes (fits remaining), then grows past read_limit before open -> error.
+        std::fs::write(&target, "a".repeat(100)).unwrap();
+        {
+            let target_grow = target.clone();
+            let _guard = install_before_raw_open(move |path| {
+                if path.as_str() == "raw/probe.txt" {
+                    std::fs::write(&target_grow, "b".repeat(12 * 1024)).unwrap();
+                }
+            });
+            let grew_past = run_query(&kb, tight_budget)
+                .expect_err("growth past remaining verification budget must fail as drift");
+            assert!(
+                grew_past.contains("explicit source verification"),
+                "{grew_past}"
+            );
+        }
+
+        // 3. Listed at 100 bytes, then grows within read_limit to 200 bytes before open -> drift.
+        std::fs::write(&target, "a".repeat(100)).unwrap();
+        {
+            let target_grow = target.clone();
+            let _guard = install_before_raw_open(move |path| {
+                if path.as_str() == "raw/probe.txt" {
+                    std::fs::write(&target_grow, "c".repeat(200)).unwrap();
+                }
+            });
+            let grew_within = run_query(&kb, tight_budget)
+                .expect_err("growth within remaining budget must fail as drift");
+            assert!(
+                grew_within.contains("explicit source size changed after listing"),
+                "{grew_within}"
+            );
+        }
+    }
 }

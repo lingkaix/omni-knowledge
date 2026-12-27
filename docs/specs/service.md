@@ -143,6 +143,9 @@ An empty keyword list with no image query means browsing, not a failed search.
 A nonempty query with no methods is `invalid_request`; image queries require semantic capability and admitted source bytes.
 A selected method failure returns `error` with `method`; it does not silently drop the method or return partial success.
 An interrupted or budget-limited enumeration may return `search` with truthful partial coverage.
+Every partial result sets `coverage.enumeration` to `"partial"`, even when zero hits match.
+When optional-source inclusion stops because the query budget ran out (the 1,000-object, 8 MiB input, 4 MiB lexical projection, or claim-memory ceiling, or any tighter request budget), `coverage.stopped_reason` is `"budget_exhausted"`.
+Reserve `coverage.stopped_reason` `"bounded_search"` for a partial result stopped by a requested or planned search limit rather than budget exhaustion.
 The GUI keeps its last successful `applied` request when a later request fails.
 `limit` is 1 through 10,000 distinct files; snippets contain at most 500 Unicode characters.
 File ranks start at 1; scores are finite numbers, not probabilities or calibrated cross-index BM25 scores.

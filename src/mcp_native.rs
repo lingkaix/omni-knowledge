@@ -1370,6 +1370,33 @@ impl<'a> NativeQueryReply<'a> {
             Ok(())
         })
     }
+    /// Return a human-readable notice when any delivered group had partial enumeration.
+    /// Rechecks the live delivery guard so non-canonical CLI notices cannot outlive access.
+    pub fn partial_notice(&self) -> Result<Option<String>> {
+        let ReplyContent::Search { controller, .. } = &self.content else {
+            return Ok(None);
+        };
+        let result = controller.search_result()?;
+        let reasons: Vec<&str> = result
+            .groups
+            .iter()
+            .filter(|group| group.coverage.enumeration == wire::Enumeration::Partial)
+            .map(|group| {
+                group
+                    .coverage
+                    .stopped_reason
+                    .as_deref()
+                    .unwrap_or("bounded_search")
+            })
+            .collect();
+        if reasons.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(format!(
+            "notice: search results are incomplete (enumeration=partial, reason={})",
+            reasons.join(",")
+        )))
+    }
 }
 /// Translate the original single-string aliases without changing whole tag or keyword values.
 pub fn legacy_request(
