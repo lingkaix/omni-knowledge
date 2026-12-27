@@ -15,16 +15,112 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, DirBuilder, File},
     os::unix::fs::{DirBuilderExt, PermissionsExt},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     time::Instant,
 };
 
 const MIB: u64 = 1024 * 1024;
+const MARKER_PATH: &str = "omni-knowledge.json";
+const SCHEMA_PATH: &str = "schema/scope-schema.yaml";
 const CITED: &str = "notebook/cited";
 const CITED_PATH: &str = "pages/notebook/cited.md";
 const LINKED: &str = "notebook/linked";
 const LINKED_PATH: &str = "pages/notebook/linked.md";
+const RESTRICTED: &str = "notebook/restricted";
+const RESTRICTED_PATH: &str = "pages/notebook/restricted.md";
+
+/// Run one test case inside an isolated child test process so the process-global admission
+/// account and its fixture-owned setup cache drop cleanly on both normal return and unwind.
+fn run_isolated(test_name: &str) -> bool {
+    if std::env::var_os("OMNI_HISTORICAL_CITATION_CHILD").is_some() {
+        return false;
+    }
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test_name, "--nocapture"])
+        .env("OMNI_HISTORICAL_CITATION_CHILD", "1")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("running 1 test"),
+        "expected isolated child to run {test_name}:\n{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        output.status.success(),
+        "isolated {test_name} failed ({})\n{}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    true
+}
+
+/// Start the process-global admission account against the fixture's scoped setup cache.
+fn fixture_account(setup_cache: &Path) -> &'static Account {
+    Account::start(
+        File::open(setup_cache).unwrap(),
+        Configuration {
+            memory_bytes: Some(512 * MIB),
+            storage_bytes: None,
+        },
+        Scheduling {
+            max_pending: 8,
+            max_records: 32,
+            max_descriptor_bytes: 128 * 1024,
+            per_mount: 1,
+        },
+    )
+    .unwrap()
+}
+
+/// Construct a conforming OKF 0.3 Decision page with the requested sensitivity and body.
+fn decision_v2(workspace: &str, title: &str, body: &str, sensitivity: &str) -> String {
+    format!(
+        "---\ntype: Decision\ntitle: {title}\nstatus: stable\nsources: []\n\
+         generated:\n  by: process:omni\n  at: \"2026-12-27T00:00:00Z\"\n\
+         x-openkit-schema-version: openkit-scope-knowledge-schema-v2\n\
+         x-openkit-scope: {{kind: workspace, workspaceId: {workspace}}}\n\
+         x-openkit-required-features: [openkit.knowledge-owner-scope.v1, openkit.knowledge-git-notebook.v1]\n\
+         x-openkit-review-state: user-authored\nx-openkit-sensitivity: {sensitivity}\n\
+         x-openkit-freshness: unknown\n---\n# {title}\n\n{body}"
+    )
+}
+
+/// Apply one synchronized multi-file Storage+History publication for synthetic setup.
+fn apply_changes(
+    store: &Store<FixturePolicy>,
+    history: &History,
+    scope: &Scope<'_>,
+    operation_id: &str,
+    base: Option<Oid>,
+    changes: Vec<Change>,
+) -> Oid {
+    let expected: Vec<Expected> = changes
+        .iter()
+        .map(|item| Expected {
+            path: item.path.clone(),
+            version: store.observe(&item.path, scope).unwrap(),
+        })
+        .collect();
+    let result = store
+        .apply(
+            history,
+            &Request {
+                operation_id: operation_id.into(),
+                base,
+                destination: Destination::Accepted,
+                changes,
+            },
+            &expected,
+            scope,
+        )
+        .unwrap();
+    assert_eq!(result.phase, Phase::SavedLocal);
+    assert!(result.current_matches);
+    result.prepared.unwrap().candidate.unwrap()
+}
 
 /// Native write approval confined to this synthetic library's authored tree.
 struct FixturePolicy(String);
@@ -220,23 +316,14 @@ fn publish(
 /// A historical page cannot use a citation to a currently revoked page.
 #[test]
 fn historical_citation_respects_current_reference_revocation() {
+    if run_isolated("historical_citation_respects_current_reference_revocation") {
+        return;
+    }
     let fixture = Fixture::new();
-    let marker = fixture.home.join("omni-knowledge.json");
+    let marker = fixture.home.join(MARKER_PATH);
     let marker_bytes = fs::read(&marker).unwrap();
-    let account = Account::start(
-        File::open(&fixture.setup_cache).unwrap(),
-        Configuration {
-            memory_bytes: Some(512 * MIB),
-            storage_bytes: None,
-        },
-        Scheduling {
-            max_pending: 8,
-            max_records: 16,
-            max_descriptor_bytes: 128 * 1024,
-            per_mount: 1,
-        },
-    )
-    .unwrap();
+    let marker_text = String::from_utf8(marker_bytes.clone()).unwrap();
+    let account = fixture_account(&fixture.setup_cache);
     let version = ContentDigest::new(sha(&marker_bytes)).unwrap();
     let recipe = ContentDigest::new(sha(b"notebook-cli-publication-fixture")).unwrap();
     let key = Key {
@@ -299,24 +386,17 @@ fn historical_citation_respects_current_reference_revocation() {
         "normal",
         "source_refs: []\n",
     );
-    let bootstrap = store
-        .apply(
-            &history,
-            &Request {
-                operation_id: "fixture-bootstrap".into(),
-                base: None,
-                destination: Destination::Accepted,
-                changes: vec![change(LINKED_PATH, &linked)],
-            },
-            &[Expected {
-                path: LINKED_PATH.into(),
-                version: store.observe(LINKED_PATH, &scope).unwrap(),
-            }],
-            &scope,
-        )
-        .unwrap();
-    assert_eq!(bootstrap.phase, Phase::SavedLocal);
-    let base = bootstrap.prepared.unwrap().candidate.unwrap();
+    let base = apply_changes(
+        &store,
+        &history,
+        &scope,
+        "fixture-bootstrap",
+        None,
+        vec![
+            change(MARKER_PATH, &marker_text),
+            change(LINKED_PATH, &linked),
+        ],
+    );
     let source_ref = format!(
         "openkit:page/workspace/{workspace}/kb_018fd2fb-90e5-7000-8000-000000000001/{LINKED}@sha256:{}",
         sha(linked.as_bytes()),
@@ -392,6 +472,298 @@ fn historical_citation_respects_current_reference_revocation() {
     let error: Value = serde_json::from_slice(&historic.stderr).unwrap();
     assert_eq!(error["code"], "not_exposed");
     assert!(historic.stdout.is_empty());
+    drop((history, store));
+    account
+        .queue()
+        .settle(&claim, key, Outcome::Completed)
+        .unwrap();
+    account.queue().retire(claim.job(), key).unwrap();
+}
+
+/// Reading a pinned OKF 0.2 revision after converting a library to OKF 0.3 uses the pinned
+/// revision's recorded convention while enforcing current read access and visibility.
+#[test]
+fn historical_read_uses_pinned_revision_convention_across_conversion() {
+    if run_isolated("historical_read_uses_pinned_revision_convention_across_conversion") {
+        return;
+    }
+    let fixture = Fixture::new();
+    let marker_bytes = fs::read(fixture.home.join(MARKER_PATH)).unwrap();
+    let marker_v02 = String::from_utf8(marker_bytes.clone()).unwrap();
+    let mut marker_json: Value = serde_json::from_str(&marker_v02).unwrap();
+    marker_json["convention_version"] = Value::String("0.3".into());
+    let marker_v03 = serde_json::to_string_pretty(&marker_json).unwrap();
+
+    let account = fixture_account(&fixture.setup_cache);
+    let version = ContentDigest::new(sha(&marker_bytes)).unwrap();
+    let recipe = ContentDigest::new(sha(b"historical-conversion-fixture")).unwrap();
+    let key = Key {
+        context: "historical-conversion-fixture",
+        library: &fixture.library,
+        source: "pages",
+        mount: None,
+        version: &version,
+        recipe: &recipe,
+        processor: &recipe,
+    };
+    let budget = Budget {
+        max_files: 192,
+        max_bytes: 8 * MIB,
+        max_millis: 180_000,
+        max_memory_bytes: 96 * MIB,
+    };
+    let submission = account
+        .submit(Submission {
+            key,
+            operation_id: "historical-conversion-setup",
+            job_id: "historical-conversion-setup",
+            budget,
+            reservation: History::required_resources(&budget).unwrap(),
+            priority: Priority::Normal,
+            max_attempts: 1,
+        })
+        .unwrap();
+    let claim = account.queue().claim(Instant::now()).unwrap().unwrap();
+    assert_eq!(claim.job(), submission.job);
+    let scope = Scope {
+        claim: &claim,
+        key,
+        scratch_bytes: 16 * MIB,
+    };
+    let owner = OwnerContext {
+        name: "Notebook fixture".into(),
+        email: "fixture@example.invalid".into(),
+        agent: None,
+        tool: None,
+        session: None,
+        mode: Mode::UnsignedExplicit,
+    };
+    let history = History::init(&fixture.repo, &fixture.home, "pages", owner, &claim).unwrap();
+    fs::set_permissions(&fixture.repo, fs::Permissions::from_mode(0o700)).unwrap();
+    let store = Store::open(
+        &fixture.home,
+        &fixture.library,
+        "history",
+        FixturePolicy(fixture.library.clone()),
+    )
+    .unwrap();
+
+    let workspace = okf::workspace_id(fixture.library.parse().unwrap());
+    let schema_v1 = "schema_version: openkit-scope-knowledge-schema-v1\nallowed_types: [Decision]\nallowed_statuses: [active]\nallowed_review_states: [user-authored]\nallowed_sensitivities: [normal, restricted]\nallowed_freshness: [current]\n";
+    let schema_v2 = "schema_version: openkit-scope-knowledge-schema-v2\nallowed_types: [Decision]\nallowed_statuses: [stable]\nallowed_review_states: [user-authored]\nallowed_sensitivities: [normal, restricted]\nallowed_freshness: [unknown]\n";
+    let page_v1 = decision(
+        &workspace,
+        "Conversion Decision",
+        "Original OKF 0.2 bytes",
+        "normal",
+        "source_refs: []\n",
+    );
+    let restricted_v1 = decision(
+        &workspace,
+        "Later Restricted",
+        "Originally normal in OKF 0.2",
+        "normal",
+        "source_refs: []\n",
+    );
+    let rev_02 = apply_changes(
+        &store,
+        &history,
+        &scope,
+        "commit-okf-02",
+        None,
+        vec![
+            change(MARKER_PATH, &marker_v02),
+            change(SCHEMA_PATH, schema_v1),
+            change(CITED_PATH, &page_v1),
+            change(RESTRICTED_PATH, &restricted_v1),
+        ],
+    );
+
+    let page_v2 = decision_v2(
+        &workspace,
+        "Conversion Decision",
+        "Converted OKF 0.3 bytes",
+        "normal",
+    );
+    let restricted_v2 = decision_v2(
+        &workspace,
+        "Later Restricted",
+        "Restricted in OKF 0.3",
+        "restricted",
+    );
+    let rev_03 = apply_changes(
+        &store,
+        &history,
+        &scope,
+        "convert-to-okf-03",
+        Some(rev_02.clone()),
+        vec![
+            change(MARKER_PATH, &marker_v03),
+            change(SCHEMA_PATH, schema_v2),
+            change(CITED_PATH, &page_v2),
+            change(RESTRICTED_PATH, &restricted_v2),
+        ],
+    );
+
+    let current = fixture.json(&["--json", "read", CITED]);
+    assert_eq!(current["notebook_revision"], rev_03.as_str());
+    assert_eq!(current["content"], page_v2);
+
+    let historic = fixture.json(&["--json", "read", CITED, "--revision", rev_02.as_str()]);
+    assert_eq!(historic["notebook_revision"], rev_02.as_str());
+    assert_eq!(historic["content"], page_v1);
+    assert_eq!(historic["content_digest"], sha(page_v1.as_bytes()));
+    assert_eq!(historic["facts"]["freshness"], "current");
+
+    // Current sensitivity restriction still blocks reading the earlier normal revision.
+    fixture.refuses_read(RESTRICTED, &rev_02, "not_exposed");
+    fixture.refuses_read(RESTRICTED, &rev_03, "not_exposed");
+
+    drop((history, store));
+    account
+        .queue()
+        .settle(&claim, key, Outcome::Completed)
+        .unwrap();
+    account.queue().retire(claim.job(), key).unwrap();
+}
+
+/// Pinned historical revisions missing a manifest or declaring an unknown/missing convention
+/// are refused explicitly as unsupported rather than guessed.
+#[test]
+fn historical_read_refuses_missing_or_unknown_revision_convention() {
+    if run_isolated("historical_read_refuses_missing_or_unknown_revision_convention") {
+        return;
+    }
+    let fixture = Fixture::new();
+    let marker_bytes = fs::read(fixture.home.join(MARKER_PATH)).unwrap();
+    let marker_v02 = String::from_utf8(marker_bytes.clone()).unwrap();
+    let mut unknown_json: Value = serde_json::from_str(&marker_v02).unwrap();
+    unknown_json["convention_version"] = Value::String("0.9".into());
+    let marker_unknown = serde_json::to_string_pretty(&unknown_json).unwrap();
+    let mut omitted_json: Value = serde_json::from_str(&marker_v02).unwrap();
+    omitted_json
+        .as_object_mut()
+        .unwrap()
+        .remove("convention_version");
+    let marker_omitted = serde_json::to_string_pretty(&omitted_json).unwrap();
+
+    let account = fixture_account(&fixture.setup_cache);
+    let version = ContentDigest::new(sha(&marker_bytes)).unwrap();
+    let recipe = ContentDigest::new(sha(b"historical-unknown-convention-fixture")).unwrap();
+    let key = Key {
+        context: "historical-unknown-convention-fixture",
+        library: &fixture.library,
+        source: "pages",
+        mount: None,
+        version: &version,
+        recipe: &recipe,
+        processor: &recipe,
+    };
+    let budget = Budget {
+        max_files: 192,
+        max_bytes: 8 * MIB,
+        max_millis: 180_000,
+        max_memory_bytes: 96 * MIB,
+    };
+    let submission = account
+        .submit(Submission {
+            key,
+            operation_id: "historical-unknown-setup",
+            job_id: "historical-unknown-setup",
+            budget,
+            reservation: History::required_resources(&budget).unwrap(),
+            priority: Priority::Normal,
+            max_attempts: 1,
+        })
+        .unwrap();
+    let claim = account.queue().claim(Instant::now()).unwrap().unwrap();
+    assert_eq!(claim.job(), submission.job);
+    let scope = Scope {
+        claim: &claim,
+        key,
+        scratch_bytes: 16 * MIB,
+    };
+    let owner = OwnerContext {
+        name: "Notebook fixture".into(),
+        email: "fixture@example.invalid".into(),
+        agent: None,
+        tool: None,
+        session: None,
+        mode: Mode::UnsignedExplicit,
+    };
+    let history = History::init(&fixture.repo, &fixture.home, "pages", owner, &claim).unwrap();
+    fs::set_permissions(&fixture.repo, fs::Permissions::from_mode(0o700)).unwrap();
+    let store = Store::open(
+        &fixture.home,
+        &fixture.library,
+        "history",
+        FixturePolicy(fixture.library.clone()),
+    )
+    .unwrap();
+
+    let workspace = okf::workspace_id(fixture.library.parse().unwrap());
+    let page_v1 = decision(
+        &workspace,
+        "Convention Guard",
+        "OKF 0.2 page body",
+        "normal",
+        "source_refs: []\n",
+    );
+
+    // Revision 1: omni-knowledge.json absent from the accepted commit tree.
+    let rev_missing = apply_changes(
+        &store,
+        &history,
+        &scope,
+        "commit-no-manifest",
+        None,
+        vec![change(CITED_PATH, &page_v1)],
+    );
+    // Revision 2: omni-knowledge.json declares an unknown convention_version ("0.9").
+    let rev_unknown = apply_changes(
+        &store,
+        &history,
+        &scope,
+        "commit-unknown-convention",
+        Some(rev_missing.clone()),
+        vec![change(MARKER_PATH, &marker_unknown)],
+    );
+    // Revision 3: omni-knowledge.json omits convention_version.
+    let rev_omitted = apply_changes(
+        &store,
+        &history,
+        &scope,
+        "commit-omitted-convention",
+        Some(rev_unknown.clone()),
+        vec![change(MARKER_PATH, &marker_omitted)],
+    );
+    // Revision 4 (current): valid OKF 0.2 manifest on disk and in accepted history.
+    let rev_valid = apply_changes(
+        &store,
+        &history,
+        &scope,
+        "commit-valid-manifest",
+        Some(rev_omitted.clone()),
+        vec![change(MARKER_PATH, &marker_v02)],
+    );
+
+    let current = fixture.json(&["--json", "read", CITED]);
+    assert_eq!(current["notebook_revision"], rev_valid.as_str());
+
+    for bad_rev in [&rev_missing, &rev_unknown, &rev_omitted] {
+        let result = fixture.output(&["--json", "read", CITED, "--revision", bad_rev.as_str()]);
+        assert!(!result.status.success(), "read succeeded on {bad_rev:?}");
+        assert!(result.stdout.is_empty());
+        let error: Value = serde_json::from_slice(&result.stderr).unwrap();
+        assert_eq!(error["code"], "unsupported", "unexpected error {error}");
+        assert!(
+            error["error"]
+                .as_str()
+                .is_some_and(|message| message.contains("convention_version")),
+            "expected convention_version reason in {error}"
+        );
+    }
+
     drop((history, store));
     account
         .queue()

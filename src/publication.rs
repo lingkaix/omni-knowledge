@@ -32,7 +32,8 @@ use std::{
 use uuid::Uuid;
 
 const MARKER: &str = "omni-knowledge.json";
-const MARKER_LIMIT: usize = 64 * 1024;
+/// Maximum native marker size shared by publication and pinned historical manifest inspection.
+pub(crate) const MARKER_LIMIT: usize = 64 * 1024;
 const CANDIDATE_LIMIT: usize = 512 * 1024;
 const STORAGE_SCRATCH: u64 = 16 * 1024 * 1024;
 

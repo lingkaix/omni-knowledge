@@ -89,6 +89,7 @@ A library is governed only when `journal/history.jsonl` exists or a History repo
 For a governed library, select the accepted History revision proven by Storage before reading candidates.
 An unavailable History or missing proof of acceptance returns an error before ranking.
 Read page bytes and the scope schema from that same revision, applying the library manifest's admitted `convention_version` (`0.2` or `0.3`) across governed search, rule push, health, notebook listing and reading, local ripgrep filtering, and BWM skill opt-in.
+When reading an earlier pinned accepted revision, parse its page bytes, scope schema, and conflict holds under the `convention_version` recorded in `omni-knowledge.json` at that pinned revision while enforcing current read access and current page visibility; refuse a pinned revision whose manifest or `convention_version` is missing or unknown as `unsupported` instead of guessing.
 Apply current access, existing-page conformance, sensitivity, review state, lifecycle, unresolved conflicts, freshness, clock expiry and fired events before statistics or top-k selection.
 A parsed draft or active unresolved Observation holds its subjects even when the directive falls outside the visible page set.
 A pinned subject holds only the exact matching published SHA-256 bytes.

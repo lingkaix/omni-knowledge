@@ -171,6 +171,11 @@ impl<P: WritePolicy> AcceptedSnapshot<'_, P> {
         self.read(okf::SCHEMA_PATH, max_bytes)
     }
 
+    /// Read the library manifest recorded at this pinned revision under the remaining byte allowance.
+    pub fn manifest_bounded(&self, max_bytes: u64) -> Result<Option<String>, Error> {
+        self.read("omni-knowledge.json", max_bytes)
+    }
+
     /// Return only admitted subjects held by published OKF 0.2 directives outside the caller's page view.
     /// The Storage owner reads policy evidence from the accepted tree, without delivering directive paths or bodies.
     /// The caller supplies its byte and object allowance. Current child roots remain independent.

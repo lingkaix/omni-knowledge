@@ -138,6 +138,7 @@ The desktop normalizes ASCII/Chinese comma-separated input into trimmed, nonempt
 Keywords are alternatives through independently selected methods; `required_tags` is instead an all-required pre-limit filter.
 For local governed Query, `include_sources` and `include_inactive` are optional booleans with default false.
 Governed query, notebook read/list, rule push, and publication commands honor the selected library manifest's `convention_version` (`0.2` or `0.3`) without changing wire DTO shapes; authorized inactive inspection reports readable OKF 0.3 `superseded_by` successors and distinct freshness/lifecycle facts.
+Notebook reads pinned to an earlier accepted revision apply the `convention_version` recorded in `omni-knowledge.json` at that pinned revision while keeping read rights decided against current access and current visible pages, and refuse revisions with a missing or unknown manifest convention as `unsupported`.
 Source opt-in hits carry `governance: "ungoverned_source"`.
 The [retrieval contract](search.md#freshness-eligibility-and-completeness) owns eligibility and current access checks.
 An empty keyword list with no image query means browsing, not a failed search.

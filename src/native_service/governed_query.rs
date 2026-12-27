@@ -7,6 +7,7 @@ use knowledge_core::{
     backend::{Budget, EntryKind, Enumeration, EnumerationStop, MountBackend},
     data::{ContentDigest, RelativePath as BackendPath},
     jobs::{Claim, Key, Outcome, Priority, Reservation, Submission},
+    manifest::{ManifestDocument, ManifestLimits, ManifestState, TextRoot},
 };
 use knowledge_history::Oid;
 use knowledge_local::{
@@ -623,6 +624,13 @@ fn refresh_pages(
         if eligible && holds.contains(&path) {
             continue;
         }
+        if eligible
+            && selection
+                .current_visible
+                .is_some_and(|visible| !visible.contains(&path))
+        {
+            continue;
+        }
         if resolver.references_readable(&row.facts.source_refs)? {
             if eligible {
                 view.pages.push((path, row));
@@ -1144,6 +1152,61 @@ fn page_facts(
     })
 }
 
+/// Resolve the OKF bundle convention recorded in a pinned historical accepted revision.
+/// Refuses revisions whose manifest or `convention_version` is missing, malformed, mismatched,
+/// or unknown instead of guessing a fallback convention.
+fn pinned_revision_convention(
+    snapshot: &AcceptedSnapshot<'_, LocalHistoryPolicy>,
+    scope: &Scope<'_>,
+    spend: &mut InputSpend,
+) -> Result<okf::Convention> {
+    spend.add(scope, 1, 0)?;
+    let limit = spend
+        .remaining(scope)
+        .min(crate::publication::MARKER_LIMIT as u64);
+    let manifest = snapshot
+        .manifest_bounded(limit)
+        .map_err(|error| match error {
+            knowledge_storage::Error::Budget => refused_error(wire::ErrorCode::BudgetExhausted),
+            error => anyhow::Error::from(error),
+        })?
+        .ok_or_else(|| {
+            refused_error(wire::ErrorCode::Unsupported)
+                .context("pinned revision is missing omni-knowledge.json convention_version")
+        })?;
+    spend.add(scope, 0, manifest.len() as u64)?;
+    let document = ManifestDocument::decode(
+        manifest.as_bytes(),
+        ManifestLimits {
+            max_bytes: crate::publication::MARKER_LIMIT,
+        },
+    )
+    .map_err(|_| {
+        refused_error(wire::ErrorCode::Unsupported)
+            .context("pinned revision has invalid omni-knowledge.json manifest")
+    })?;
+    let Some(metadata) = document.metadata() else {
+        return Err(refused_error(wire::ErrorCode::Unsupported)
+            .context("pinned revision manifest has missing or unsupported convention_version"));
+    };
+    let expected_root = match metadata.text_root {
+        TextRoot::Pages => "pages",
+        TextRoot::Wiki => "wiki",
+    };
+    if document.state() != ManifestState::EditableV2
+        || metadata.library_id != snapshot.library_id()
+        || expected_root != snapshot.text_root()
+    {
+        return Err(refused_error(wire::ErrorCode::Unsupported)
+            .context("pinned revision manifest has unsupported state, library_id, or text_root"));
+    }
+    crate::storage::manifest_convention(&document).ok_or_else(|| {
+        refused_error(wire::ErrorCode::Unsupported).context(
+            "pinned revision has missing or unknown convention_version in omni-knowledge.json",
+        )
+    })
+}
+
 /// Encode one exact page from a revision-bound projection.
 fn notebook_read(
     view: PublishedProjection,
@@ -1256,20 +1319,29 @@ pub(crate) fn write_notebook(
                 {
                     notebook_read(current_view, &current, library, page_id, now, json)?
                 } else {
+                    let requested_id = wire::RelativePath::new(page_id)
+                        .map_err(|_| refused_error(wire::ErrorCode::InvalidRequest))?;
+                    let requested_path =
+                        format!("{}/{}.md", current.text_root(), requested_id.as_str());
+                    let visible: BTreeSet<String> = current_view
+                        .pages
+                        .iter()
+                        .map(|(path, _)| path.clone())
+                        .collect();
+                    if !visible.contains(&requested_path) {
+                        return Err(refused_error(wire::ErrorCode::NotExposed));
+                    }
                     let pinned_revision = revision
                         .as_ref()
                         .ok_or_else(|| refused_error(wire::ErrorCode::InvalidRequest))?;
                     let pinned = history
                         .accepted_snapshot_at(&scope, pinned_revision)?
                         .ok_or_else(|| refused_error(wire::ErrorCode::NotFound))?;
-                    let visible: BTreeSet<String> = current_view
-                        .pages
-                        .iter()
-                        .map(|(path, _)| path.clone())
-                        .collect();
+                    let pinned_convention =
+                        pinned_revision_convention(&pinned, &scope, &mut spend)?;
                     let pinned_view = refresh_pages(
                         &pinned,
-                        history.convention(),
+                        pinned_convention,
                         permit,
                         library,
                         &scope,
