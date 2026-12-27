@@ -581,6 +581,163 @@ fn confirmed_integration_refuses_stale_base_and_competing_home_bytes() {
     );
 }
 
+/// Refusing an outdated proposal on a fresh diff touches no home files, recovery journal, or refs.
+#[test]
+fn outdated_proposal_fresh_diff_refuses_before_storage_or_journal_writes() {
+    let f = Fixture::new();
+    let history = f.history();
+    let base = save_confirmed_merge_fixture_base(&f, &history);
+
+    let prop_a = draft_confirmation(
+        &f,
+        &history,
+        "prop-a",
+        &base,
+        &[("pages/a.md", Some("edited a\n"))],
+    );
+    let prop_b = draft_confirmation(
+        &f,
+        &history,
+        "prop-b",
+        &base,
+        &[("pages/b.md", Some("edited b\n"))],
+    );
+    let installed_b = f
+        .store()
+        .apply_confirmation(&history, "accept-b", &prop_b, &f.scope())
+        .unwrap();
+    assert_eq!(installed_b.phase, Phase::SavedLocal);
+    let head_m1 = installed_b.prepared.unwrap().candidate.unwrap();
+    assert_eq!(
+        fs::read(f.home().join("pages/b.md")).unwrap(),
+        b"edited b\n"
+    );
+
+    let fresh_diff_a = history.proposal_diff("prop-a", &f.claim).unwrap();
+    assert!(fresh_diff_a.is_outdated());
+    let fresh_tuple_a = Confirmation {
+        proposal_id: "prop-a".into(),
+        base: head_m1.clone(),
+        candidate: prop_a.candidate.clone(),
+        diff_digest: fresh_diff_a.comparison.diff_digest,
+    };
+
+    let journal_before = fs::read_dir(f.home().join("journal/recovery"))
+        .unwrap()
+        .count();
+    let stream_before = fs::read(f.home().join("journal/writer-a.jsonl")).unwrap();
+    assert_confirmation_conflict(f.store().apply_confirmation(
+        &history,
+        "accept-stale-a",
+        &fresh_tuple_a,
+        &f.scope(),
+    ));
+    let journal_after = fs::read_dir(f.home().join("journal/recovery"))
+        .unwrap()
+        .count();
+    assert_eq!(journal_after, journal_before);
+    assert_eq!(
+        fs::read(f.home().join("journal/writer-a.jsonl")).unwrap(),
+        stream_before
+    );
+    assert_eq!(history.head(&f.claim).unwrap().as_ref(), Some(&head_m1));
+    assert_eq!(fs::read(f.home().join("pages/a.md")).unwrap(), b"base a\n");
+    assert_eq!(
+        fs::read(f.home().join("pages/b.md")).unwrap(),
+        b"edited b\n"
+    );
+    assert_eq!(
+        history
+            .proposal_diff("prop-a", &f.claim)
+            .unwrap()
+            .proposal
+            .candidate,
+        prop_a.candidate
+    );
+}
+
+/// Refusing an outdated proposal on a home with no prior Storage journal leaves journal absent.
+#[test]
+fn outdated_proposal_refuses_before_creating_absent_home_journal() {
+    let f = Fixture::new();
+    let history = f.history();
+    assert!(!f.home().join("journal").exists());
+
+    let seed = Request {
+        operation_id: "history-seed".into(),
+        base: None,
+        destination: Destination::Accepted,
+        changes: vec![
+            Change {
+                path: "pages/a.md".into(),
+                text: Some("base a\n".into()),
+            },
+            Change {
+                path: "pages/b.md".into(),
+                text: Some("base b\n".into()),
+            },
+        ],
+    };
+    history.prepare(&seed, &f.claim).unwrap();
+    let GitState::Published(seed_pub) = history.publish("history-seed", &f.claim).unwrap() else {
+        panic!("seed did not publish");
+    };
+    let base = seed_pub.candidate.unwrap();
+    fs::create_dir_all(f.home().join("pages")).unwrap();
+    fs::write(f.home().join("pages/a.md"), b"base a\n").unwrap();
+    fs::write(f.home().join("pages/b.md"), b"base b\n").unwrap();
+
+    let prop_a = draft_confirmation(
+        &f,
+        &history,
+        "prop-a",
+        &base,
+        &[("pages/a.md", Some("edited a\n"))],
+    );
+    let advance_b = Request {
+        operation_id: "history-advance-b".into(),
+        base: Some(base),
+        destination: Destination::Accepted,
+        changes: vec![Change {
+            path: "pages/b.md".into(),
+            text: Some("edited b\n".into()),
+        }],
+    };
+    history.prepare(&advance_b, &f.claim).unwrap();
+    let GitState::Published(b_pub) = history.publish("history-advance-b", &f.claim).unwrap() else {
+        panic!("advance b did not publish");
+    };
+    let head_m1 = b_pub.candidate.unwrap();
+    fs::write(f.home().join("pages/b.md"), b"edited b\n").unwrap();
+    assert!(!f.home().join("journal").exists());
+
+    let fresh_diff_a = history.proposal_diff("prop-a", &f.claim).unwrap();
+    assert!(fresh_diff_a.is_outdated());
+    let fresh_tuple_a = Confirmation {
+        proposal_id: "prop-a".into(),
+        base: head_m1.clone(),
+        candidate: prop_a.candidate.clone(),
+        diff_digest: fresh_diff_a.comparison.diff_digest,
+    };
+
+    assert_confirmation_conflict(f.store().apply_confirmation(
+        &history,
+        "accept-stale-absent-journal",
+        &fresh_tuple_a,
+        &f.scope(),
+    ));
+    assert!(
+        !f.home().join("journal").exists(),
+        "outdated confirmation must not create home journal, lock, or recovery directories"
+    );
+    assert_eq!(history.head(&f.claim).unwrap().as_ref(), Some(&head_m1));
+    assert_eq!(fs::read(f.home().join("pages/a.md")).unwrap(), b"base a\n");
+    assert_eq!(
+        fs::read(f.home().join("pages/b.md")).unwrap(),
+        b"edited b\n"
+    );
+}
+
 /// Same-account agent attribution never confers curator confirmation or accepted home effects.
 #[test]
 fn confirmed_integration_refuses_agent_tagged_history() {

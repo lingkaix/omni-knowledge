@@ -87,6 +87,7 @@ For new OKF 0.3 page proposals, bind the original submission before attribution 
 Only the same authorized request can resume the retained tree and candidate after interruption.
 A prepared object alone grants no public read access.
 A changed base/diff or obsolete proposal refuses and requires a new inspected candidate.
+A new approval is accepted only when the proposal's own base equals the current accepted head; otherwise it refuses before touching any file, journal, or reference, while the outdated proposal remains readable and marked as outdated and retries of already-completed operations return their completed result.
 GUI presents that exact tuple; headless CLI confirmation is interactive and tuple-bound.
 Neither MCP nor `confirmed: true` can supply human confirmation.
 A merge is its own operation/commit and preserves remote author/signature metadata rather than relabelling the imported commits.

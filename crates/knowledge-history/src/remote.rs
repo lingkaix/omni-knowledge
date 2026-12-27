@@ -659,6 +659,7 @@ impl History {
                     candidate: displayed.fetched.clone(),
                     diff_digest: displayed.diff_digest.clone(),
                 },
+                false,
                 &call,
             );
         }

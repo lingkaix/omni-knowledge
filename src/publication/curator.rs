@@ -238,7 +238,8 @@ impl CuratorSave {
                 scope,
             )?;
             let diff = local.history.proposal_diff(&proposal_id, scope.claim)?;
-            if diff.expected_base.as_ref() != Some(base)
+            if diff.is_outdated()
+                || diff.expected_base.as_ref() != Some(base)
                 || proposal.candidate.as_ref() != Some(&diff.proposal.candidate)
                 || diff.comparison.affected_paths != [path]
             {

@@ -932,6 +932,7 @@ impl History {
     }
 
     /// Prepare an exact owner-confirmed two-parent integration; storage must install its tree safely.
+    /// Fresh local proposal approvals require the proposal's own base to equal the current accepted head.
     pub fn prepare_confirmation(
         &self,
         operation_id: &str,
@@ -939,7 +940,7 @@ impl History {
         claim: &Claim,
     ) -> Result<Prepared, Error> {
         let call = Call::new(claim)?;
-        self.prepare_confirmation_call(operation_id, confirmation, &call)
+        self.prepare_confirmation_call(operation_id, confirmation, true, &call)
     }
 
     /// Prove that the exact approval tuple already owns this operation, without creating intent.
@@ -961,6 +962,45 @@ impl History {
             .transpose()
     }
 
+    /// Read-only eligibility check for a local proposal confirmation before creating home bookkeeping.
+    /// Existing matching operations pass through to recovery/idempotency; fresh confirmations must
+    /// match the current accepted head, proposal ref, sole original parent, and full diff digest.
+    pub fn check_confirmation_eligible(
+        &self,
+        operation_id: &str,
+        confirmation: &Confirmation,
+        claim: &Claim,
+    ) -> Result<(), Error> {
+        validate_id(operation_id)?;
+        validate_id(&confirmation.proposal_id)?;
+        self.check_confirmation_context()?;
+        let call = Call::new(claim)?;
+        let _lock = self.lock_with(&call, FileExt::try_lock_shared)?;
+        let fingerprint = confirmation_fingerprint(operation_id, confirmation)?;
+        if self.existing(operation_id, &fingerprint)?.is_some() {
+            return Ok(());
+        }
+        let scratch = self.scratch(&call)?;
+        let proposal_ref = format!("refs/heads/omni-proposals/{}", confirmation.proposal_id);
+        if self.reference(ACCEPTED, scratch.path(), &call)? != Some(confirmation.base.clone())
+            || self.reference(&proposal_ref, scratch.path(), &call)?
+                != Some(confirmation.candidate.clone())
+        {
+            return Err(Error::Conflict);
+        }
+        let commit = self.commit_info(&confirmation.candidate, scratch.path(), &call)?;
+        if !read::proposal_base_matches(&commit.parents, Some(&confirmation.base)) {
+            return Err(Error::Conflict);
+        }
+        let tree = self.base_tree(Some(&confirmation.candidate), scratch.path(), &call)?;
+        let comparison =
+            self.compare_tree(Some(&confirmation.base), &tree, scratch.path(), &call)?;
+        if comparison.diff_digest != confirmation.diff_digest {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+
     /// Refuse agent attribution before confirmation or related Storage effects.
     /// An untagged context still requires native owner approval at the caller.
     pub fn check_confirmation_context(&self) -> Result<(), Error> {
@@ -975,6 +1015,7 @@ impl History {
         &self,
         operation_id: &str,
         confirmation: &Confirmation,
+        require_current_base: bool,
         call: &Call,
     ) -> Result<Prepared, Error> {
         validate_id(operation_id)?;
@@ -998,6 +1039,12 @@ impl History {
                 != Some(confirmation.candidate.clone())
         {
             return Err(Error::Conflict);
+        }
+        if require_current_base {
+            let commit = self.commit_info(&confirmation.candidate, scratch.path(), call)?;
+            if !read::proposal_base_matches(&commit.parents, Some(&confirmation.base)) {
+                return Err(Error::Conflict);
+            }
         }
         let tree = self.base_tree(Some(&confirmation.candidate), scratch.path(), call)?;
         let comparison =

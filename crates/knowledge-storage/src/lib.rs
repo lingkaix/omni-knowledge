@@ -765,6 +765,11 @@ impl<P: WritePolicy> Store<P> {
         let context = self.gate()?;
         history.check_home(&self.path)?;
         history.check_confirmation_context()?;
+        match history.check_confirmation_eligible(operation, confirmation, scope.claim) {
+            Ok(()) => {}
+            Err(knowledge_history::Error::Conflict) => return Err(Error::Conflict),
+            Err(error) => return Err(Error::History(error)),
+        }
         let lane = self.checked_lane(&context, &work)?;
         let op = hash(operation.as_bytes());
         let phase = match native::directory(&lane.recovery, &op) {

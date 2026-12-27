@@ -519,6 +519,10 @@ impl LocalHistory {
                     let diff = self
                         .history
                         .proposal_diff(&confirmation.proposal_id, scope.claim)?;
+                    if diff.is_outdated() {
+                        return Err(anyhow::Error::from(Error::Conflict)
+                            .context("proposal was made for an older state, draft it again"));
+                    }
                     if diff.expected_base.as_ref() != Some(&confirmation.base)
                         || diff.proposal.candidate != confirmation.candidate
                     {
@@ -733,7 +737,10 @@ pub fn run_cli(kb: &KnowledgeBase, command: Command<'_>, output: &mut impl Write
                     output,
                     &serde_json::json!({
                         "proposal_id": proposal, "base": diff.expected_base,
-                        "candidate": diff.proposal.candidate, "diff_digest": diff.comparison.diff_digest,
+                        "original_base": diff.proposal.original_base,
+                        "candidate": diff.proposal.candidate,
+                        "outdated": diff.proposal.outdated,
+                        "diff_digest": diff.comparison.diff_digest,
                         "affected_paths": diff.comparison.affected_paths,
                         "patch": std::str::from_utf8(&diff.comparison.patch)?,
                     }),
@@ -768,27 +775,52 @@ pub fn run_cli(kb: &KnowledgeBase, command: Command<'_>, output: &mut impl Write
                         Ok(())
                     },
                 )?;
-                let result = local.store.apply_confirmation(
+                match local.store.apply_confirmation(
                     &local.history,
                     operation,
                     &confirmation,
                     scope,
-                )?;
-                match result.phase {
-                    Phase::SavedLocal => write_json(
-                        output,
-                        &serde_json::json!({
-                            "operation_id": operation, "phase": result.phase,
-                            "current_matches": result.current_matches,
-                            "commit_id": result.prepared.and_then(|p| p.candidate),
-                        }),
-                    ),
-                    Phase::Conflict => Err(Error::Conflict.into()),
-                    _ => Err(Error::Indeterminate.into()),
+                ) {
+                    Ok(result) => match result.phase {
+                        Phase::SavedLocal => {
+                            return write_json(
+                                output,
+                                &serde_json::json!({
+                                    "operation_id": operation, "phase": result.phase,
+                                    "current_matches": result.current_matches,
+                                    "commit_id": result.prepared.and_then(|p| p.candidate),
+                                }),
+                            );
+                        }
+                        Phase::Conflict => {}
+                        _ => return Err(Error::Indeterminate.into()),
+                    },
+                    Err(Error::Conflict) => {}
+                    Err(error) => return Err(error.into()),
                 }
+                Err(classify_confirmation_conflict(
+                    &local,
+                    &confirmation.proposal_id,
+                    scope,
+                ))
             }
         }
     })
+}
+
+/// Explain a confirmation conflict when the proposal is outdated while propagating any
+/// non-conflict History error (including `Unsettled` child ownership) for foreground collection.
+fn classify_confirmation_conflict(
+    local: &LocalHistory,
+    proposal_id: &str,
+    scope: &Scope<'_>,
+) -> anyhow::Error {
+    match local.history.proposal_diff(proposal_id, scope.claim) {
+        Ok(diff) if diff.is_outdated() => anyhow::Error::from(Error::Conflict)
+            .context("proposal was made for an older state, draft it again"),
+        Ok(_) | Err(knowledge_history::Error::Conflict) => Error::Conflict.into(),
+        Err(error) => error.into(),
+    }
 }
 
 /// Present the exact operation to the controlling terminal and require a deliberate matching response.

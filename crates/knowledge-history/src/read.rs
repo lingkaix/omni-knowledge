@@ -75,6 +75,9 @@ pub struct Proposal {
     pub original_base: Option<Oid>,
     /// Exact current proposal head, used again by confirmation/publication CAS.
     pub candidate: Oid,
+    /// True when the current accepted head differs from this proposal's original base.
+    #[serde(default)]
+    pub outdated: bool,
     /// Actual author/committer/signature-presence facts.
     pub commit: CommitInfo,
 }
@@ -97,6 +100,26 @@ pub struct ProposalDiff {
     pub expected_base: Option<Oid>,
     /// Full patch/digest/affected-path binding, never a truncated confirmation.
     pub comparison: Comparison,
+}
+
+impl ProposalDiff {
+    /// Return true when this proposal was made for a different accepted head than the current tip.
+    pub fn is_outdated(&self) -> bool {
+        self.proposal.outdated
+    }
+}
+
+/// Report whether a proposal commit's parent set matches the current accepted head.
+pub(crate) fn proposal_base_matches(parents: &[Oid], accepted: Option<&Oid>) -> bool {
+    match accepted {
+        Some(head) => parents == std::slice::from_ref(head),
+        None => parents.is_empty(),
+    }
+}
+
+/// Report whether a proposal commit's parent set differs from the current accepted head.
+fn proposal_outdated(parents: &[Oid], accepted: Option<&Oid>) -> bool {
+    !proposal_base_matches(parents, accepted)
 }
 
 /// Finite first-parent accepted history page; continuation is requalified on each call.
@@ -186,8 +209,9 @@ impl History {
             validate_id(after)?;
         }
         let scratch = self.scratch(&call)?;
+        let current_accepted = self.reference(ACCEPTED, scratch.path(), &call)?;
         if let Some(accepted) = accepted
-            && self.reference(ACCEPTED, scratch.path(), &call)?.as_ref() != Some(accepted)
+            && current_accepted.as_ref() != Some(accepted)
         {
             return Err(Error::Conflict);
         }
@@ -247,10 +271,12 @@ impl History {
         for (id, candidate) in names {
             let commit = self.commit_info(&candidate, scratch.path(), &call)?;
             self.base_tree(Some(&candidate), scratch.path(), &call)?;
+            let outdated = proposal_outdated(&commit.parents, current_accepted.as_ref());
             entries.push(Proposal {
                 proposal_id: id,
                 original_base: commit.parents.first().cloned(),
                 candidate,
+                outdated,
                 commit,
             });
         }
@@ -259,9 +285,7 @@ impl History {
         } else {
             None
         };
-        if let Some(accepted) = accepted
-            && self.reference(ACCEPTED, scratch.path(), &call)?.as_ref() != Some(accepted)
-        {
+        if self.reference(ACCEPTED, scratch.path(), &call)? != current_accepted {
             return Err(Error::Conflict);
         }
         Ok(ProposalPage { entries, next })
@@ -286,11 +310,13 @@ impl History {
         {
             return Err(Error::Conflict);
         }
+        let outdated = proposal_outdated(&commit.parents, expected_base.as_ref());
         Ok(ProposalDiff {
             proposal: Proposal {
                 proposal_id: proposal_id.to_owned(),
                 original_base: commit.parents.first().cloned(),
                 candidate,
+                outdated,
                 commit,
             },
             expected_base,

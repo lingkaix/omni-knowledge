@@ -585,6 +585,140 @@ fn confirmation_publication_transaction_verifies_proposal_ref() {
     );
 }
 
+/// history.md: approving a proposal drafted on an older base is refused even with a fresh diff against the new tip.
+#[test]
+fn outdated_proposal_refuses_fresh_approval_without_side_effects_and_stays_readable() {
+    let f = Fixture::new();
+    let initial = f.request(
+        "seed-two-pages",
+        None,
+        &[("pages/a.md", Some("A0\n")), ("pages/b.md", Some("B0\n"))],
+    );
+    f.history.prepare(&initial, &f.admission.claim).unwrap();
+    let State::Published(seed) = f
+        .history
+        .publish("seed-two-pages", &f.admission.claim)
+        .unwrap()
+    else {
+        panic!("seed commit did not publish");
+    };
+    let base = seed.candidate.unwrap();
+
+    // Two proposals share base (A0, B0): proposal A edits a.md, proposal B edits b.md.
+    let mut draft_a = f.request(
+        "draft-a",
+        Some(base.clone()),
+        &[("pages/a.md", Some("A1\n"))],
+    );
+    draft_a.destination = Destination::Proposal {
+        proposal_id: "prop-a".into(),
+    };
+    f.history.prepare(&draft_a, &f.admission.claim).unwrap();
+    let State::Published(pa) = f.history.publish("draft-a", &f.admission.claim).unwrap() else {
+        panic!("prop-a did not publish");
+    };
+    let cand_a = pa.candidate.unwrap();
+
+    let mut draft_b = f.request(
+        "draft-b",
+        Some(base.clone()),
+        &[("pages/b.md", Some("B1\n"))],
+    );
+    draft_b.destination = Destination::Proposal {
+        proposal_id: "prop-b".into(),
+    };
+    f.history.prepare(&draft_b, &f.admission.claim).unwrap();
+    let State::Published(pb) = f.history.publish("draft-b", &f.admission.claim).unwrap() else {
+        panic!("prop-b did not publish");
+    };
+    let cand_b = pb.candidate.unwrap();
+
+    // Approve proposal B first -> accepted tip advances to M1 (A0, B1).
+    let diff_b = f
+        .history
+        .proposal_diff("prop-b", &f.admission.claim)
+        .unwrap();
+    assert!(!diff_b.is_outdated());
+    let confirm_b = Confirmation {
+        proposal_id: "prop-b".into(),
+        base: base.clone(),
+        candidate: cand_b,
+        diff_digest: diff_b.comparison.diff_digest,
+    };
+    let prepared_b = f
+        .history
+        .prepare_confirmation("approve-b", &confirm_b, &f.admission.claim)
+        .unwrap();
+    let State::Published(published_b) = f.history.publish("approve-b", &f.admission.claim).unwrap()
+    else {
+        panic!("approve-b did not publish");
+    };
+    let m1 = published_b.candidate.clone().unwrap();
+    assert_eq!(
+        f.history.head(&f.admission.claim).unwrap(),
+        Some(m1.clone())
+    );
+
+    // Proposal A remains readable and is marked outdated in both pending_proposals and proposal_diff.
+    let pending = f
+        .history
+        .pending_proposals(&m1, None, 10, &f.admission.claim)
+        .unwrap();
+    assert_eq!(pending.entries.len(), 1);
+    assert_eq!(pending.entries[0].proposal_id, "prop-a");
+    assert_eq!(pending.entries[0].original_base, Some(base.clone()));
+    assert!(pending.entries[0].outdated);
+
+    let fresh_diff_a = f
+        .history
+        .proposal_diff("prop-a", &f.admission.claim)
+        .unwrap();
+    assert!(fresh_diff_a.is_outdated());
+    assert_eq!(fresh_diff_a.proposal.original_base, Some(base));
+    assert_eq!(fresh_diff_a.expected_base, Some(m1.clone()));
+    assert_eq!(fresh_diff_a.proposal.candidate, cand_a);
+
+    // Attempting a fresh confirmation using the fresh diff against M1 refuses before touching refs or intents.
+    let refs_before = git(&f.repo(), &["for-each-ref"]);
+    let fresh_confirm_a = Confirmation {
+        proposal_id: "prop-a".into(),
+        base: m1.clone(),
+        candidate: cand_a.clone(),
+        diff_digest: fresh_diff_a.comparison.diff_digest,
+    };
+    assert_eq!(
+        f.history
+            .prepare_confirmation("approve-a-stale", &fresh_confirm_a, &f.admission.claim),
+        Err(Error::Conflict)
+    );
+    assert_eq!(git(&f.repo(), &["for-each-ref"]), refs_before);
+    assert!(
+        f.history
+            .inspect("approve-a-stale", &f.admission.claim)
+            .is_err()
+    );
+    assert_eq!(
+        f.history
+            .read_text(&m1, "pages/b.md", &f.admission.claim)
+            .unwrap(),
+        "B1\n"
+    );
+
+    // Repeating an already-completed operation still returns its original result even after another commit lands.
+    let later = f.commit("later-accepted", Some(m1), "A2\n");
+    assert_eq!(f.history.head(&f.admission.claim).unwrap(), Some(later));
+    assert_eq!(
+        f.history
+            .prepare_confirmation("approve-b", &confirm_b, &f.admission.claim)
+            .unwrap(),
+        prepared_b
+    );
+    assert!(matches!(
+        f.history.publish("approve-b", &f.admission.claim).unwrap(),
+        State::Published(p) if p == published_b
+    ));
+}
+
 /// history.md: conflicting expected refs retain both candidate and previous operation objects.
 #[test]
 fn competing_real_writers_and_stale_unchanged() {

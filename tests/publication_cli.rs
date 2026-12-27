@@ -1362,3 +1362,95 @@ fn okf_03_shared_rule_publication_attribution_and_restore() {
     assert_eq!(inactive["stale"]["facts"]["eligible"], false);
     assert_eq!(inactive["restricted_hidden"], true);
 }
+
+/// Outdated proposals stay readable and marked outdated, refuse fresh approval before any prompt or write,
+/// and do not affect idempotent retries of already-completed publications.
+#[test]
+fn outdated_proposal_refuses_fresh_approval_and_keeps_completed_retry_idempotent() {
+    let library = Library::init("pages");
+    let base = library.bind("pages");
+
+    let text_a = rule(library.id, "Proposal A", "enforced_by: [none]\n");
+    let text_b = rule(library.id, "Proposal B", "enforced_by: [none]\n");
+    let prop_a = library.draft("prop-a", RULE, &base, &text_a);
+    let prop_b = library.draft("prop-b", LATER, &base, &text_b);
+
+    let head_m1 = prop_b.publish(&library, "publish-b");
+    assert_eq!(library.head(), head_m1);
+    assert_eq!(
+        fs::read(library.home.join(LATER)).unwrap(),
+        text_b.as_bytes()
+    );
+
+    // Proposal A stays readable and is marked outdated in both proposals and proposal-diff.
+    let list = library.call(&["proposals"]);
+    let entries = list["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["proposal_id"], "prop-a");
+    assert_eq!(entries[0]["original_base"], base);
+    assert_eq!(entries[0]["outdated"], true);
+
+    let fresh_diff = library.call(&["proposal-diff", "prop-a"]);
+    assert_eq!(fresh_diff["base"], head_m1);
+    assert_eq!(fresh_diff["original_base"], base);
+    assert_eq!(fresh_diff["candidate"], prop_a.candidate);
+    assert_eq!(fresh_diff["outdated"], true);
+
+    let refs_before = library.git(&["for-each-ref"]);
+    let (proof_before, stream_before) = journal_proof(&library, "publish-b", &head_m1);
+
+    // Refusal with BOTH the old tuple and a freshly computed diff tuple happens before the prompt.
+    let fresh_cmd = library.cli(&[
+        "publish",
+        "prop-a",
+        "--operation-id",
+        "publish-a-fresh",
+        "--base",
+        &head_m1,
+        "--candidate",
+        &prop_a.candidate,
+        "--diff-digest",
+        fresh_diff["diff_digest"].as_str().unwrap(),
+    ]);
+    for cmd in [
+        prop_a.command(&library, "publish-a-old", &prop_a.digest),
+        fresh_cmd,
+    ] {
+        let refused = terminal(&cmd, library.scratch.path(), None);
+        refused.conflict_before_prompt();
+        let error: Value = serde_json::from_slice(&refused.stderr).unwrap();
+        assert!(
+            error["error"]
+                .as_str()
+                .unwrap()
+                .contains("made for an older state, draft it again"),
+            "{error}"
+        );
+    }
+
+    assert_eq!(library.head(), head_m1);
+    assert_eq!(library.git(&["for-each-ref"]), refs_before);
+    assert!(!library.home.join(RULE).exists());
+    assert_eq!(
+        fs::read(library.home.join(LATER)).unwrap(),
+        text_b.as_bytes()
+    );
+
+    // After another accepted commit lands, repeating the already-completed publish-b still succeeds.
+    assert_eq!(
+        journal_proof(&library, "publish-b", &head_m1),
+        (proof_before, stream_before)
+    );
+    let text_c = rule(library.id, "Later Rule", "enforced_by: [none]\n");
+    let prop_c = library.draft("prop-c", RULE, &head_m1, &text_c);
+    let head_m2 = prop_c.publish(&library, "publish-c");
+    assert_eq!(library.head(), head_m2);
+
+    let (proof_before_retry, stream_before_retry) = journal_proof(&library, "publish-b", &head_m1);
+    assert_eq!(prop_b.publish(&library, "publish-b"), head_m1);
+    assert_eq!(library.head(), head_m2);
+    assert_eq!(
+        journal_proof(&library, "publish-b", &head_m1),
+        (proof_before_retry, stream_before_retry)
+    );
+}
