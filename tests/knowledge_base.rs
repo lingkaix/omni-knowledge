@@ -1505,3 +1505,90 @@ fn rev_probe_two_volume_metadata_first_vs_index_first() {
         "index-first and metadata-first selected different caches: {selected:?}"
     );
 }
+
+/// An explicit OMNI_CACHE_DIR on a different volume from the library must be rejected cleanly.
+#[test]
+#[cfg(unix)]
+fn split_device_rejects_invalid_volume_for_metadata_and_index() {
+    if let Some(mode) = std::env::var_os("OMNI_INVALID_VOLUME_MODE") {
+        let root = PathBuf::from(std::env::var_os("OMNI_INVALID_VOLUME_LIB").unwrap());
+        let kb = KnowledgeBase::open(&root).unwrap();
+        let error = if mode == "metadata-first" {
+            kb.set_metadata("raw/note.txt", &["t".into()], Some("d"))
+                .unwrap_err()
+        } else {
+            kb.index(&IndexOptions::default()).unwrap_err()
+        };
+        assert!(
+            format!("{error:#}").contains("actual target volume"),
+            "mode={mode:?} unexpected error: {error:#}"
+        );
+        assert!(
+            knowledge_core::admission::Account::current().is_err(),
+            "mode={mode:?} started account on an invalid volume"
+        );
+        assert!(!kb.root.join(".omni/current.json").exists());
+        return;
+    }
+
+    let workspace_temp = Path::new(env!("CARGO_MANIFEST_DIR")).join("temp");
+    fs::create_dir_all(&workspace_temp).unwrap();
+    let high = tempfile::tempdir_in(&workspace_temp).unwrap();
+    let high_dev = fs::metadata(high.path()).unwrap().dev();
+    let low_parent = ["/dev/shm", "/tmp"]
+        .into_iter()
+        .find(|candidate| {
+            tempfile::tempdir_in(candidate)
+                .ok()
+                .and_then(|probe| fs::metadata(probe.path()).ok())
+                .is_some_and(|meta| meta.dev() != high_dev)
+        })
+        .unwrap_or("/tmp");
+    let low = tempfile::tempdir_in(low_parent).unwrap();
+    let low_dev = fs::metadata(low.path()).unwrap().dev();
+    let distinct = low_dev != high_dev;
+    eprintln!(
+        "split_device_invalid_volume: {} low_dev={low_dev} high_dev={high_dev}",
+        if distinct {
+            "two-volume"
+        } else {
+            "single-volume"
+        }
+    );
+    if !distinct {
+        return;
+    }
+
+    for mode in ["metadata-first", "index-first"] {
+        let lib = low.path().join(mode);
+        fs::create_dir(&lib).unwrap();
+        let kb = legacy_init(&lib, mode).unwrap();
+        fs::write(kb.root.join("raw/note.txt"), "invalid-volume\n").unwrap();
+        let wrong_cache = high.path().join(format!("{mode}-wrong-cache"));
+        fs::create_dir(&wrong_cache).unwrap();
+        fs::set_permissions(&wrong_cache, fs::Permissions::from_mode(0o700)).unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "split_device_rejects_invalid_volume_for_metadata_and_index",
+                "--nocapture",
+            ])
+            .env("OMNI_INVALID_VOLUME_MODE", mode)
+            .env("OMNI_INVALID_VOLUME_LIB", &kb.root)
+            .env("OMNI_CACHE_DIR", &wrong_cache)
+            .env("TMPDIR", low.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "mode={mode} exit {}: {stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            stdout.contains("running 1 test"),
+            "mode={mode} child did not run exact test: {stdout}"
+        );
+    }
+}

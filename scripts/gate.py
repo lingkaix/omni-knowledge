@@ -7,7 +7,7 @@ Evidence stays in temp/ci-evidence (or --evidence-dir) and contains no user data
 
 import argparse
 from collections import Counter
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
@@ -16,13 +16,14 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 
 
 class GateError(Exception):
     """Report a failed prerequisite, command, or test-accounting assertion."""
 
 
-def run(command, evidence, label, timeout, own_group=True, separate_stderr=False):
+def run(command, evidence, label, timeout, own_group=True, separate_stderr=False, env=None):
     """Run a bounded argument array; return output or raise GateError on FAIL/TIMEOUT.
 
     Normally own and settle a new process group. Nested bundle preparation keeps
@@ -35,7 +36,7 @@ def run(command, evidence, label, timeout, own_group=True, separate_stderr=False
     with log.open("w") as output, ExitStack() as streams:
         errors = streams.enter_context(stderr_log.open("w")) if stderr_log else subprocess.STDOUT
         process = subprocess.Popen(
-            command, stdout=output, stderr=errors, start_new_session=own_group
+            command, stdout=output, stderr=errors, start_new_session=own_group, env=env
         )
         try:
             try:
@@ -135,6 +136,30 @@ def prepare_dictionary(evidence, timeout, own_group=True):
     run([sys.executable, str(supplier), "--cache", str(cache)], evidence, "dictionary-supply", timeout, own_group=own_group)
 
 
+@contextmanager
+def isolated_test_environment(base_dir=None):
+    """Own disposable temporary, XDG cache, and Omni cache directories on one volume.
+
+    Honors the caller's TMPDIR when base_dir is omitted, leaves the account's ordinary
+    cache untouched, and removes all owned temporary state on both success and failure.
+    """
+    with tempfile.TemporaryDirectory(prefix="omni-gate-runtime-", dir=base_dir) as runtime:
+        root = Path(runtime).resolve()
+        tmp_dir = root / "tmp"
+        xdg_dir = root / "xdg-cache"
+        cache_dir = root / "omni-cache"
+        for directory in (tmp_dir, xdg_dir, cache_dir):
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(directory, 0o700)
+        env = os.environ.copy()
+        env["TMPDIR"] = str(tmp_dir)
+        env["TEMP"] = str(tmp_dir)
+        env["TMP"] = str(tmp_dir)
+        env["XDG_CACHE_HOME"] = str(xdg_dir)
+        env["OMNI_CACHE_DIR"] = str(cache_dir)
+        yield env, root
+
+
 def test_workspace(evidence, timeout, gui=False):
     """Inventory and execute workspace tests, including doctests and optional GUI.
 
@@ -146,22 +171,34 @@ def test_workspace(evidence, timeout, gui=False):
     cargo = ["cargo", "test", "--workspace", "--no-default-features", "--locked", "--no-fail-fast"]
     if gui:
         cargo += ["--features", "gui"]
-    inventory = listed_tests(run(cargo + ["--", "--list", "--format=terse"], evidence, "test-inventory", timeout))
-    ignored = listed_tests(run(cargo + ["--", "--ignored", "--list", "--format=terse"], evidence, "ignored-inventory", timeout))
-    (evidence / "inventory.json").write_text(
-        json.dumps({"tests": inventory, "declared_ignored": ignored}, indent=2) + "\n"
-    )
-    fsevents = [name for name in inventory if "fsevent" in name.lower()]
-    status = "PENDING adapter tests on macOS"
-    (evidence / "fsevents.json").write_text(json.dumps({"status": status, "tests": fsevents}, indent=2) + "\n")
-    print(f"FSEvents: {status} ({len(fsevents)} inventoried)")
-    summary = os.environ.get("GITHUB_STEP_SUMMARY")
-    if summary:
-        with open(summary, "a") as stream:
-            stream.write(f"\nFSEvents: **{status}**; {len(fsevents)} adapter cases inventoried.\n")
-    # Preserve diagnostics separately: stderr need not end in a newline and
-    # must not prefix/corrupt the canonical libtest stdout records.
-    output = run(cargo + ["--", "--test-threads=2", "--format=pretty"], evidence, "tests", timeout, separate_stderr=True)
+    with isolated_test_environment() as (test_env, _):
+        inventory = listed_tests(
+            run(cargo + ["--", "--list", "--format=terse"], evidence, "test-inventory", timeout, env=test_env)
+        )
+        ignored = listed_tests(
+            run(cargo + ["--", "--ignored", "--list", "--format=terse"], evidence, "ignored-inventory", timeout, env=test_env)
+        )
+        (evidence / "inventory.json").write_text(
+            json.dumps({"tests": inventory, "declared_ignored": ignored}, indent=2) + "\n"
+        )
+        fsevents = [name for name in inventory if "fsevent" in name.lower()]
+        status = "PENDING adapter tests on macOS"
+        (evidence / "fsevents.json").write_text(json.dumps({"status": status, "tests": fsevents}, indent=2) + "\n")
+        print(f"FSEvents: {status} ({len(fsevents)} inventoried)")
+        summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary:
+            with open(summary, "a") as stream:
+                stream.write(f"\nFSEvents: **{status}**; {len(fsevents)} adapter cases inventoried.\n")
+        # Preserve diagnostics separately: stderr need not end in a newline and
+        # must not prefix/corrupt the canonical libtest stdout records.
+        output = run(
+            cargo + ["--", "--test-threads=2", "--format=pretty"],
+            evidence,
+            "tests",
+            timeout,
+            separate_stderr=True,
+            env=test_env,
+        )
     check_tests(inventory, ignored, output)
     if platform.system() == "Darwin" and fsevents:
         status = "EXECUTED and accounted"
@@ -175,8 +212,9 @@ def test_workspace(evidence, timeout, gui=False):
 def smoke(binary, evidence, timeout):
     """Run the exact artifact's help and JSON health command without opening a library."""
     binary = str(Path(binary).resolve())
-    run([binary, "--help"], evidence, "artifact-help", timeout)
-    health = run([binary, "doctor", "--json"], evidence, "artifact-doctor", timeout)
+    with isolated_test_environment() as (smoke_env, _):
+        run([binary, "--help"], evidence, "artifact-help", timeout, env=smoke_env)
+        health = run([binary, "doctor", "--json"], evidence, "artifact-doctor", timeout, env=smoke_env)
     try:
         facts = json.loads(health)
     except json.JSONDecodeError as error:
@@ -238,7 +276,49 @@ def self_test(evidence):
             pass
         else:
             raise GateError("FAIL: accounting mutation incorrectly passed")
-    print("PASS harness admission: success, deliberate exit 7, timeout, empty/ignored/lost/failed cases")
+    with tempfile.TemporaryDirectory(prefix="omni-gate-standin-") as standin:
+        standin_path = Path(standin).resolve()
+        prior_xdg = os.environ.get("XDG_CACHE_HOME")
+        os.environ["XDG_CACHE_HOME"] = str(standin_path)
+        try:
+            with isolated_test_environment() as (iso_env, runtime_root):
+                for key in ("TMPDIR", "XDG_CACHE_HOME", "OMNI_CACHE_DIR"):
+                    path = Path(iso_env[key])
+                    if not path.is_dir() or (path.stat().st_mode & 0o777) != 0o700:
+                        raise GateError(f"FAIL: isolated {key} is not a private 0700 directory")
+                devs = {Path(iso_env[k]).stat().st_dev for k in ("TMPDIR", "XDG_CACHE_HOME", "OMNI_CACHE_DIR")}
+                if len(devs) != 1:
+                    raise GateError("FAIL: isolated test directories span multiple volumes")
+                if Path(iso_env["XDG_CACHE_HOME"]).resolve() == standin_path:
+                    raise GateError("FAIL: isolated XDG_CACHE_HOME aliased the normal stand-in")
+                run(
+                    [
+                        sys.executable,
+                        "-c",
+                        "import os, pathlib; pathlib.Path(os.environ['OMNI_CACHE_DIR'], 'probe').write_text('ok')",
+                    ],
+                    evidence,
+                    "admit-isolated-cache",
+                    5,
+                    env=iso_env,
+                )
+            if runtime_root.exists():
+                raise GateError("FAIL: isolated runtime directory survived normal exit")
+            try:
+                with isolated_test_environment() as (_, failing_root):
+                    raise RuntimeError("injected isolation failure")
+            except RuntimeError:
+                pass
+            if failing_root.exists():
+                raise GateError("FAIL: isolated runtime directory survived failure")
+            if list(standin_path.iterdir()):
+                raise GateError("FAIL: isolated test wrote into the normal cache stand-in")
+        finally:
+            if prior_xdg is None:
+                os.environ.pop("XDG_CACHE_HOME", None)
+            else:
+                os.environ["XDG_CACHE_HOME"] = prior_xdg
+    print("PASS harness admission: success, deliberate exit 7, timeout, empty/ignored/lost/failed cases, cache isolation")
 
 
 def main():

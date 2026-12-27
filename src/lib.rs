@@ -365,6 +365,7 @@ mod admitted {
                 per_mount: 2,
             },
         )?;
+        let _ = NATIVE.set(Native { cache });
         Ok(())
     }
     /// Legacy publication/read placement retains its target-volume qualification.
@@ -709,8 +710,13 @@ mod admitted {
     }
     /// Parse one native sidecar only after its declared memory requirement is admitted.
     /// Successful retained metadata joins the actual snapshot lifetime; errors settle immediately.
-    pub(super) fn metadata_funded(file: File, funding: &mut Funding<'_>) -> Result<AssetMetadata> {
-        native()?;
+    /// Decode one bounded editable metadata sidecar under the selected library's volume account.
+    pub(super) fn metadata_funded(
+        root: &Path,
+        file: File,
+        funding: &mut Funding<'_>,
+    ) -> Result<AssetMetadata> {
+        native_for_build(Some(root))?;
         let bytes = file
             .metadata()?
             .len()
@@ -3135,7 +3141,8 @@ impl KnowledgeBase {
                 description: String::new(),
             });
         }
-        let metadata: AssetMetadata = admitted::metadata_funded(File::open(path)?, funding)?;
+        let metadata: AssetMetadata =
+            admitted::metadata_funded(&self.root, File::open(path)?, funding)?;
         if metadata.version != 1 || metadata.path != relative {
             bail!("metadata identity mismatch for {relative}");
         }

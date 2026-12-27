@@ -1078,4 +1078,165 @@ mod tests {
         assert_eq!(fs::read(metadata_path)?, metadata);
         Ok(())
     }
+
+    /// Fresh split-device processes prove metadata reveal and transfer rollback without a prior index.
+    #[cfg(unix)]
+    #[test]
+    fn split_device_metadata_reveal_and_transfer_rollback_without_index() -> Result<()> {
+        use knowledge_core::admission::Account;
+        use std::os::unix::fs::PermissionsExt;
+
+        if let Some(mode) = std::env::var_os("OMNI_FILE_ACTIONS_SPLIT_MODE") {
+            let root = PathBuf::from(std::env::var_os("OMNI_FILE_ACTIONS_SPLIT_LIB").unwrap());
+            assert!(Account::current().is_err());
+            let kb = KnowledgeBase::open(&root)?;
+            if mode == "metadata-reveal" {
+                let relative = "raw/note.txt";
+                kb.set_metadata(relative, &["keep".into()], Some("Saved notes"))?;
+                let expected = kb.metadata_path(relative)?;
+                let revealed = metadata_reveal_path(&kb.root, "raw/./note.txt")?;
+                assert_eq!(revealed, expected);
+                assert!(!kb.root.join(".omni/current.json").exists());
+            } else if mode == "metadata-reveal-first" {
+                let relative = "raw/note.txt";
+                let expected = kb.metadata_path(relative)?;
+                let revealed = metadata_reveal_path(&kb.root, "raw/./note.txt")?;
+                assert_eq!(revealed, expected);
+                kb.set_metadata(relative, &["keep".into()], Some("Updated notes"))?;
+                assert!(!kb.root.join(".omni/current.json").exists());
+            } else if mode == "transfer-rollback" {
+                let relative = "raw/source.txt";
+                kb.set_metadata(relative, &["keep".into()], Some("notes"))?;
+                let original_path = kb.metadata_path(relative)?;
+                let original = fs::read(&original_path)?;
+                let metadata = destination_metadata("new.txt", Some(kb.read_metadata(relative)?));
+                let reservation = kb.metadata_path("new.txt")?;
+                let _writer = kb.writer_lock()?;
+                let error = commit_transfer(&kb, &metadata, || {
+                    assert!(reservation.is_file());
+                    bail!("simulated split-device transfer failure")
+                })
+                .unwrap_err();
+                assert!(format!("{error:#}").contains("simulated split-device transfer failure"));
+                assert!(!reservation.exists());
+                assert_eq!(fs::read(original_path)?, original);
+                assert!(!kb.root.join(".omni/current.json").exists());
+            } else {
+                bail!("unexpected split-device test mode");
+            }
+            let selected_dev = Account::current()?.generated_directory()?.metadata()?.dev();
+            assert_eq!(
+                selected_dev,
+                fs::metadata(&kb.root)?.dev(),
+                "cache must remain on the selected library volume"
+            );
+            return Ok(());
+        }
+
+        let workspace_temp = Path::new(env!("CARGO_MANIFEST_DIR")).join("temp");
+        fs::create_dir_all(&workspace_temp)?;
+        let high = tempfile::tempdir_in(&workspace_temp)?;
+        let high_dev = fs::metadata(high.path())?.dev();
+        let low_parent = ["/dev/shm", "/tmp"]
+            .into_iter()
+            .find(|candidate| {
+                tempfile::tempdir_in(candidate)
+                    .ok()
+                    .and_then(|probe| fs::metadata(probe.path()).ok())
+                    .is_some_and(|meta| meta.dev() != high_dev)
+            })
+            .unwrap_or("/tmp");
+        let low = tempfile::tempdir_in(low_parent)?;
+        let low_dev = fs::metadata(low.path())?.dev();
+        let distinct = low_dev != high_dev;
+        eprintln!(
+            "split_device_file_actions: {} low_dev={low_dev} high_dev={high_dev}",
+            if distinct {
+                "two-volume"
+            } else {
+                "single-volume"
+            }
+        );
+
+        for mode in [
+            "metadata-reveal",
+            "metadata-reveal-first",
+            "transfer-rollback",
+        ] {
+            let lib = low.path().join(mode);
+            fs::create_dir(&lib)?;
+            let kb = legacy_init(&lib, mode)?;
+            fs::write(kb.root.join("raw/note.txt"), "note\n")?;
+            fs::write(kb.root.join("raw/source.txt"), "source\n")?;
+            if mode == "metadata-reveal-first" {
+                // Seed an authored sidecar without starting the child's process account.
+                let sidecar = kb.metadata_path("raw/note.txt")?;
+                fs::create_dir_all(sidecar.parent().unwrap())?;
+                fs::write(
+                    &sidecar,
+                    r#"{"version":1,"path":"raw/note.txt","tags":["keep"],"description":"Saved notes"}"#,
+                )?;
+            }
+            let temporary = low.path().join(format!("{mode}-tmp"));
+            let xdg = high.path().join(format!("{mode}-xdg"));
+            fs::create_dir(&temporary)?;
+            fs::set_permissions(&temporary, fs::Permissions::from_mode(0o700))?;
+            fs::create_dir(&xdg)?;
+            fs::set_permissions(&xdg, fs::Permissions::from_mode(0o700))?;
+            let output = Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "file_actions::tests::split_device_metadata_reveal_and_transfer_rollback_without_index",
+                    "--nocapture",
+                ])
+                .env("OMNI_FILE_ACTIONS_SPLIT_MODE", mode)
+                .env("OMNI_FILE_ACTIONS_SPLIT_LIB", &kb.root)
+                .env_remove("OMNI_CACHE_DIR")
+                .env("XDG_CACHE_HOME", &xdg)
+                .env("HOME", high.path())
+                .env("TMPDIR", &temporary)
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success(),
+                "mode={mode} exit {}: {stdout}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                stdout.contains("running 1 test"),
+                "mode={mode} child did not run exact test: {stdout}"
+            );
+            let os_cache = if cfg!(target_os = "macos") {
+                high.path().join("Library/Caches")
+            } else {
+                xdg.clone()
+            };
+            let os_entries: Vec<_> = if os_cache.is_dir() {
+                fs::read_dir(&os_cache)?
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let tmp_entries: Vec<_> = fs::read_dir(&temporary)?
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with("omni-knowledge-derived-"))
+                .collect();
+            if distinct {
+                assert!(
+                    os_entries.is_empty(),
+                    "mode={mode} polluted stand-in normal cache: {os_entries:?}"
+                );
+                assert_eq!(
+                    tmp_entries.len(),
+                    1,
+                    "mode={mode} expected one derived cache on library volume: {tmp_entries:?}"
+                );
+            } else {
+                assert_eq!(os_entries.len() + tmp_entries.len(), 1);
+            }
+        }
+        Ok(())
+    }
 }
