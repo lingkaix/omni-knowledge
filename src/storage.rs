@@ -225,28 +225,47 @@ pub(crate) fn read_config(root: &Path) -> Result<Config> {
     Ok(read_config_document(root)?.0)
 }
 
+/// Resolves the admitted OKF bundle convention from an already decoded manifest document.
+/// Version-1 manifests default to OKF 0.2; editable version-2 manifests must declare `"0.2"` or `"0.3"`.
+pub(crate) fn manifest_convention(
+    document: &knowledge_core::manifest::ManifestDocument,
+) -> Option<knowledge_storage::okf::Convention> {
+    if document.version() == Some(1) {
+        return Some(knowledge_storage::okf::Convention::V0_2);
+    }
+    if document.state() != knowledge_core::manifest::ManifestState::EditableV2 {
+        return None;
+    }
+    match document
+        .field_json("convention_version")
+        .and_then(|raw| serde_json::from_str::<String>(raw).ok())
+        .as_deref()
+    {
+        Some(knowledge_core::manifest::CONVENTION_VERSION) => {
+            Some(knowledge_storage::okf::Convention::V0_2)
+        }
+        Some(knowledge_core::manifest::CONVENTION_VERSION_0_3) => {
+            Some(knowledge_storage::okf::Convention::V0_3)
+        }
+        _ => None,
+    }
+}
+
 /// Reads the authoritative marker once and resolves its admitted OKF bundle convention.
 /// Version-2 libraries must carry a recognized `convention_version` (`"0.2"` or `"0.3"`).
 pub(crate) fn read_config_with_convention(
     root: &Path,
 ) -> Result<(Config, knowledge_storage::okf::Convention)> {
     let (config, document) = read_config_document(root)?;
-    let convention = match config.version {
-        1 => knowledge_storage::okf::Convention::V0_2,
-        2 => match document
-            .get("convention_version")
-            .and_then(serde_json::Value::as_str)
-        {
-            Some(knowledge_core::manifest::CONVENTION_VERSION) => {
-                knowledge_storage::okf::Convention::V0_2
-            }
-            Some(knowledge_core::manifest::CONVENTION_VERSION_0_3) => {
-                knowledge_storage::okf::Convention::V0_3
-            }
-            _ => bail!("unsupported version-2 library manifest convention_version"),
+    let bytes = serde_json::to_vec(&document)?;
+    let parsed = knowledge_core::manifest::ManifestDocument::decode(
+        &bytes,
+        knowledge_core::manifest::ManifestLimits {
+            max_bytes: bytes.len(),
         },
-        other => bail!("unsupported configuration version {other}"),
-    };
+    )?;
+    let convention = manifest_convention(&parsed)
+        .context("unsupported version-2 library manifest convention_version")?;
     Ok((config, convention))
 }
 

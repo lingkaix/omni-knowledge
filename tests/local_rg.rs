@@ -173,3 +173,64 @@ fn rg_refuses_unsafe_flags_and_paths() {
     assert_eq!(result.status.code(), Some(1));
     assert!(result.stdout.is_empty());
 }
+
+/// Filter deprecated and stale OKF 0.3 pages according to the library's `convention_version: "0.3"`.
+#[test]
+fn rg_filters_okf_03_non_current_pages() {
+    let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/okf-shared");
+    let temp = tempfile::tempdir().unwrap();
+    let root = KnowledgeBase::init(&temp.path().join("library"), "OKF 0.3 rg")
+        .unwrap()
+        .root;
+    let marker_path = root.join("omni-knowledge.json");
+    let mut marker: serde_json::Value =
+        serde_json::from_slice(&fs::read(&marker_path).unwrap()).unwrap();
+    marker["library_id"] = serde_json::json!("018fd2fb-90e5-7000-8000-000000000321");
+    marker["convention_version"] = serde_json::json!("0.3");
+    fs::write(&marker_path, serde_json::to_vec(&marker).unwrap()).unwrap();
+
+    fs::create_dir_all(root.join("schema")).unwrap();
+    fs::create_dir_all(root.join("pages/rules")).unwrap();
+    fs::write(
+        root.join("schema/scope-schema.yaml"),
+        fs::read_to_string(fixture_root.join("schema/scope-schema.yaml")).unwrap(),
+    )
+    .unwrap();
+    for (rel, body_extra) in [
+        ("pages/index.md", ""),
+        ("pages/log.md", ""),
+        ("pages/basis.md", "\nneedle-v2\n"),
+        ("pages/rules/calibration.md", "\nneedle-v2\n"),
+        ("pages/retired.md", "\nneedle-v2\n"),
+        ("pages/stale.md", "\nneedle-v2\n"),
+    ] {
+        let mut text = fs::read_to_string(fixture_root.join(rel)).unwrap();
+        text.push_str(body_extra);
+        fs::write(root.join(rel), text).unwrap();
+    }
+
+    let result = omni(
+        temp.path(),
+        Some(&root),
+        &["-nH", "--sort=path", "needle-v2"],
+    );
+    assert!(result.status.success(), "{result:?}");
+    let stdout = String::from_utf8(result.stdout).unwrap();
+    assert!(stdout.contains("basis.md"), "{stdout}");
+    assert!(stdout.contains("rules/calibration.md"), "{stdout}");
+    assert!(!stdout.contains("retired.md"), "{stdout}");
+    assert!(!stdout.contains("stale.md"), "{stdout}");
+    assert_eq!(
+        String::from_utf8(result.stderr).unwrap(),
+        "2 matches in non-current pages hidden; add --no-ignore to include them\n"
+    );
+
+    let all = omni(
+        temp.path(),
+        Some(&root),
+        &["--no-ignore", "-nH", "--sort=path", "needle-v2"],
+    );
+    assert!(all.status.success(), "{all:?}");
+    assert!(all.stderr.is_empty());
+    assert_eq!(String::from_utf8(all.stdout).unwrap().lines().count(), 4);
+}

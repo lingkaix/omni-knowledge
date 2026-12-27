@@ -2205,3 +2205,201 @@ fn existing_config_include_is_inert_and_never_opened() {
     assert!(start.elapsed() < Duration::from_secs(2));
     assert!(!repo.join("omni-state").exists());
 }
+
+/// An object at another path or only on a proposal branch cannot prove a restore.
+/// A first-parent merge that removes the accepted bytes and a subsequent deletion both count.
+#[test]
+fn accepted_byte_lookup_requires_the_exact_path_and_first_parent() {
+    let f = Fixture::new();
+    let claim = &f.admission.claim;
+    let path = "pages/a.md";
+    let base = f.commit("initial", None, "original");
+    let side = proposal(&f, "pending", &base, "pending only");
+    let approved = proposal(&f, "reviewed", &base, "reviewed");
+    let merge = f
+        .history
+        .prepare_confirmation("merge", &approved, claim)
+        .unwrap();
+    assert!(matches!(
+        f.history.publish("merge", claim).unwrap(),
+        State::Published(_)
+    ));
+    let merged = merge.candidate.unwrap();
+    let found = |head: &Oid, content: &[u8]| {
+        f.history
+            .contains_accepted_ancestor_bytes(head, path, content, claim)
+            .unwrap()
+    };
+    assert!(found(&merged, b"original"));
+    assert!(!found(&merged, b"never stored"));
+    assert!(!found(&merged, b"pending only"));
+    assert_eq!(
+        f.history
+            .version_text(&side.candidate, path, claim)
+            .unwrap(),
+        "pending only"
+    );
+    let delta = f.request(
+        "delete",
+        Some(merged.clone()),
+        &[(path, None), ("pages/b.md", Some("elsewhere"))],
+    );
+    let deleted = f.history.prepare(&delta, claim).unwrap().candidate.unwrap();
+    assert!(matches!(
+        f.history.publish("delete", claim).unwrap(),
+        State::Published(_)
+    ));
+    assert!(found(&deleted, b"reviewed"));
+    assert!(found(&deleted, b"original"));
+    assert!(!found(&deleted, b"elsewhere"));
+    assert_eq!(
+        f.history
+            .contains_accepted_ancestor_bytes(&merged, path, b"original", claim),
+        Err(Error::ContextMismatch)
+    );
+}
+
+/// Stop before the first tree or commit pin and reopen the private recipe.
+/// Changing only the input that maps to the same stamped bytes must still refuse.
+#[test]
+fn submitted_proposal_resumes_both_private_pins_without_public_read_access() {
+    for pin in ["trees", "prepared"] {
+        let f = Fixture::new();
+        let claim = &f.admission.claim;
+        let base = f.commit("initial", None, "original");
+        let path = "pages/a.md";
+        let mut stamped = f.request("draft", Some(base.clone()), &[(path, Some("stamped"))]);
+        stamped.destination = Destination::Proposal {
+            proposal_id: "review".into(),
+        };
+        let mut raw = stamped.clone();
+        raw.changes[0].text = Some("raw".into());
+        let lock = f.repo().join(format!("refs/omni/{pin}/draft.lock"));
+        fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        fs::write(&lock, "competitor").unwrap();
+        assert_eq!(
+            f.reopen(true).prepare_submission(&stamped, "raw", claim),
+            Err(Error::Git)
+        );
+        fs::remove_file(lock).unwrap();
+        let agent = f.reopen(true);
+        assert!(matches!(
+            agent.retained_submission(&raw, claim).unwrap(),
+            Some(knowledge_history::RetainedSubmission::Exact(text)) if text == "stamped"
+        ));
+        assert_eq!(
+            agent.prepare_submission(&stamped, "changed input", claim),
+            Err(Error::OperationMismatch)
+        );
+        let prepared = agent.prepare_submission(&stamped, "raw", claim).unwrap();
+        let candidate = prepared.candidate.as_ref().unwrap();
+        assert_eq!(
+            agent.version(candidate, claim).unwrap_err(),
+            Error::ContextMismatch
+        );
+        assert_eq!(
+            agent.version_text(candidate, path, claim),
+            Err(Error::ContextMismatch)
+        );
+        assert!(agent.proposals(None, 10, claim).unwrap().entries.is_empty());
+        assert_eq!(
+            agent.publish_submission("draft", &base, claim).unwrap(),
+            State::Published(prepared.clone())
+        );
+        assert_eq!(
+            agent.version_text(candidate, path, claim).unwrap(),
+            "stamped"
+        );
+        assert_eq!(
+            f.reopen(true)
+                .prepare_submission(&stamped, "raw", claim)
+                .unwrap(),
+            prepared
+        );
+        assert_eq!(agent.head(claim).unwrap(), Some(base));
+    }
+}
+
+/// Even a verified private candidate cannot create a proposal after its accepted base moves.
+#[test]
+fn submitted_proposal_cannot_publish_over_an_advanced_base() {
+    let f = Fixture::new();
+    let claim = &f.admission.claim;
+    let base = f.commit("initial", None, "original");
+    let mut request = f.request(
+        "draft",
+        Some(base.clone()),
+        &[("pages/a.md", Some("stamped"))],
+    );
+    request.destination = Destination::Proposal {
+        proposal_id: "review".into(),
+    };
+    let agent = f.reopen(true);
+    let prepared = agent.prepare_submission(&request, "raw", claim).unwrap();
+    let advanced = f.commit("later", Some(base.clone()), "later");
+    assert!(matches!(
+        agent.publish_submission("draft", &base, claim).unwrap(),
+        State::Conflict(_) | State::Indeterminate(_)
+    ));
+    assert_eq!(
+        agent.inspect("draft", claim).unwrap(),
+        State::Prepared(prepared)
+    );
+    assert!(agent.proposals(None, 10, claim).unwrap().entries.is_empty());
+    assert_eq!(agent.head(claim).unwrap(), Some(advanced));
+}
+
+/// A tree pin lost after commit preparation is contradictory evidence. Do not recreate it.
+#[test]
+fn submitted_proposal_refuses_a_missing_pin_after_preparation() {
+    let f = Fixture::new();
+    let claim = &f.admission.claim;
+    let base = f.commit("initial", None, "original");
+    let mut request = f.request("draft", Some(base), &[("pages/a.md", Some("stamped"))]);
+    request.destination = Destination::Proposal {
+        proposal_id: "review".into(),
+    };
+    let agent = f.reopen(true);
+    let prepared = agent.prepare_submission(&request, "raw", claim).unwrap();
+    let pin = "refs/omni/trees/draft";
+    git(
+        &f.repo(),
+        &["update-ref", "-d", pin, prepared.tree.as_str()],
+    );
+    assert_eq!(
+        agent.prepare_submission(&request, "raw", claim),
+        Err(Error::Recovery)
+    );
+    request.changes[0].text = Some("raw".into());
+    assert!(matches!(
+        agent.retained_submission(&request, claim),
+        Err(Error::Recovery)
+    ));
+    assert_eq!(git(&f.repo(), &["for-each-ref", pin]), "");
+    assert!(agent.proposals(None, 10, claim).unwrap().entries.is_empty());
+}
+
+/// Earlier proposal receipts still require the exact final request and keep their private candidate.
+#[test]
+fn earlier_proposal_receipts_keep_their_final_text_identity() {
+    let f = Fixture::new();
+    let claim = &f.admission.claim;
+    let base = f.commit("initial", None, "original");
+    let mut request = f.request("legacy", Some(base), &[("pages/a.md", Some("stamped"))]);
+    request.destination = Destination::Proposal {
+        proposal_id: "review".into(),
+    };
+    let prepared = f.reopen(true).prepare(&request, claim).unwrap();
+    let agent = f.reopen(true);
+    assert_eq!(agent.prepare(&request, claim).unwrap(), prepared);
+    request.changes[0].text = Some("raw".into());
+    assert!(matches!(
+        agent.retained_submission(&request, claim).unwrap(),
+        Some(knowledge_history::RetainedSubmission::Legacy(text)) if text == "stamped"
+    ));
+    assert_eq!(
+        agent.prepare(&request, claim),
+        Err(Error::OperationMismatch)
+    );
+    assert!(agent.proposals(None, 10, claim).unwrap().entries.is_empty());
+}

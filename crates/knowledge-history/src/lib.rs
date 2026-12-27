@@ -143,6 +143,14 @@ pub struct Request {
     /// Multi-file delta, sorted internally; duplicate paths refuse.
     pub changes: Vec<Change>,
 }
+/// Operation-private text for a proposal retry, never public immutable-version authority.
+pub enum RetainedSubmission {
+    /// Both the submitted bytes and final text match the same operation.
+    Exact(String),
+    /// Only the final text was bound. Reproduce it from the submission before reuse.
+    Legacy(String),
+}
+
 /// Exact service-confirmed proposal tuple; creation of this struct is not human authorization.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Confirmation {
@@ -757,6 +765,36 @@ impl History {
         for id in observation_ids {
             validate_id(id)?;
         }
+        let request = self.normalized_request(request, call)?;
+        let target = self.target(&request.destination)?;
+        let fingerprint = if observation_ids.is_empty() {
+            digest(&serde_json::to_vec(&request).map_err(|_| Error::Invalid)?)
+        } else {
+            digest(&serde_json::to_vec(&(&request, observation_ids)).map_err(|_| Error::Invalid)?)
+        };
+        if let Some(intent) = self.existing(&request.operation_id, &fingerprint)? {
+            return self.finish_prepare(intent, call);
+        }
+        let scratch = self.scratch(call)?;
+        let (tree, paths) = self.change_tree(&request, scratch.path(), call)?;
+        let mut intent = self.intent(
+            &request.operation_id,
+            fingerprint,
+            request.base.clone(),
+            target,
+            request.base.iter().cloned().collect(),
+            tree,
+            paths,
+        )?;
+        intent.observation_ids = observation_ids.to_vec();
+        self.retain_tree(&intent, scratch.path(), call)?;
+        persist(&self.intent_path(&request.operation_id), &intent)?;
+        self.finish_prepare(intent, call)
+    }
+
+    /// Charge and validate the original delta before hashing or constructing Git objects.
+    /// Reject duplicate paths and return the same canonical order used by existing receipts.
+    fn normalized_request(&self, request: &Request, call: &Call) -> Result<Request, Error> {
         let mut total = 0usize;
         for change in &request.changes {
             self.validate_path(&change.path)?;
@@ -778,40 +816,29 @@ impl History {
         {
             return Err(Error::Invalid);
         }
-        let target = self.target(&request.destination)?;
-        let fingerprint = if observation_ids.is_empty() {
-            digest(&serde_json::to_vec(&request).map_err(|_| Error::Invalid)?)
-        } else {
-            digest(&serde_json::to_vec(&(&request, observation_ids)).map_err(|_| Error::Invalid)?)
-        };
-        if let Some(intent) = self.existing(&request.operation_id, &fingerprint)? {
-            return self.finish_prepare(intent, call);
-        }
-        let scratch = self.scratch(call)?;
-        let index = scratch.path().join("index");
-        self.base_tree(request.base.as_ref(), scratch.path(), call)?;
+        Ok(request)
+    }
+
+    /// Build a checked text delta in the private index and return its tree and actual affected paths.
+    /// Propagate any Git, path, or capacity refusal before installing operation evidence.
+    fn change_tree(
+        &self,
+        request: &Request,
+        dir: &Path,
+        call: &Call,
+    ) -> Result<(Oid, Vec<String>), Error> {
+        let index = dir.join("index");
+        self.base_tree(request.base.as_ref(), dir, call)?;
         if let Some(base) = &request.base {
-            self.git(
-                &["read-tree", base.as_str()],
-                b"",
-                scratch.path(),
-                Some(&index),
-                call,
-            )?;
+            self.git(&["read-tree", base.as_str()], b"", dir, Some(&index), call)?;
         } else {
-            self.git(
-                &["read-tree", "--empty"],
-                b"",
-                scratch.path(),
-                Some(&index),
-                call,
-            )?;
+            self.git(&["read-tree", "--empty"], b"", dir, Some(&index), call)?;
         }
         let mut update = Vec::new();
         for change in &request.changes {
             let mode = if self.binding.existing.is_some() {
                 match &request.base {
-                    Some(base) => self.editable_base(base, &change.path, scratch.path(), call)?,
+                    Some(base) => self.editable_base(base, &change.path, dir, call)?,
                     None => "100644",
                 }
             } else {
@@ -821,7 +848,7 @@ impl History {
                 let oid = oid_output(self.git(
                     &["hash-object", "-w", "--stdin", "--no-filters"],
                     text.as_bytes(),
-                    scratch.path(),
+                    dir,
                     None,
                     call,
                 )?)?;
@@ -834,26 +861,74 @@ impl History {
         self.git(
             &["update-index", "-z", "--index-info"],
             &update,
-            scratch.path(),
+            dir,
             Some(&index),
             call,
         )?;
-        let tree =
-            oid_output(self.git(&["write-tree"], b"", scratch.path(), Some(&index), call)?)?;
-        let comparison = self.compare_tree(request.base.as_ref(), &tree, scratch.path(), call)?;
-        let mut intent = self.intent(
+        let tree = oid_output(self.git(&["write-tree"], b"", dir, Some(&index), call)?)?;
+        let comparison = self.compare_tree(request.base.as_ref(), &tree, dir, call)?;
+        Ok((tree, comparison.affected_paths))
+    }
+
+    /// Prepare one attributed proposal, binding both the submitted and final text.
+    /// A retry with different submitted bytes refuses even if attribution erased the difference.
+    pub fn prepare_submission(
+        &self,
+        request: &Request,
+        submitted: &str,
+        claim: &Claim,
+    ) -> Result<Prepared, Error> {
+        let call = Call::new(claim)?;
+        if !matches!(request.destination, Destination::Proposal { .. })
+            || request.base.is_none()
+            || request.changes.len() != 1
+            || request.changes[0].text.is_none()
+        {
+            return Err(Error::Invalid);
+        }
+        if submitted.len() > call.limit {
+            return Err(Error::Capacity);
+        }
+        call.account_bytes(submitted.len())?;
+        let _lock = self.lock(&call)?;
+        validate_id(&request.operation_id)?;
+        let request = self.normalized_request(request, &call)?;
+        let target = self.target(&request.destination)?;
+        let path = self.intent_path(&request.operation_id);
+        let scratch = self.scratch(&call)?;
+        let dir = scratch.path();
+        if path.try_exists()? {
+            let intent = self.read_intent(&request.operation_id)?;
+            if intent.fingerprint
+                != submission_fingerprint(&request, submitted, &intent.prepared.tree)?
+                || intent.target != target
+                || intent.parents.iter().ne(request.base.iter())
+            {
+                return Err(Error::OperationMismatch);
+            }
+            match self.inspect_submission(&intent, dir, &call)? {
+                None => self.retain_tree(&intent, dir, &call)?,
+                Some(State::Published(result) | State::Unchanged(result)) => return Ok(result),
+                Some(State::Prepared(_)) => {}
+                Some(State::Conflict(_)) => return Err(Error::Conflict),
+                Some(State::Indeterminate(_)) => return Err(Error::Recovery),
+            }
+            return self.finish_prepare(intent, &call);
+        }
+        let (tree, paths) = self.change_tree(&request, dir, &call)?;
+        let intent = self.intent(
             &request.operation_id,
-            fingerprint,
+            submission_fingerprint(&request, submitted, &tree)?,
             request.base.clone(),
             target,
             request.base.iter().cloned().collect(),
             tree,
-            comparison.affected_paths,
+            paths,
         )?;
-        intent.observation_ids = observation_ids.to_vec();
-        self.retain_tree(&intent, scratch.path(), call)?;
-        persist(&self.intent_path(&request.operation_id), &intent)?;
-        self.finish_prepare(intent, call)
+        // A fresh stamp cannot reconstruct a tree stranded before intent persistence.
+        persist(&path, &intent)?;
+        self.retain_tree(&intent, dir, &call)?;
+        self.finish_prepare(intent, &call)
     }
 
     /// Prepare an exact owner-confirmed two-parent integration; storage must install its tree safely.
@@ -953,14 +1028,36 @@ impl History {
     /// This is Git-only: callers retain independent file/journal recovery and never infer saved_local.
     pub fn publish(&self, operation_id: &str, claim: &Claim) -> Result<State, Error> {
         let call = Call::new(claim)?;
-        self.publish_call(operation_id, &call)
+        self.publish_call(operation_id, None, &call)
+    }
+
+    /// Publish a submitted proposal only while its original accepted base is still current.
+    /// A completed operation retains its original outcome even after later accepted changes.
+    pub fn publish_submission(
+        &self,
+        operation_id: &str,
+        base: &Oid,
+        claim: &Claim,
+    ) -> Result<State, Error> {
+        let call = Call::new(claim)?;
+        self.publish_call(operation_id, Some(base), &call)
     }
 
     /// Publish under one original guarded claim, without resetting cancellation or resource ceilings.
-    fn publish_call(&self, operation_id: &str, call: &Call) -> Result<State, Error> {
+    fn publish_call(
+        &self,
+        operation_id: &str,
+        base: Option<&Oid>,
+        call: &Call,
+    ) -> Result<State, Error> {
         validate_id(operation_id)?;
         let _lock = self.lock(call)?;
         let intent = self.read_intent(operation_id)?;
+        if let Some(base) = base
+            && (intent.target == ACCEPTED || intent.parents.as_slice() != [base.clone()])
+        {
+            return Err(Error::OperationMismatch);
+        }
         let state = self.inspect_intent(&intent, call)?;
         if !matches!(state, State::Prepared(_)) {
             return Ok(state);
@@ -972,6 +1069,9 @@ impl History {
             .as_ref()
             .map_or_else(|| "0".repeat(40), |o| o.0.clone());
         let mut input = String::from("start\n");
+        if let Some(base) = base {
+            input.push_str(&format!("verify {ACCEPTED} {}\n", base.as_str()));
+        }
         if let Some(proposal) = &intent.proposal {
             input.push_str(&format!(
                 "verify {} {}\n",
@@ -1028,6 +1128,94 @@ impl History {
         let call = Call::new(claim)?;
         let _lock = self.lock_with(&call, FileExt::try_lock_shared)?;
         self.inspect_intent(&self.read_intent(operation_id)?, &call)
+    }
+
+    /// Prove the operation before reading or resuming it. Only a stop before all ref effects
+    /// can explain an unpinned tree. Return no state for that case and refuse contradictory refs.
+    fn inspect_submission(
+        &self,
+        intent: &Intent,
+        dir: &Path,
+        call: &Call,
+    ) -> Result<Option<State>, Error> {
+        let id = &intent.prepared.operation_id;
+        if self
+            .reference(&format!("refs/omni/trees/{id}"), dir, call)?
+            .is_some()
+        {
+            return self.inspect_intent(intent, call).map(Some);
+        }
+        for name in [
+            format!("refs/omni/prepared/{id}"),
+            format!("refs/omni/operations/{id}"),
+            intent.target.clone(),
+        ] {
+            if self.reference(&name, dir, call)?.is_some() {
+                return Err(Error::Recovery);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Resolve a single submitted proposal through its private recipe, including before tree pinning.
+    /// Returns no text for a new operation. Reject a different context, request or retained tree.
+    /// Legacy receipts bound only the final text, so callers must reapply their original attribution.
+    pub fn retained_submission(
+        &self,
+        request: &Request,
+        claim: &Claim,
+    ) -> Result<Option<RetainedSubmission>, Error> {
+        let call = Call::new(claim)?;
+        let _lock = self.lock_with(&call, FileExt::try_lock_shared)?;
+        validate_id(&request.operation_id)?;
+        let [change] = request.changes.as_slice() else {
+            return Err(Error::Invalid);
+        };
+        self.validate_path(&change.path)?;
+        let original = change.text.as_deref().ok_or(Error::Invalid)?;
+        if original.len() > call.limit {
+            return Err(Error::Capacity);
+        }
+        call.account_bytes(original.len())?;
+        if !self.intent_path(&request.operation_id).try_exists()? {
+            return Ok(None);
+        }
+        let intent = self.read_intent(&request.operation_id)?;
+        if !matches!(request.destination, Destination::Proposal { .. })
+            || intent.target != self.target(&request.destination)?
+            || intent.parents.as_slice() != [request.base.clone().ok_or(Error::Invalid)?]
+            || (!intent.prepared.unchanged
+                && intent.prepared.affected_paths != [change.path.as_str()])
+        {
+            return Err(Error::OperationMismatch);
+        }
+        let scratch = self.scratch(&call)?;
+        let dir = scratch.path();
+        match self.inspect_submission(&intent, dir, &call)? {
+            Some(State::Conflict(_)) => return Err(Error::Conflict),
+            Some(State::Indeterminate(_)) => return Err(Error::Recovery),
+            _ => {}
+        }
+        let tree = &intent.prepared.tree;
+        if self
+            .selected_mode(tree, &change.path, dir, &call)?
+            .is_none()
+        {
+            return Err(Error::Recovery);
+        }
+        let spec = format!("{}:{}", tree.as_str(), change.path);
+        let bytes = self.git(&["cat-file", "blob", &spec], b"", dir, None, &call)?;
+        let text = String::from_utf8(bytes).map_err(|_| Error::Recovery)?;
+        let mut stamped = request.clone();
+        stamped.changes[0].text = Some(text.clone());
+        if intent.fingerprint == submission_fingerprint(&stamped, original, tree)? {
+            return Ok(Some(RetainedSubmission::Exact(text)));
+        }
+        if intent.fingerprint == digest(&serde_json::to_vec(&stamped).map_err(|_| Error::Invalid)?)
+        {
+            return Ok(Some(RetainedSubmission::Legacy(text)));
+        }
+        Err(Error::OperationMismatch)
     }
 
     /// Compare complete bounded immutable versions; overflow refuses confirmation, never truncates.
@@ -1826,6 +2014,19 @@ impl History {
             &serde_json::to_vec(&self.owner).map_err(|_| Error::Invalid)?,
         ))
     }
+}
+
+/// Bind a transformed request and the original bytes in the existing intent digest slot.
+fn submission_fingerprint(request: &Request, original: &str, tree: &Oid) -> Result<String, Error> {
+    let input = (
+        "submitted-proposal",
+        digest(original.as_bytes()),
+        request,
+        tree,
+    );
+    Ok(digest(
+        &serde_json::to_vec(&input).map_err(|_| Error::Invalid)?,
+    ))
 }
 
 /// Hash the exact History tuple in its existing durable fingerprint encoding.

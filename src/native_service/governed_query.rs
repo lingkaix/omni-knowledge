@@ -500,8 +500,10 @@ struct RefreshSelection<'a> {
 
 /// Refresh the governed corpus after current access, validation and conflict holds are known.
 /// Search, rule push and maintenance use this same accepted-snapshot projection.
+#[allow(clippy::too_many_arguments)]
 fn refresh_pages(
     snapshot: &AcceptedSnapshot<'_, LocalHistoryPolicy>,
+    convention: okf::Convention,
     permit: &Permit,
     library: &wire::Id,
     scope: &Scope<'_>,
@@ -529,7 +531,8 @@ fn refresh_pages(
             view.paths.insert(path);
         }
     }
-    let mut holds = snapshot.hidden_conflict_targets(
+    let mut holds = snapshot.hidden_conflict_targets_with_convention(
+        convention,
         &view.paths,
         spend.remaining(scope),
         |objects, bytes| {
@@ -550,12 +553,17 @@ fn refresh_pages(
         let Some(relative) = path.strip_prefix(&prefix) else {
             continue;
         };
-        let Some(mut facts) =
-            okf::inspect_published_page(id, relative, &content, schema.as_deref(), |target| {
-                view.paths.contains(&format!("{prefix}{target}"))
-            })
-        else {
-            subjects.extend(okf::observation_conflict_subjects(relative, &content));
+        let Some(mut facts) = okf::inspect_published_page_with_convention(
+            convention,
+            id,
+            relative,
+            &content,
+            schema.as_deref(),
+            |target| view.paths.contains(&format!("{prefix}{target}")),
+        ) else {
+            subjects.extend(okf::observation_conflict_subjects_with_convention(
+                convention, relative, &content,
+            ));
             continue;
         };
         subjects.append(&mut facts.conflict_subjects);
@@ -624,7 +632,13 @@ fn refresh_pages(
         }
     }
     view.reference_paths = resolver.reference_paths;
-    for (index, (_, row)) in view.pages.iter_mut().enumerate() {
+    let page_index: BTreeMap<String, usize> = view
+        .pages
+        .iter()
+        .enumerate()
+        .map(|(index, (path, _))| (path.clone(), index))
+        .collect();
+    for (index, (path, row)) in view.pages.iter_mut().enumerate() {
         let facts = &mut row.facts;
         if facts.is_rule && facts.eligible(now, false) {
             for subject in std::mem::take(&mut facts.applies_to) {
@@ -636,6 +650,29 @@ fn refresh_pages(
                 .entry(okf::page_id_path(text_root, target))
                 .or_default()
                 .insert(index);
+        }
+        if let Some(successor) = &facts.superseded_by {
+            let resolved = if successor.starts_with("openkit:") {
+                okf::page_reference_in_root(successor, &workspace, text_root)
+                    .filter(|target| {
+                        conforming
+                            .get(&target.path)
+                            .is_some_and(|digest| target.matches_digest(digest.as_str()))
+                    })
+                    .map(|target| target.path)
+            } else {
+                path.strip_prefix(&prefix)
+                    .and_then(|relative| okf::resolve_bundle_page_path(relative, successor))
+                    .map(|target| format!("{prefix}{target}"))
+            };
+            if let Some(target_path) = resolved
+                && let Some(&successor_index) = page_index.get(&target_path)
+            {
+                view.superseded_by
+                    .entry(path.clone())
+                    .or_default()
+                    .insert(successor_index);
+            }
         }
         let markdown = std::mem::take(&mut facts.local_links)
             .into_iter()
@@ -670,6 +707,7 @@ fn project(
     let now = time::OffsetDateTime::now_utc();
     let view = refresh_pages(
         &snapshot,
+        history.convention(),
         permit,
         library,
         &scope,
@@ -777,6 +815,7 @@ fn project(
 /// Return the accepted body of an existing editable page using the shared current eligibility gate.
 pub(crate) fn editable_body(
     snapshot: &AcceptedSnapshot<'_, LocalHistoryPolicy>,
+    convention: okf::Convention,
     permit: &Permit,
     library: &wire::Id,
     scope: &Scope<'_>,
@@ -785,6 +824,7 @@ pub(crate) fn editable_body(
     let mut spend = InputSpend::default();
     let view = refresh_pages(
         snapshot,
+        convention,
         permit,
         library,
         scope,
@@ -886,6 +926,7 @@ pub(crate) fn accepted_history(
     let mut spend = InputSpend::default();
     let view = refresh_pages(
         &snapshot,
+        history.convention(),
         permit,
         library,
         &scope,
@@ -1185,6 +1226,7 @@ pub(crate) fn write_notebook(
         };
         let current_view = refresh_pages(
             &current,
+            history.convention(),
             permit,
             library,
             &scope,
@@ -1227,6 +1269,7 @@ pub(crate) fn write_notebook(
                         .collect();
                     let pinned_view = refresh_pages(
                         &pinned,
+                        history.convention(),
                         permit,
                         library,
                         &scope,

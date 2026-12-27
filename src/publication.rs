@@ -14,7 +14,7 @@ use knowledge_core::{
 };
 use knowledge_history::{
     Change, Comparison, Confirmation, Destination, ExistingRepository, GitPlacement, History, Mode,
-    Oid, OwnerContext, Request, State,
+    Oid, OwnerContext, Request, RetainedSubmission, State,
 };
 use knowledge_storage::{
     AcceptedSnapshot, Error, Phase, Scope, Store, WriteContext, WritePolicy, okf,
@@ -41,6 +41,7 @@ pub struct LocalHistoryPolicy {
     root: File,
     marker: ContentDigest,
     context: WriteContext,
+    convention: okf::Convention,
 }
 
 impl WritePolicy for LocalHistoryPolicy {
@@ -63,6 +64,8 @@ pub struct LocalHistory {
     store: Store<LocalHistoryPolicy>,
     /// Exact text root from the manifest bound to both owners at open.
     text_root: String,
+    /// Exact OKF convention selected by the admitted manifest at open.
+    convention: okf::Convention,
 }
 
 /// Accepted commit metadata safe for a local reader shell. Human author and committer
@@ -142,6 +145,11 @@ impl LocalHistory {
         Ok(self.store.check_path(path, scope)?)
     }
 
+    /// Return the OKF convention bound to this library's admitted manifest.
+    pub(crate) fn convention(&self) -> okf::Convention {
+        self.convention
+    }
+
     /// Open the configured local history for a selected version-2 library.
     /// Returns None when there is no configured history for the selected library.
     pub fn open(kb: &KnowledgeBase, claim: &Claim) -> Result<Option<Self>> {
@@ -189,6 +197,7 @@ impl LocalHistory {
             bail!("local History repository is not bound; run omni history-bind");
         }
         let text_root = policy.context.text_root.clone();
+        let convention = policy.convention;
         let history = History::open_configured(repo, &kb.root, &text_root, agent, claim)?;
         let root = policy.root.try_clone()?;
         let library = policy.context.library_id.clone();
@@ -197,6 +206,7 @@ impl LocalHistory {
             history,
             store,
             text_root,
+            convention,
         })
     }
 
@@ -269,10 +279,80 @@ impl LocalHistory {
                 base: &draft.base,
                 path: draft.path,
                 text,
+                agent: Some(draft.agent),
                 check: okf::Check::Authoring,
             },
             scope,
         )
+    }
+
+    /// Apply trusted OKF 0.3 authorship stamping, unchanged/restored provenance retention, and
+    /// non-human `human:` verification guards before preparing the proposal diff.
+    /// OKF 0.2 libraries, scope schemas, and reserved navigation/log files pass through untouched.
+    #[allow(clippy::too_many_arguments)]
+    fn attribute_candidate(
+        &self,
+        path: &str,
+        text: String,
+        base: &Oid,
+        actor: &okf::Actor,
+        review_state: okf::ReviewState,
+        timestamp: Option<time::OffsetDateTime>,
+        scope: &Scope<'_>,
+    ) -> Result<String> {
+        if self.convention == okf::Convention::V0_2 || path == okf::SCHEMA_PATH {
+            return Ok(text);
+        }
+        let Some(relative) = path
+            .strip_prefix(self.text_root.as_str())
+            .and_then(|rest| rest.strip_prefix('/'))
+            .filter(|rest| okf::is_page_path(rest))
+        else {
+            return Ok(text);
+        };
+        if matches!(relative.rsplit('/').next(), Some("index.md" | "log.md")) {
+            return Ok(text);
+        }
+        actor.generated_by().map_err(|error| {
+            anyhow::Error::from(Error::Invalid)
+                .context(format!("candidate failed OKF attribution checks: {error}"))
+        })?;
+        let previous = self.history.read_optional_text_bounded(
+            base,
+            path,
+            CANDIDATE_LIMIT as u64,
+            scope.claim,
+        )?;
+        if previous.as_deref() == Some(text.as_str()) {
+            return Ok(text);
+        }
+        if self.history.contains_accepted_ancestor_bytes(
+            base,
+            path,
+            text.as_bytes(),
+            scope.claim,
+        )? {
+            okf::assert_no_agent_human_verified_change(previous.as_deref(), &text, actor).map_err(
+                |error| {
+                    anyhow::Error::from(Error::Invalid)
+                        .context(format!("candidate failed OKF attribution checks: {error}"))
+                },
+            )?;
+            return Ok(text);
+        }
+        okf::attribute_page(
+            self.convention,
+            relative,
+            &text,
+            actor,
+            review_state,
+            previous.as_deref(),
+            timestamp.unwrap_or_else(time::OffsetDateTime::now_utc),
+        )
+        .map_err(|error| {
+            anyhow::Error::from(Error::Invalid)
+                .context(format!("candidate failed OKF attribution checks: {error}"))
+        })
     }
 
     /// Publish an isolated proposal under the caller's exact selected base and draft bytes.
@@ -285,23 +365,76 @@ impl LocalHistory {
         if self.history.head(scope.claim)?.as_ref() != Some(draft.base) {
             return Err(Error::Conflict.into());
         }
-        self.validate_draft(draft.path, &draft.text, draft.base, scope, draft.check)?;
-        let prepared = self.history.prepare(
-            &Request {
-                operation_id: draft.operation.to_owned(),
-                base: Some(draft.base.clone()),
-                destination: Destination::Proposal {
-                    proposal_id: draft.proposal.to_owned(),
-                },
-                changes: vec![Change {
-                    path: draft.path.to_owned(),
-                    text: Some(draft.text),
-                }],
+        let mut request = Request {
+            operation_id: draft.operation.to_owned(),
+            base: Some(draft.base.clone()),
+            destination: Destination::Proposal {
+                proposal_id: draft.proposal.to_owned(),
             },
-            scope.claim,
-        )?;
+            changes: vec![Change {
+                path: draft.path.to_owned(),
+                text: Some(draft.text),
+            }],
+        };
+        let mut submitted = None;
+        if let Some(agent) = draft.agent
+            && self.convention == okf::Convention::V0_3
+            && draft.path != okf::SCHEMA_PATH
+        {
+            let retained = self.history.retained_submission(&request, scope.claim)?;
+            let original = request.changes[0].text.take().ok_or(Error::Invalid)?;
+            let actor = okf::Actor::NonHuman(agent.to_owned());
+            let attribute = |timestamp| {
+                self.attribute_candidate(
+                    draft.path,
+                    original.clone(),
+                    draft.base,
+                    &actor,
+                    okf::ReviewState::Accepted,
+                    timestamp,
+                    scope,
+                )
+            };
+            let text = match retained {
+                Some(RetainedSubmission::Legacy(text)) => {
+                    // Earlier receipts bound only the final request. Reproduce it with its own clock.
+                    if attribute(okf::extract_generated_at(&text))? != text {
+                        return Err(knowledge_history::Error::OperationMismatch.into());
+                    }
+                    text
+                }
+                Some(RetainedSubmission::Exact(text)) => {
+                    submitted = Some(original);
+                    text
+                }
+                None => {
+                    let text = attribute(None)?;
+                    submitted = Some(original);
+                    text
+                }
+            };
+            request.changes[0].text = Some(text);
+        }
+        let text = request.changes[0].text.as_deref().ok_or(Error::Invalid)?;
+        ensure!(
+            text.len() <= CANDIDATE_LIMIT,
+            "candidate exceeds the local History limit"
+        );
+        self.validate_draft(draft.path, text, draft.base, scope, draft.check)?;
+        let prepared = match submitted.as_deref() {
+            Some(original) => self
+                .history
+                .prepare_submission(&request, original, scope.claim)?,
+            None => self.history.prepare(&request, scope.claim)?,
+        };
         self.store.check_path(draft.path, scope)?;
-        match self.history.publish(draft.operation, scope.claim)? {
+        let state = if submitted.is_some() {
+            self.history
+                .publish_submission(draft.operation, draft.base, scope.claim)?
+        } else {
+            self.history.publish(draft.operation, scope.claim)?
+        };
+        match state {
             State::Published(published) | State::Unchanged(published) if published == prepared => {
                 Ok(published)
             }
@@ -321,7 +454,7 @@ impl LocalHistory {
     ) -> Result<()> {
         let library = Uuid::parse_str(scope.key.library)?;
         let report = if path == okf::SCHEMA_PATH {
-            okf::validate_scope_schema(library, text)
+            okf::validate_scope_schema_with_convention(self.convention, library, text)
         } else {
             let page = path
                 .strip_prefix(self.text_root.as_str())
@@ -334,15 +467,23 @@ impl LocalHistory {
             if schema.is_some() {
                 self.store.check_path(okf::SCHEMA_PATH, scope)?;
             }
-            okf::validate(library, page, text, schema.as_deref(), check, |target| {
-                let target = format!("{}/{target}", self.text_root);
-                self.store.check_path(&target, scope).is_ok()
-                    && (target == path
-                        || self
-                            .history
-                            .read_optional_text(base, &target, scope.claim)
-                            .is_ok_and(|body| body.is_some()))
-            })
+            okf::validate_with_convention(
+                self.convention,
+                library,
+                page,
+                text,
+                schema.as_deref(),
+                check,
+                |target| {
+                    let target = format!("{}/{target}", self.text_root);
+                    self.store.check_path(&target, scope).is_ok()
+                        && (target == path
+                            || self
+                                .history
+                                .read_optional_text(base, &target, scope.claim)
+                                .is_ok_and(|body| body.is_some()))
+                },
+            )
         };
         if report.conformance == okf::Conformance::Invalid {
             Err::<(), Error>(Error::Invalid).with_context(|| {
@@ -422,6 +563,8 @@ struct TextDraft<'a> {
     base: &'a Oid,
     path: &'a str,
     text: String,
+    /// Trusted proposal actor. Curator edits already carry their final attribution.
+    agent: Option<&'a str>,
     check: okf::Check,
 }
 
@@ -842,6 +985,8 @@ fn select_policy(kb: &KnowledgeBase) -> Result<LocalHistoryPolicy> {
                 && kb.config.library_id.as_deref() == Some(&metadata.library_id)
         })
         .context("selected library marker changed")?;
+    let convention = crate::storage::manifest_convention(&document)
+        .context("unsupported library convention_version")?;
     let text_root = match metadata.text_root {
         TextRoot::Pages => "pages",
         TextRoot::Wiki => "wiki",
@@ -863,6 +1008,7 @@ fn select_policy(kb: &KnowledgeBase) -> Result<LocalHistoryPolicy> {
         root,
         marker,
         context,
+        convention,
     })
 }
 

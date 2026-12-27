@@ -117,6 +117,19 @@ Original-process writer Drop explicitly unlocks only after known completion; an 
 
 ## Ordering And Recovery
 
+For a changed page, `contains_accepted_ancestor_bytes` requires the current accepted tip and a literal path.
+It checks the unstored blob ID first, then asks Git for the latest first-parent transition involving an existing blob and verifies the prior file bytes.
+An intact local store makes a clean object miss conclusive.
+A hit can require a walk to the root, but the query returns at most one commit ID.
+A proposal, another path or an unrelated object cannot prove restoration.
+
+For a single attributed proposal, `retained_submission` resolves the original request against its private intent.
+`prepare_submission` binds the original input, final request and tree in the existing fingerprint field.
+It persists the recipe before pinning the tree so an interrupted pin can resume with the same stamp.
+An older receipt binds only final bytes and requires the original attribution check.
+`publish_submission` verifies the accepted base inside the proposal and operation ref transaction.
+Public version reads still require accepted or proposal reachability.
+
 Prepare retains immutable intent before commit construction and pins the candidate under `refs/omni/prepared/<operation_id>` before returning.
 The same normalized operation and authoritative context return the same candidate after reopen; changed arguments refuse.
 A successful text operation has one commit object, even if a process stops before recording publication.

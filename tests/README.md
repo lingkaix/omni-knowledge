@@ -10,6 +10,7 @@ Tests exercise public library behavior and the real CLI/protocol boundary.
 - `extraction.rs` covers native PDF and Office text, inert previews, EPUB ordering, contained export, numbered source/derived lines, stale evidence, and explicit size limits.
 - `embedding.rs` covers loopback provider identities, requests, vector validation, timeouts, real ffmpeg boundaries, and local ASR integration.
 - `mcp.rs` exercises the actual stdio binary and prevents malformed metadata input from changing tags.
+- `okf_history_cli.rs` exercises exact OKF 0.3 restores and fresh edits after 4,100 changes, then verifies interruption and duplicate delivery with a competing proposal lock.
 - `publication_cli.rs` exercises local History binding, proposal validation and inspection, interactive curator approval, Git and journal proof, retry and stale refusal, and receipt-bound snapshot reads.
 - `local_rg.rs` checks native ripgrep output, front-matter ignores and match counts, multiple roots, and path and option refusals.
 The interactive test uses Python 3's standard-library PTY support to supply a real controlling terminal on Unix.

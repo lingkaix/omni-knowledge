@@ -274,6 +274,7 @@ impl View {
         let mut hidden = BTreeSet::new();
         let mut directories = BTreeMap::new();
         let mut schemas = BTreeMap::new();
+        let mut conventions = BTreeMap::new();
         let now = OffsetDateTime::now_utc();
         'candidate: for path in candidates {
             let Some((root, kb)) = self
@@ -310,11 +311,24 @@ impl View {
             let Ok(page_path) = relative.strip_prefix(tree) else {
                 continue;
             };
+            let convention = match conventions.entry(root) {
+                std::collections::btree_map::Entry::Occupied(slot) => *slot.get(),
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    let (config, convention) = crate::storage::read_config_with_convention(root)?;
+                    ensure!(
+                        config.version == kb.config.version
+                            && config.library_id == kb.config.library_id
+                            && config.text_root == kb.config.text_root,
+                        "library manifest identity or layout changed after opening handle"
+                    );
+                    *slot.insert(convention)
+                }
+            };
             let schema = match schemas.entry(root) {
                 std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
                 std::collections::btree_map::Entry::Vacant(slot) => slot.insert(scope_schema(kb)?),
             };
-            if !page_current(kb, tree, page_path, schema.as_deref(), now)? {
+            if !page_current(kb, convention, tree, page_path, schema.as_deref(), now)? {
                 hidden.insert(path);
             }
         }
@@ -347,6 +361,7 @@ fn scope_schema(kb: &KnowledgeBase) -> Result<Option<String>> {
 /// Inspect one bounded original page and check links within the same original namespace.
 fn page_current(
     kb: &KnowledgeBase,
+    convention: okf::Convention,
     tree: &str,
     path: &Path,
     schema: Option<&str>,
@@ -367,7 +382,8 @@ fn page_current(
         .as_deref()
         .map(uuid::Uuid::parse_str)
         .transpose()?;
-    Ok(okf::local_rg_page_current(
+    Ok(okf::local_rg_page_current_with_convention(
+        convention,
         id.unwrap_or_default(),
         path,
         &content,

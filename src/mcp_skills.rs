@@ -139,9 +139,10 @@ impl Selected<'_> {
         Ok(content)
     }
 
-    /// Collects the opted-in BWM tree and pins its scope schema through delivery.
+    /// Collects the opted-in BWM tree and pins its manifest and scope schema through delivery.
     fn bwm(&self) -> Result<Skill, ErrorCode> {
         let mut pins = Pins(Vec::new());
+        let convention = self.convention(&mut pins)?;
         let schema_dir = self.open(&self.root, "schema", "schema")?;
         pins.hold(&schema_dir, Some((&self.root, "schema")))?;
         let schema = self.open(
@@ -151,7 +152,9 @@ impl Selected<'_> {
         )?;
         pins.hold(&schema, Some((&schema_dir, "scope-schema.yaml")))?;
         let bytes = self.bytes(&schema, knowledge_storage::okf::MAX_YAML_BYTES)?;
-        if !std::str::from_utf8(&bytes).is_ok_and(knowledge_storage::okf::schema_allows_bwm) {
+        if !std::str::from_utf8(&bytes).is_ok_and(|text| {
+            knowledge_storage::okf::schema_allows_bwm_with_convention(convention, text)
+        }) {
             return Err(ErrorCode::NotFound);
         }
         let skills = self.open(&self.root, "skills", "skills")?;
@@ -172,6 +175,26 @@ impl Selected<'_> {
         }
         self.permit.retain_check(Arc::new(move || pins.current()))?;
         Ok(Skill { id: "bwm", entries })
+    }
+
+    /// Reads and pins the held library manifest to determine its admitted OKF convention.
+    fn convention(&self, pins: &mut Pins) -> Result<knowledge_storage::okf::Convention, ErrorCode> {
+        const MARKER: &str = "omni-knowledge.json";
+        let marker = open_child(&self.root, MARKER).map_err(|_| ErrorCode::NotFound)?;
+        let metadata = marker.metadata().map_err(|_| ErrorCode::Changed)?;
+        if metadata.dev() != self.root.metadata().map_err(|_| ErrorCode::Changed)?.dev() {
+            return Err(ErrorCode::NotExposed);
+        }
+        pins.hold(&marker, Some((&self.root, MARKER)))?;
+        let bytes = self.bytes(&marker, omni_service::MAX_CONTROL_FRAME_BYTES)?;
+        let document = knowledge_core::manifest::ManifestDocument::decode(
+            &bytes,
+            knowledge_core::manifest::ManifestLimits {
+                max_bytes: omni_service::MAX_CONTROL_FRAME_BYTES,
+            },
+        )
+        .map_err(|_| ErrorCode::Unsupported)?;
+        crate::storage::manifest_convention(&document).ok_or(ErrorCode::Unsupported)
     }
 
     /// Collects a bounded tree using no-follow child opens and checks each relative path.

@@ -241,9 +241,11 @@ impl History {
         // The producer may have changed while Git was signing/preparing. Re-read actual qualified versions before ref publication.
         self.read_external(sources, backend, call)?;
         self.check_external_backend(backend, call)?;
-        Ok(ExternalBatchState::History(
-            self.publish_call(operation_id, call)?,
-        ))
+        Ok(ExternalBatchState::History(self.publish_call(
+            operation_id,
+            None,
+            call,
+        )?))
     }
 
     /// Read real before/after stable versions through their actual backend and current policy.

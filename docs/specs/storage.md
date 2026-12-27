@@ -132,6 +132,14 @@ A `deprecated` page with a nonempty `superseded_by` projects to `superseded`; wi
 `generated` requires a nonempty `by` actor and an OKF 0.3 timestamp `at` (RFC 3339 date-time with explicit offset, or date-only `YYYY-MM-DD` interpreted as `00:00:00Z`).
 Optional `verified` (single mapping or list of mappings), `stale_after`, `usage_window`, and `sources[].last_modified` use the same OKF 0.3 timestamp rules; an unparsable `stale_after` is never treated as fresh.
 Advisory trust tiers derive only from current `verified` events (`verified.at >= generated.at`), with `human:` giving `human-reviewed` and other actors giving `machine-confirmed`; older verification events remain as history.
+During OKF 0.3 publication, the trusted publication owner stamps `generated.by`, `generated.at`, and `x-openkit-review-state` on meaningful edits before the proposal diff is presented so the diff shows the exact bytes to be accepted.
+Unchanged content (including edits that differ only in Core-owned `generated.by`, `generated.at`, or `x-openkit-review-state`) and exact restores of accepted historical revisions keep their original `generated` mark.
+Restored marks depend on an intact local Git store and an exact byte match at the same path on the accepted first-parent history.
+A proposed actor string or curator approval alone cannot confer `human:` authorship or `user-authored` state; non-human proposals refuse `human:` actor claims, keep non-human actor schemes non-human, and refuse any added or altered `human:` entry in `verified`.
+A non-human meaningful edit also refuses to proceed when a carried `human:` entry in `verified` would still count as current (`verified.at >= generated.at`), leaving ambiguous edits to the curator while preserving older verification history.
+Only a trusted human curator save can record `human:` authorship, `user-authored` review state, or add or modify a `human:` entry in `verified`.
+`process:omni` is reserved for a future meaning-changing conversion and is refused on ordinary non-human proposals.
+Freshness (`x-openkit-freshness`, `stale_after`) and lifecycle (`status`, `superseded_by`) remain independent facts.
 `sources` accepts a list of mappings or a bare mapping, each declaring a nonempty governed `resource` (`source:ks_…`, `openkit:page/…`, or `http(s)://…`) and optional unique `id` for Markdown `[^id]` footnotes.
 Domain fields in profile v2 use `x-openkit-applies-to`, `x-openkit-basis`, `x-openkit-last-checked-at`, `x-openkit-confidence`, `x-openkit-conflict-status`, and `x-openkit-subject-refs`.
 

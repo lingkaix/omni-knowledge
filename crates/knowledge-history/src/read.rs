@@ -358,6 +358,93 @@ impl History {
         Ok(CommitPage { entries, next })
     }
 
+    /// Test a changed page against the accepted first-parent history at the same literal path.
+    /// The publisher has already compared the current page with `candidate`. A missing object in
+    /// an intact local store proves absence. A present object needs a regular-file witness.
+    /// Refuse a stale base, ambiguous Git output, incomplete lookup or mismatched witness.
+    pub fn contains_accepted_ancestor_bytes(
+        &self,
+        base: &Oid,
+        path: &str,
+        candidate: &[u8],
+        claim: &Claim,
+    ) -> Result<bool, Error> {
+        self.validate_path(path)?;
+        let call = Call::new(claim)?;
+        self.validate()?;
+        let scratch = self.scratch(&call)?;
+        let dir = scratch.path();
+        if self.reference(ACCEPTED, dir, &call)?.as_ref() != Some(base) {
+            return Err(Error::ContextMismatch);
+        }
+        // Git can report a damaged object on stderr alongside an apparently successful miss.
+        let query = |args: &[&str], input: &[u8]| -> Result<Vec<u8>, Error> {
+            self.validate()?;
+            let mut command = git_command(&self.repo, dir, self.runtime.git_program(&call)?);
+            command.args(args);
+            let output = self.runtime.execute(command, input, &call)?;
+            if !output.status.success() || !output.stderr.is_empty() {
+                return Err(Error::Git);
+            }
+            Ok(output.stdout)
+        };
+        let blob = oid_output(query(&["hash-object", "--stdin"], candidate)?)?;
+        let id = blob.as_str();
+        let info = query(&["cat-file", "--batch-check"], format!("{id}\n").as_bytes())?;
+        if info == format!("{id} missing\n").as_bytes() {
+            return Ok(false);
+        }
+        if info != format!("{id} blob {}\n", candidate.len()).as_bytes() {
+            return Err(Error::Recovery);
+        }
+
+        // Since the tip differs, the most recent transition involving this blob removed it.
+        // Ask Git for that one transition, even if the removal was a merge or deletion.
+        let result = query(
+            &[
+                "log",
+                "--format=%H",
+                "--first-parent",
+                "--diff-merges=first-parent",
+                "--no-patch",
+                "--no-renames",
+                "--no-notes",
+                "--no-show-signature",
+                "--no-textconv",
+                "--no-ext-diff",
+                "--root",
+                &format!("--find-object={id}"),
+                "-1",
+                base.as_str(),
+                "--",
+                path,
+            ],
+            b"",
+        )?;
+        if result.is_empty() {
+            return Ok(false);
+        }
+        let transition = oid_output(result)?;
+        let parent = oid_output(query(
+            &[
+                "rev-parse",
+                "--verify",
+                &format!("{}^1", transition.as_str()),
+            ],
+            b"",
+        )?)?;
+        call.account_files(1)?;
+        if self.selected_mode(&parent, path, dir, &call)?.is_none()
+            || query(
+                &["cat-file", "blob", &format!("{}:{path}", parent.as_str())],
+                b"",
+            )? != candidate
+        {
+            return Err(Error::Recovery);
+        }
+        Ok(true)
+    }
+
     /// Read actual metadata only for a commit reachable from admitted accepted/proposal history, never a naked hash grant.
     pub fn version(&self, version: &Oid, claim: &Claim) -> Result<CommitInfo, Error> {
         let call = Call::new(claim)?;

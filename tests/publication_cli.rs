@@ -321,11 +321,18 @@ impl Library {
         line(self.git(&["rev-parse", "--verify", ACCEPTED]))
     }
 
-    /// Draft exact fixture text through the CLI and return its unmodified exit and streams.
-    fn propose(&self, id: &str, path: &str, base: &str, text: &str) -> Output {
+    /// Draft exact fixture text through the CLI with a caller-supplied agent claim.
+    fn propose_as(
+        &self,
+        id: &str,
+        path: &str,
+        base: &str,
+        text: &str,
+        agent: Option<&str>,
+    ) -> Output {
         let input = self.scratch.path().join(id);
         fs::write(&input, text).unwrap();
-        self.cli(&[
+        let mut command = self.cli(&[
             "propose",
             id,
             path,
@@ -333,16 +340,28 @@ impl Library {
             base,
             "--operation-id",
             &format!("draft-{id}"),
-        ])
-        .arg("--file")
-        .arg(input)
-        .output()
-        .unwrap()
+        ]);
+        if let Some(agent) = agent {
+            command.args(["--agent", agent]);
+        }
+        command.arg("--file").arg(input).output().unwrap()
     }
 
-    /// Draft successfully and verify the exact path, accepted base and digest-bound patch.
-    fn draft(&self, id: &str, path: &str, base: &str, text: &str) -> Proposal {
-        let output = self.propose(id, path, base, text);
+    /// Draft exact fixture text through the CLI and return its unmodified exit and streams.
+    fn propose(&self, id: &str, path: &str, base: &str, text: &str) -> Output {
+        self.propose_as(id, path, base, text, None)
+    }
+
+    /// Draft successfully with an optional explicit agent claim and verify the digest-bound patch.
+    fn draft_as(
+        &self,
+        id: &str,
+        path: &str,
+        base: &str,
+        text: &str,
+        agent: Option<&str>,
+    ) -> Proposal {
+        let output = self.propose_as(id, path, base, text, agent);
         assert_success(&output, &["propose", id]);
         let prepared: Value = serde_json::from_slice(&output.stdout).unwrap();
         let diff = self.call(&["proposal-diff", id]);
@@ -361,6 +380,11 @@ impl Library {
             digest,
             patch,
         }
+    }
+
+    /// Draft successfully and verify the exact path, accepted base and digest-bound patch.
+    fn draft(&self, id: &str, path: &str, base: &str, text: &str) -> Proposal {
+        self.draft_as(id, path, base, text, None)
     }
 }
 
@@ -865,4 +889,476 @@ fn propose_uses_manifest_wiki_text_root() {
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
     assert_eq!(library.head(), base);
+}
+
+/// OKF 0.3 shared notebook publication stamps actors before diffing, guards human verification,
+/// enforces exact confirmation tuples, and preserves unchanged and restored provenance.
+#[test]
+fn okf_03_shared_rule_publication_attribution_and_restore() {
+    use knowledge_storage::okf::{self, Convention, TrustTier};
+
+    if let Some(action) = std::env::var_os("OMNI_O2_CURATOR_CHILD") {
+        let home = PathBuf::from(std::env::var_os("OMNI_O2_FIXTURE_HOME").unwrap());
+        let out = PathBuf::from(std::env::var_os("OMNI_O2_RESULT_FILE").unwrap());
+        if action == "inspect-inactive" {
+            let kb = KnowledgeBase::open(&home).unwrap();
+            let mut retired_buf = Vec::new();
+            omni_knowledge::mcp_native::NativeQueryHost::write_notebook_cli(
+                kb.clone(),
+                omni_knowledge::mcp_native::NotebookCommand::Read {
+                    page_id: "retired",
+                    revision: None,
+                    include_inactive: true,
+                },
+                true,
+                &mut retired_buf,
+            )
+            .unwrap();
+            let mut stale_buf = Vec::new();
+            omni_knowledge::mcp_native::NativeQueryHost::write_notebook_cli(
+                kb.clone(),
+                omni_knowledge::mcp_native::NotebookCommand::Read {
+                    page_id: "stale",
+                    revision: None,
+                    include_inactive: true,
+                },
+                true,
+                &mut stale_buf,
+            )
+            .unwrap();
+            let restricted_err = omni_knowledge::mcp_native::NativeQueryHost::write_notebook_cli(
+                kb,
+                omni_knowledge::mcp_native::NotebookCommand::Read {
+                    page_id: "restricted",
+                    revision: None,
+                    include_inactive: true,
+                },
+                true,
+                &mut Vec::new(),
+            )
+            .is_err();
+            let result = json!({
+                "retired": serde_json::from_slice::<Value>(&retired_buf).unwrap(),
+                "stale": serde_json::from_slice::<Value>(&stale_buf).unwrap(),
+                "restricted_hidden": restricted_err,
+            });
+            fs::write(out, serde_json::to_vec(&result).unwrap()).unwrap();
+            return;
+        }
+        let id = std::env::var("OMNI_O2_LIBRARY_ID").unwrap();
+        let expected = std::env::var("OMNI_O2_EXPECTED").unwrap();
+        let body = fs::read_to_string(std::env::var_os("OMNI_O2_BODY_FILE").unwrap()).unwrap();
+        let save = omni_knowledge::publication::CuratorSave::bind(
+            &home,
+            &id,
+            "rules/calibration",
+            &expected,
+            &body,
+        )
+        .unwrap();
+        let outcome = save.publish().unwrap();
+        let result = match outcome {
+            omni_knowledge::publication::CuratorSaveOutcome::Saved {
+                version,
+                content_digest,
+                changed,
+            } => json!({
+                "action": action.to_string_lossy(),
+                "version": version.as_str(),
+                "content_digest": content_digest,
+                "changed": changed,
+            }),
+            other => panic!("unexpected curator outcome: {other:?}"),
+        };
+        fs::write(out, serde_json::to_vec(&result).unwrap()).unwrap();
+        return;
+    }
+
+    let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/okf-shared");
+    let library_id = Uuid::parse_str("018fd2fb-90e5-7000-8000-000000000321").unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let home = scratch.path().join("library");
+    KnowledgeBase::init(&home, "Instrument care").unwrap();
+    let mut marker: Value = serde_json::from_slice(&fs::read(home.join(MARKER)).unwrap()).unwrap();
+    marker["library_id"] = json!(library_id.to_string());
+    marker["convention_version"] = json!("0.3");
+    fs::write(home.join(MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
+    let history = scratch.path().join("history");
+    let cache = scratch.path().join("cache");
+    let repo = history.join(library_id.to_string());
+    for path in [&history, &cache, &repo, &scratch.path().join("tmp")] {
+        DirBuilder::new().mode(0o700).create(path).unwrap();
+    }
+    fs::create_dir_all(home.join("schema")).unwrap();
+    fs::create_dir_all(home.join("pages/rules")).unwrap();
+    let schema_text = fs::read_to_string(fixture_root.join(SCHEMA)).unwrap();
+    fs::write(home.join(SCHEMA), &schema_text).unwrap();
+    for rel in [
+        "pages/index.md",
+        "pages/log.md",
+        "pages/basis.md",
+        "pages/retired.md",
+        "pages/stale.md",
+        "pages/restricted.md",
+        "pages/rules/calibration.md",
+    ] {
+        fs::write(
+            home.join(rel),
+            fs::read_to_string(fixture_root.join(rel)).unwrap(),
+        )
+        .unwrap();
+    }
+    let library = Library {
+        scratch,
+        home,
+        history,
+        cache,
+        repo,
+        id: library_id,
+    };
+    let rule_path = "pages/rules/calibration.md";
+    let original_rule = fs::read_to_string(library.home.join(rule_path)).unwrap();
+    let base = library.bind("pages");
+
+    // Helper invoking `CuratorSave` in a fresh child process with its own native Account.
+    let run_curator = |action: &str, expected: &str, body: &str| -> Value {
+        let body_file = library.scratch.path().join(format!("body-{action}.md"));
+        let result_file = library.scratch.path().join(format!("result-{action}.json"));
+        fs::write(&body_file, body).unwrap();
+        let output = library
+            .command(std::env::current_exe().unwrap())
+            .env("OMNI_O2_CURATOR_CHILD", action)
+            .env("OMNI_O2_FIXTURE_HOME", &library.home)
+            .env("OMNI_O2_LIBRARY_ID", library.id.to_string())
+            .env("OMNI_O2_EXPECTED", expected)
+            .env("OMNI_O2_BODY_FILE", &body_file)
+            .env("OMNI_O2_RESULT_FILE", &result_file)
+            .args([
+                "--exact",
+                "okf_03_shared_rule_publication_attribution_and_restore",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert_success(&output, &["curator-child", action]);
+        serde_json::from_slice(&fs::read(result_file).unwrap()).unwrap()
+    };
+
+    // Non-human --agent claiming `human:` or reserved conversion `process:omni` is refused.
+    for (proposal_id, bad_agent) in [
+        ("spoof-human-arg", "human:alice"),
+        ("reserved-conversion-arg", "process:omni"),
+    ] {
+        let refused = library.propose_as(
+            proposal_id,
+            rule_path,
+            &base,
+            &original_rule.replace("before each batch", "before every shift"),
+            Some(bad_agent),
+        );
+        assert_eq!(refused.status.code(), Some(1), "{bad_agent}: {refused:?}");
+        assert_eq!(library.head(), base);
+    }
+
+    // Non-human proposal adding a `human:` verified entry is refused.
+    let human_verified_spoof = original_rule
+        .replace("before each batch", "before every shift")
+        .replace(
+            "x-openkit-schema-version:",
+            "verified: [{by: \"human:alice\", at: \"2026-12-27T00:00:00Z\"}]\nx-openkit-schema-version:",
+        );
+    let refused_verified = library.propose_as(
+        "spoof-human-verified",
+        rule_path,
+        &base,
+        &human_verified_spoof,
+        Some("km"),
+    );
+    assert_eq!(
+        refused_verified.status.code(),
+        Some(1),
+        "{refused_verified:?}"
+    );
+    assert_eq!(library.head(), base);
+
+    // Wrong workspace scope is refused.
+    let wrong_scope = original_rule.replace(
+        &okf::workspace_id(library.id),
+        &okf::workspace_id(Uuid::nil()),
+    );
+    let refused_scope =
+        library.propose_as("wrong-scope", rule_path, &base, &wrong_scope, Some("km"));
+    assert_eq!(refused_scope.status.code(), Some(1), "{refused_scope:?}");
+
+    // Meaningful agent proposal with spoofed frontmatter `human:` and `user-authored` is stamped
+    // with `agent:km`, current UTC `generated.at`, and `accepted` BEFORE proposal-diff.
+    let spoofed_draft = original_rule
+        .replace("process:omni", "human:spoofed")
+        .replace(
+            "x-openkit-review-state: accepted",
+            "x-openkit-review-state: user-authored",
+        )
+        .replace("before each batch", "before each calibrated batch");
+    let proposal = library.draft_as(
+        "revise-calibration",
+        rule_path,
+        &base,
+        &spoofed_draft,
+        Some("km"),
+    );
+    assert!(proposal.patch.contains("agent:km"), "{}", proposal.patch);
+    assert!(
+        proposal.patch.contains("x-openkit-review-state: accepted"),
+        "{}",
+        proposal.patch
+    );
+    assert!(
+        !proposal.patch.contains("human:spoofed"),
+        "{}",
+        proposal.patch
+    );
+    assert!(
+        !proposal.patch.contains("user-authored"),
+        "{}",
+        proposal.patch
+    );
+    assert!(
+        proposal.patch.contains("before each calibrated batch"),
+        "{}",
+        proposal.patch
+    );
+
+    // Pending proposal leaves accepted head and home unchanged.
+    assert_eq!(library.head(), base);
+    assert_eq!(
+        fs::read_to_string(library.home.join(rule_path)).unwrap(),
+        original_rule
+    );
+
+    // Identical retry of the same operation_id after clock advance reuses the original stamp and
+    // returns the exact same candidate OID and diff digest; changed body or actor still refuses.
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    let retry_ok = library.draft_as(
+        "revise-calibration",
+        rule_path,
+        &base,
+        &spoofed_draft,
+        Some("km"),
+    );
+    assert_eq!(retry_ok.candidate, proposal.candidate);
+    assert_eq!(retry_ok.digest, proposal.digest);
+
+    let retry_changed_body = library.propose_as(
+        "revise-calibration",
+        rule_path,
+        &base,
+        &spoofed_draft.replace("calibrated batch", "altered batch"),
+        Some("km"),
+    );
+    assert_eq!(
+        retry_changed_body.status.code(),
+        Some(1),
+        "{retry_changed_body:?}"
+    );
+    let retry_changed_actor = library.propose_as(
+        "revise-calibration",
+        rule_path,
+        &base,
+        &spoofed_draft,
+        Some("other-agent"),
+    );
+    assert_eq!(
+        retry_changed_actor.status.code(),
+        Some(1),
+        "{retry_changed_actor:?}"
+    );
+
+    // Wrong diff digest is refused before confirmation prompt.
+    let wrong_digest = terminal(
+        &proposal.command(&library, "publish-wrong-digest", &"0".repeat(64)),
+        library.scratch.path(),
+        None,
+    );
+    wrong_digest.conflict_before_prompt();
+
+    // Curator approves the exact proposal tuple.
+    let approved = terminal(
+        &proposal.command(&library, "publish-rev1", &proposal.digest),
+        library.scratch.path(),
+        Some(("publish-rev1", &[&proposal.digest, "agent:km"])),
+    )
+    .success();
+    let rev1 = approved["commit_id"].as_str().unwrap().to_owned();
+    assert_eq!(library.head(), rev1);
+    let published_rev1 = fs::read_to_string(library.home.join(rule_path)).unwrap();
+    assert!(published_rev1.contains("before each calibrated batch"));
+    assert!(published_rev1.contains("lot: 42"));
+    assert!(published_rev1.contains("batch: 7"));
+    let facts_rev1 = okf::inspect_published_page_with_convention(
+        Convention::V0_3,
+        library.id,
+        "rules/calibration.md",
+        &published_rev1,
+        Some(&schema_text),
+        |target| target == "basis.md" || target == "retired.md",
+    )
+    .unwrap();
+    assert_eq!(facts_rev1.generated.as_ref().unwrap().by, "agent:km");
+    assert_eq!(facts_rev1.review_state, "accepted");
+    assert_eq!(facts_rev1.trust_tier, TrustTier::Unverified);
+    assert_eq!(facts_rev1.applies_to, vec!["task:calibrate"]);
+
+    // Stale base proposal against original `base` is refused after rev1 landed.
+    let stale_base = library.propose_as(
+        "stale-base-draft",
+        rule_path,
+        &base,
+        &original_rule.replace("before each batch", "stale edit"),
+        Some("km"),
+    );
+    assert_eq!(stale_base.status.code(), Some(1), "{stale_base:?}");
+
+    // Trusted human save (`CuratorSave`) stamps `human:curator`, `user-authored`, and may add a
+    // current `human:` verification event.
+    let human_at = "2026-12-27T00:00:00Z";
+    let human_edit = published_rev1
+        .replace("before each calibrated batch", "before each verified batch")
+        .replace(
+            "x-openkit-schema-version:",
+            &format!(
+                "verified:\n- by: human:curator\n  at: '{human_at}'\nx-openkit-schema-version:"
+            ),
+        );
+    let saved_human = run_curator("human-edit", &rev1, &human_edit);
+    assert_eq!(saved_human["changed"], true);
+    let rev2 = saved_human["version"].as_str().unwrap().to_owned();
+    assert_eq!(library.head(), rev2);
+    let published_rev2 = fs::read_to_string(library.home.join(rule_path)).unwrap();
+    let facts_rev2 = okf::inspect_published_page_with_convention(
+        Convention::V0_3,
+        library.id,
+        "rules/calibration.md",
+        &published_rev2,
+        Some(&schema_text),
+        |target| target == "basis.md" || target == "retired.md",
+    )
+    .unwrap();
+    assert_eq!(facts_rev2.generated.as_ref().unwrap().by, "human:curator");
+    assert_eq!(facts_rev2.review_state, "user-authored");
+    assert_eq!(facts_rev2.trust_tier, TrustTier::Unverified);
+
+    // Add a verification timestamp >= generated.at via CuratorSave to confirm HumanReviewed,
+    // then confirm a subsequent agent edit drops trust back to Unverified while keeping history.
+    let future_verified = published_rev2
+        .replace(
+            "before each verified batch",
+            "before each human-reviewed batch",
+        )
+        .replace(human_at, "2099-01-01T00:00:00Z");
+    let saved_reviewed = run_curator("human-review", &rev2, &future_verified);
+    let rev3 = saved_reviewed["version"].as_str().unwrap().to_owned();
+    let published_rev3 = fs::read_to_string(library.home.join(rule_path)).unwrap();
+    let facts_rev3 = okf::inspect_published_page_with_convention(
+        Convention::V0_3,
+        library.id,
+        "rules/calibration.md",
+        &published_rev3,
+        Some(&schema_text),
+        |target| target == "basis.md" || target == "retired.md",
+    )
+    .unwrap();
+    assert_eq!(facts_rev3.trust_tier, TrustTier::HumanReviewed);
+
+    // Body-only agent edit from rev3 (carrying a future 2099 human verification) must be refused
+    // before creating a proposal so the rewrite cannot inherit human review.
+    let carried_future_edit = published_rev3.replace(
+        "before each human-reviewed batch",
+        "before each agent-edited batch",
+    );
+    let refused_carried = library.propose_as(
+        "ambiguous-carried-human-trust",
+        rule_path,
+        &rev3,
+        &carried_future_edit,
+        Some("km"),
+    );
+    assert_eq!(
+        refused_carried.status.code(),
+        Some(1),
+        "{refused_carried:?}"
+    );
+
+    // Core-only no-op edit via CuratorSave keeps exact rev3 bytes without a new commit.
+    let noop_edit = published_rev3.replacen("by: human:curator", "by: human:other", 1);
+    let saved_noop = run_curator("noop", &rev3, &noop_edit);
+    assert_eq!(saved_noop["changed"], false);
+    assert_eq!(saved_noop["version"], rev3);
+
+    // Non-human edit using explicit non-human scheme `process:ci` retains earlier `human:`
+    // verified history without inheriting trust (using past verified timestamp).
+    let rev2_base_edit =
+        published_rev2.replace("before each verified batch", "before each ci batch");
+    let saved_rev4 = run_curator("reset-past-verified", &rev3, &rev2_base_edit);
+    let rev4 = saved_rev4["version"].as_str().unwrap().to_owned();
+    let ci_draft = fs::read_to_string(library.home.join(rule_path))
+        .unwrap()
+        .replace("before each ci batch", "before each automated batch");
+    let ci_prop = library.draft_as("ci-edit", rule_path, &rev4, &ci_draft, Some("process:ci"));
+    let ci_approved = terminal(
+        &ci_prop.command(&library, "publish-ci", &ci_prop.digest),
+        library.scratch.path(),
+        Some(("publish-ci", &[&ci_prop.digest, "process:ci"])),
+    )
+    .success();
+    let mut head_rev = ci_approved["commit_id"].as_str().unwrap().to_owned();
+    let published_rev5 = fs::read_to_string(library.home.join(rule_path)).unwrap();
+    let facts_rev5 = okf::inspect_published_page_with_convention(
+        Convention::V0_3,
+        library.id,
+        "rules/calibration.md",
+        &published_rev5,
+        Some(&schema_text),
+        |target| target == "basis.md" || target == "retired.md",
+    )
+    .unwrap();
+    assert_eq!(facts_rev5.generated.as_ref().unwrap().by, "process:ci");
+    assert_eq!(facts_rev5.review_state, "accepted");
+    assert_eq!(facts_rev5.trust_tier, TrustTier::Unverified);
+    assert!(published_rev5.contains("human:curator"));
+
+    // Save 33 additional revisions so restore exceeds any shallow 32-blob cap, then restore the
+    // exact original baseline bytes and prove original `process:omni` attribution survives.
+    for step in 1..=33 {
+        let next_text = published_rev5.replace(
+            "before each automated batch",
+            &format!("before deep revision {step:02}"),
+        );
+        let saved = run_curator(&format!("deep-{step:02}"), &head_rev, &next_text);
+        assert_eq!(saved["changed"], true);
+        head_rev = saved["version"].as_str().unwrap().to_owned();
+    }
+    let restored = run_curator("restore-original-deep", &head_rev, &original_rule);
+    assert_eq!(restored["changed"], true);
+    assert_eq!(
+        fs::read_to_string(library.home.join(rule_path)).unwrap(),
+        original_rule
+    );
+
+    // Authorized inactive notebook inspection preserves distinct OKF 0.3 successor and freshness
+    // facts while keeping restricted pages hidden.
+    let inactive = run_curator("inspect-inactive", "", "");
+    assert_eq!(inactive["retired"]["facts"]["status"], "deprecated");
+    assert_eq!(inactive["retired"]["facts"]["openkit_status"], "superseded");
+    assert_eq!(inactive["retired"]["facts"]["freshness"], "evergreen");
+    assert_eq!(
+        inactive["retired"]["facts"]["superseded_by"],
+        json!(["rules/calibration"])
+    );
+    assert_eq!(inactive["retired"]["facts"]["eligible"], false);
+    assert_eq!(inactive["stale"]["facts"]["status"], "stable");
+    assert_eq!(inactive["stale"]["facts"]["openkit_status"], "active");
+    assert_eq!(inactive["stale"]["facts"]["freshness"], "stale");
+    assert_eq!(inactive["stale"]["facts"]["superseded_by"], json!([]));
+    assert_eq!(inactive["stale"]["facts"]["eligible"], false);
+    assert_eq!(inactive["restricted_hidden"], true);
 }

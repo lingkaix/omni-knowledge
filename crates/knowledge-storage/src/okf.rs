@@ -1,7 +1,12 @@
 //! Read-only conformance checks for Omni's OpenKit OKF 0.2 and OKF 0.3 bundles.
 
+mod attribution;
 mod governed;
 mod references;
+pub use attribution::{
+    Actor, AttributionError, ReviewState, assert_no_agent_human_verified_change, attribute_page,
+    extract_generated_at,
+};
 pub use governed::{
     Generated, LocalSourcePointer, PageReference, PublishedPage, TrustTier, inspect_published_page,
     inspect_published_page_with_convention, local_page_reference, local_page_reference_in_root,
@@ -9,7 +14,7 @@ pub use governed::{
     observation_conflict_subjects, observation_conflict_subjects_with_convention, page_id_path,
     page_reference, page_reference_in_root,
 };
-pub use references::registered_source_reference;
+pub use references::{registered_source_reference, resolve_bundle_page_path};
 mod schema;
 mod yaml;
 

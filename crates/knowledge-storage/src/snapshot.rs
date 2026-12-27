@@ -171,11 +171,30 @@ impl<P: WritePolicy> AcceptedSnapshot<'_, P> {
         self.read(okf::SCHEMA_PATH, max_bytes)
     }
 
-    /// Return only admitted subjects held by published directives outside the caller's page view.
+    /// Return only admitted subjects held by published OKF 0.2 directives outside the caller's page view.
     /// The Storage owner reads policy evidence from the accepted tree, without delivering directive paths or bodies.
     /// The caller supplies its byte and object allowance. Current child roots remain independent.
     pub fn hidden_conflict_targets(
         &self,
+        visible: &BTreeSet<String>,
+        remaining: u64,
+        charge: impl FnMut(u64, u64) -> Result<(), Error>,
+    ) -> Result<BTreeSet<String>, Error> {
+        self.hidden_conflict_targets_with_convention(
+            okf::Convention::V0_2,
+            visible,
+            remaining,
+            charge,
+        )
+    }
+
+    /// Return only admitted subjects held by published directives under an explicit OKF convention
+    /// outside the caller's page view.
+    /// The Storage owner reads policy evidence from the accepted tree, without delivering directive paths or bodies.
+    /// The caller supplies its byte and object allowance. Current child roots remain independent.
+    pub fn hidden_conflict_targets_with_convention(
+        &self,
+        convention: okf::Convention,
         visible: &BTreeSet<String>,
         mut remaining: u64,
         mut charge: impl FnMut(u64, u64) -> Result<(), Error>,
@@ -212,7 +231,9 @@ impl<P: WritePolicy> AcceptedSnapshot<'_, P> {
             let Some(relative) = path.strip_prefix(&prefix) else {
                 continue;
             };
-            for subject in okf::observation_conflict_subjects(relative, &body) {
+            for subject in
+                okf::observation_conflict_subjects_with_convention(convention, relative, &body)
+            {
                 let Some(target) = okf::page_reference_in_root(&subject, &workspace, text_root)
                 else {
                     continue;

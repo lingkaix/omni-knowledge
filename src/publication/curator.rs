@@ -172,9 +172,15 @@ impl CuratorSave {
             });
         }
         let path = self.path.as_str();
-        let base_body =
-            governed_query::editable_body(&snapshot, permit, library, scope, &self.path)?
-                .ok_or(CuratorSaveError::NotAPage)?;
+        let base_body = governed_query::editable_body(
+            &snapshot,
+            local.convention(),
+            permit,
+            library,
+            scope,
+            &self.path,
+        )?
+        .ok_or(CuratorSaveError::NotAPage)?;
         let base_digest = hex::encode(Sha256::digest(base_body.as_bytes()));
         let actual = local.store.observe(path, scope)?;
         if actual
@@ -194,11 +200,30 @@ impl CuratorSave {
         if okf::authored_header(&base_body).is_none() {
             return Err(CuratorSaveError::NotAPage.into());
         }
+        let body = local.attribute_candidate(
+            path,
+            self.body,
+            base,
+            &okf::Actor::Human("curator".to_owned()),
+            okf::ReviewState::UserAuthored,
+            None,
+            scope,
+        )?;
+        if body.len() > CANDIDATE_LIMIT {
+            return Err(CuratorSaveError::BudgetExhausted.into());
+        }
+        if body == base_body {
+            return Ok(CuratorSaveOutcome::Saved {
+                version: base.clone(),
+                content_digest: base_digest,
+                changed: false,
+            });
+        }
 
         let id = Uuid::new_v4();
         let proposal_id = format!("ui-{id}");
         let operation = format!("ui-save-{id}");
-        let digest = hex::encode(Sha256::digest(self.body.as_bytes()));
+        let digest = hex::encode(Sha256::digest(body.as_bytes()));
         let outcome: Result<CuratorSaveOutcome> = (|| {
             let proposal = local.publish_text_draft(
                 TextDraft {
@@ -206,7 +231,8 @@ impl CuratorSave {
                     proposal: &proposal_id,
                     base,
                     path,
-                    text: self.body,
+                    text: body,
+                    agent: None,
                     check: okf::Check::Existing,
                 },
                 scope,

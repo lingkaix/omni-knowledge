@@ -33,6 +33,8 @@ The [repair record](../docs/changes/2026-11-05-foreground-native-extraction.md) 
 `lib.rs::native_service::NativeLibraryService` composes the real selected-root browse/version/range/query/exposure host with `omni_service::runtime`. Owner and selection capabilities are separate from transport facts and decoded requests. Other owners attach typed `DomainHost` implementations; absent mount/history/mutation/package adapters refuse honestly. See [native runtime](../crates/omni-service/NATIVE.md).
 
 `publication.rs` binds the local CLI to the configured private History repository and the selected Storage root.
+For OKF 0.3 proposals, it checks exact restores through History before stamping a new edit.
+It validates the retained text on retry and leaves private preparation, operation identity and ref publication to History.
 Query and page readers can use `LocalHistory::open` and `accepted_snapshot` after their native read admission and under their existing claim.
 `LocalHistory::accepted_commits` is the redacted commit-id/time/path projection for reader shells; author and committer strings remain inside the History owner.
 The governed Query host ranks a private lexical view of the admitted published revision through the existing kernel.

@@ -93,6 +93,7 @@ fn run(
     let now = OffsetDateTime::now_utc();
     let view = refresh_pages(
         &snapshot,
+        history.convention(),
         permit,
         library,
         &scope,

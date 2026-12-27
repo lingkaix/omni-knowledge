@@ -950,3 +950,486 @@ fn include_sources_distinguishes_complete_input_projection_and_access_failure() 
         "access failure must stop delivery: {denied:?}"
     );
 }
+
+/// OKF 0.3 governed search, rules, health, inactive inspection, hidden conflict holds, and
+/// the full 23-page + 2,407-source Issue #7 capacity replay through CLI and stdio MCP.
+#[test]
+fn okf_03_search_rules_health_inactive_and_capacity_replay() {
+    let fixture_root =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/okf-shared");
+    let f = Fixture::new();
+    let library_id = uuid::Uuid::parse_str("018fd2fb-90e5-7000-8000-000000000321").unwrap();
+    let f = Fixture {
+        dir: f.dir,
+        home: f.home,
+        id: library_id,
+    };
+    let manifest_path = f.home.join("omni-knowledge.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["library_id"] = json!(library_id.to_string());
+    manifest["convention_version"] = json!("0.3");
+    fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+    let schema_v2 = fs::read_to_string(fixture_root.join(SCHEMA_PATH)).unwrap();
+    let index_v2 = fs::read_to_string(fixture_root.join("pages/index.md")).unwrap();
+    let log_v2 = fs::read_to_string(fixture_root.join("pages/log.md")).unwrap();
+    let basis_v2 = fs::read_to_string(fixture_root.join("pages/basis.md")).unwrap();
+    let rule_v2 = fs::read_to_string(fixture_root.join("pages/rules/calibration.md")).unwrap();
+    let retired_v2 = fs::read_to_string(fixture_root.join("pages/retired.md")).unwrap();
+    let stale_v2 = fs::read_to_string(fixture_root.join("pages/stale.md")).unwrap();
+    let restricted_v2 = fs::read_to_string(fixture_root.join("pages/restricted.md")).unwrap();
+    f.publish(&[
+        (SCHEMA_PATH, &schema_v2),
+        ("pages/index.md", &index_v2),
+        ("pages/log.md", &log_v2),
+        ("pages/basis.md", &basis_v2),
+        ("pages/rules/calibration.md", &rule_v2),
+        ("pages/retired.md", &retired_v2),
+        ("pages/stale.md", &stale_v2),
+        ("pages/restricted.md", &restricted_v2),
+    ]);
+
+    // Live edit on disk must not stand in for the accepted OKF 0.3 revision.
+    fs::write(
+        f.home.join("pages/rules/calibration.md"),
+        rule_v2.replace("reference weight", "liveunacceptedquartz"),
+    )
+    .unwrap();
+    let live_miss = f.cli("liveunacceptedquartz", &[]);
+    expect(&live_miss, &[], &[]);
+
+    // Canonical CLI and stdio MCP find the accepted rule and basis, excluding retired/stale/restricted.
+    let cli_hit = f.cli("reference weight", &[]);
+    let cli_rows = rows(&cli_hit);
+    assert!(
+        cli_rows.contains_key("pages/rules/calibration.md"),
+        "{cli_hit}"
+    );
+    assert!(cli_rows.contains_key("pages/basis.md"), "{cli_hit}");
+    assert!(!cli_rows.contains_key("pages/retired.md"), "{cli_hit}");
+    assert!(!cli_rows.contains_key("pages/stale.md"), "{cli_hit}");
+    assert!(!cli_rows.contains_key("pages/restricted.md"), "{cli_hit}");
+    let cal_hit = cli_hit["groups"][0]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|hit| hit["source"]["path"] == "pages/rules/calibration.md")
+        .unwrap();
+    assert_eq!(cal_hit["source_refs"], json!([f.page_ref("basis")]));
+
+    let mcp_hit = f.mcp("history", "reference weight", 20, false, false)["search"].clone();
+    assert!(
+        rows(&mcp_hit).contains_key("pages/rules/calibration.md"),
+        "{mcp_hit}"
+    );
+    assert!(
+        !rows(&mcp_hit).contains_key("pages/restricted.md"),
+        "{mcp_hit}"
+    );
+
+    // Restricted content never leaks in ordinary or inactive retrieval.
+    assert!(rows(&f.cli("service log", &[])).is_empty());
+    assert!(rows(&f.cli("service log", &["--include-inactive"])).is_empty());
+
+    // `omni rules` selects the matching OKF 0.3 Rule for `task:calibrate`.
+    let rules_out = f
+        .command("history")
+        .args([
+            "rules",
+            "--applies-to",
+            "task:calibrate",
+            "--budget-bytes",
+            "4096",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(rules_out.status.success(), "{rules_out:?}");
+    let rules_json: Value = serde_json::from_slice(&rules_out.stdout).unwrap();
+    assert_eq!(rules_json["complete"], true);
+    assert_eq!(rules_json["rules"].as_array().unwrap().len(), 1);
+    assert_eq!(rules_json["rules"][0]["id"], "pages/rules/calibration.md");
+    assert_eq!(rules_json["rules"][0]["content"], rule_v2);
+
+    // `omni health` returns valid counts on the clean OKF 0.3 bundle.
+    let health_out = f
+        .command("history")
+        .args(["health", "--json"])
+        .output()
+        .unwrap();
+    assert!(health_out.status.success(), "{health_out:?}");
+    let health_json: Value = serde_json::from_slice(&health_out.stdout).unwrap();
+    assert_eq!(health_json["broken_links"], 0, "{health_json}");
+    assert_eq!(health_json["unresolved_conflicts"], 0, "{health_json}");
+
+    // Active notebook CLI lists and reads only eligible pages; retired/stale/restricted stay hidden.
+    let list_out = f
+        .command("history")
+        .args(["list", "--pages", "--json"])
+        .output()
+        .unwrap();
+    assert!(list_out.status.success(), "{list_out:?}");
+    let list_json: Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    let listed_ids: Vec<&str> = list_json["pages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["page_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed_ids, vec!["basis", "rules/calibration"]);
+
+    let read_rule = f
+        .command("history")
+        .args(["read", "rules/calibration", "--json"])
+        .output()
+        .unwrap();
+    assert!(read_rule.status.success(), "{read_rule:?}");
+    let read_rule_json: Value = serde_json::from_slice(&read_rule.stdout).unwrap();
+    assert_eq!(read_rule_json["facts"]["type"], "Rule");
+    assert_eq!(read_rule_json["facts"]["status"], "stable");
+    assert_eq!(read_rule_json["facts"]["openkit_status"], "active");
+    assert_eq!(read_rule_json["facts"]["freshness"], "evergreen");
+    assert_eq!(read_rule_json["facts"]["eligible"], true);
+
+    for hidden_id in ["retired", "stale", "restricted"] {
+        let denied = f
+            .command("history")
+            .args(["read", hidden_id, "--json"])
+            .output()
+            .unwrap();
+        assert!(!denied.status.success(), "{hidden_id} must not be active");
+    }
+
+    // Authorized inactive search through CLI and stdio MCP preserves v2 `superseded_by`
+    // and keeps retired and stale inspectable while withholding restricted pages.
+    let inactive_search = f.cli("updated calibration rule", &["--include-inactive"]);
+    let retired_hit = inactive_search["groups"][0]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|hit| hit["source"]["path"] == "pages/retired.md")
+        .unwrap();
+    assert_eq!(retired_hit["superseded_by"], json!(["rules/calibration"]));
+
+    let inactive_mcp =
+        f.mcp("history", "updated calibration rule", 20, true, false)["search"].clone();
+    let retired_mcp_hit = inactive_mcp["groups"][0]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|hit| hit["source"]["path"] == "pages/retired.md")
+        .unwrap();
+    assert_eq!(
+        retired_mcp_hit["superseded_by"],
+        json!(["rules/calibration"])
+    );
+    let stale_inactive = f.cli("new reading", &["--include-inactive"]);
+    assert!(
+        rows(&stale_inactive).contains_key("pages/stale.md"),
+        "{stale_inactive}"
+    );
+
+    // Hidden unresolved OKF 0.3 Observation holds its target without disclosing the hidden note.
+    let hidden_obs = format!(
+        "---\n\
+type: Observation\n\
+title: Hidden conflict\n\
+status: draft\n\
+sources: []\n\
+generated: {{by: \"agent:fixture\", at: \"2026-01-02T12:00:00Z\"}}\n\
+x-openkit-schema-version: openkit-scope-knowledge-schema-v2\n\
+x-openkit-scope: {{kind: workspace, workspaceId: {ws}}}\n\
+x-openkit-required-features: [openkit.knowledge-owner-scope.v1, openkit.knowledge-git-notebook.v1]\n\
+x-openkit-review-state: accepted\n\
+x-openkit-sensitivity: restricted\n\
+x-openkit-freshness: evergreen\n\
+x-openkit-conflict-status: unresolved\n\
+x-openkit-subject-refs: [\"{target}\"]\n\
+---\n\
+Hidden observation text conflictquartz.\n",
+        ws = okf::workspace_id(library_id),
+        target = f.page_ref("rules/calibration"),
+    );
+    let schema_with_obs = schema_v2.replace(
+        "allowed_types: [Rule, KnowledgePage]",
+        "allowed_types: [Rule, KnowledgePage, Observation]",
+    );
+    f.publish(&[
+        (SCHEMA_PATH, &schema_with_obs),
+        ("pages/hidden-conflict.md", &hidden_obs),
+    ]);
+    let held_cli = f.cli("reference weight", &[]);
+    let held_rows = rows(&held_cli);
+    assert!(
+        !held_rows.contains_key("pages/rules/calibration.md"),
+        "unresolved v2 Observation must hold its subject: {held_cli}"
+    );
+    assert!(held_rows.contains_key("pages/basis.md"), "{held_cli}");
+    assert!(rows(&f.cli("conflictquartz", &["--include-inactive"])).is_empty());
+
+    // Issue #7 replay on a disposable OKF 0.3 library: 23 pages + 2,407 raw/sources.
+    let cap = Fixture::new();
+    let cap_manifest_path = cap.home.join("omni-knowledge.json");
+    let mut cap_manifest: Value =
+        serde_json::from_slice(&fs::read(&cap_manifest_path).unwrap()).unwrap();
+    cap_manifest["convention_version"] = json!("0.3");
+    fs::write(
+        &cap_manifest_path,
+        serde_json::to_vec(&cap_manifest).unwrap(),
+    )
+    .unwrap();
+    let cap_ws = okf::workspace_id(cap.id);
+    let cap_schema = "schema_version: openkit-scope-knowledge-schema-v2\n\
+status: active\n\
+allowed_types: [Rule, KnowledgePage, Observation]\n\
+allowed_statuses: [stable, draft, deprecated]\n\
+allowed_review_states: [accepted, user-authored, delegated]\n\
+allowed_sensitivities: [public, normal, internal, confidential, restricted]\n\
+allowed_freshness: [evergreen, stale, unknown]\n";
+    let v2_page = |kind: &str, title: &str, sensitivity: &str, extra: &str, body: &str| {
+        format!(
+            "---\n\
+type: {kind}\n\
+title: \"{title}\"\n\
+status: stable\n\
+sources: []\n\
+generated: {{by: \"agent:fixture\", at: \"2026-01-02T12:00:00Z\"}}\n\
+x-openkit-schema-version: openkit-scope-knowledge-schema-v2\n\
+x-openkit-scope: {{kind: workspace, workspaceId: {cap_ws}}}\n\
+x-openkit-required-features: [openkit.knowledge-owner-scope.v1, openkit.knowledge-git-notebook.v1]\n\
+x-openkit-review-state: accepted\n\
+x-openkit-sensitivity: {sensitivity}\n\
+x-openkit-freshness: evergreen\n\
+{extra}\
+---\n\
+{body}\n"
+        )
+    };
+    let mut pages_owned: Vec<(String, String)> = vec![
+        (SCHEMA_PATH.into(), cap_schema.into()),
+        ("pages/index.md".into(), index_v2),
+        ("pages/log.md".into(), log_v2),
+        (
+            "pages/scale.md".into(),
+            v2_page(
+                "Rule",
+                "Scale calibration",
+                "normal",
+                "x-openkit-applies-to: [\"task:scale\"]\n",
+                "# Scale\n\ncalibrationquartz governed page.\n",
+            ),
+        ),
+        (
+            "pages/restricted.md".into(),
+            v2_page(
+                "KnowledgePage",
+                "Restricted scale",
+                "restricted",
+                "",
+                "# Restricted\n\ncalibrationquartz restricted.\n",
+            ),
+        ),
+    ];
+    for idx in 1..=19 {
+        pages_owned.push((
+            format!("pages/note-{idx:02}.md"),
+            v2_page(
+                "KnowledgePage",
+                &format!("Filler {idx:02}"),
+                "normal",
+                "",
+                &format!("# Filler {idx:02}\n\nfiller page calibrationquartz{idx:02}.\n"),
+            ),
+        ));
+    }
+    let edits: Vec<(&str, &str)> = pages_owned
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_str()))
+        .collect();
+    cap.publish(&edits);
+
+    // Small complete scan control and page-only + top-k controls before adding 2,407 sources.
+    fs::write(
+        cap.home.join("raw/weight.md"),
+        "calibrationquartz raw weight\n",
+    )
+    .unwrap();
+    let small_complete = cap.cli("calibrationquartz", &["--include-sources"]);
+    assert_eq!(
+        small_complete["groups"][0]["coverage"]["enumeration"],
+        "complete"
+    );
+    assert_eq!(
+        small_complete["groups"][0]["coverage"]["stopped_reason"],
+        Value::Null
+    );
+    expect(&small_complete, &["pages/scale.md"], &["raw/weight.md"]);
+
+    let topk_page_only = cap.cli("filler", &["--limit", "1"]);
+    assert_eq!(topk_page_only["groups"][0]["limit_reached"], true);
+    assert_eq!(
+        topk_page_only["groups"][0]["coverage"]["enumeration"],
+        "complete"
+    );
+    assert_eq!(
+        topk_page_only["groups"][0]["coverage"]["stopped_reason"],
+        Value::Null
+    );
+
+    // Remove init-seeded sample pages/raw files so recursive file counts match exact Issue #7 scale
+    // (23 pages including navigation + 2,407 raw/sources entries).
+    for seeded in [
+        "pages/sources",
+        "pages/concepts",
+        "raw/llm-wiki.source.txt",
+        "raw/open-knowledge-format.source.txt",
+    ] {
+        let path = cap.home.join(seeded);
+        if path.is_dir() {
+            fs::remove_dir_all(&path).unwrap();
+        } else if path.exists() {
+            fs::remove_file(&path).unwrap();
+        }
+    }
+    let count_files = |root: std::path::PathBuf| -> usize {
+        let mut stack = vec![root];
+        let mut total = 0;
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    total += 1;
+                }
+            }
+        }
+        total
+    };
+
+    // Populate to exactly 2,407 entries across raw/ and sources/ (including raw/weight.md + 200 raw samples).
+    // Every pointer file carries `pointerquartz` so positive pointer admission is independent of
+    // filesystem `readdir` order when `sources/` stops at the 1,000-object limit.
+    for idx in 1..=200 {
+        fs::write(
+            cap.home.join(format!("raw/sample-{idx:04}.txt")),
+            format!("raw sample {idx}\n"),
+        )
+        .unwrap();
+    }
+    let existing_sources =
+        count_files(cap.home.join("raw")) + count_files(cap.home.join("sources"));
+    assert!(
+        existing_sources < 2407,
+        "existing_sources={existing_sources}"
+    );
+    for idx in 1..=(2407 - existing_sources) {
+        fs::write(
+            cap.home.join(format!("sources/pointer-{idx:04}.md")),
+            format!("pointerquartz admitted pointer {idx}\n"),
+        )
+        .unwrap();
+    }
+    assert_eq!(count_files(cap.home.join("pages")), 23);
+    assert_eq!(
+        count_files(cap.home.join("raw")) + count_files(cap.home.join("sources")),
+        2407
+    );
+
+    // calibrationquartz: returns pages/scale.md + raw/weight.md (ungoverned_source), partial/budget_exhausted.
+    let cli_cal = cap.cli("calibrationquartz", &["--include-sources"]);
+    assert_eq!(cli_cal["groups"][0]["coverage"]["enumeration"], "partial");
+    assert_eq!(
+        cli_cal["groups"][0]["coverage"]["stopped_reason"],
+        "budget_exhausted"
+    );
+    expect(&cli_cal, &["pages/scale.md"], &["raw/weight.md"]);
+
+    let mcp_cal = cap.mcp("history", "calibrationquartz", 20, false, true)["search"].clone();
+    assert_eq!(mcp_cal["groups"][0]["coverage"]["enumeration"], "partial");
+    assert_eq!(
+        mcp_cal["groups"][0]["coverage"]["stopped_reason"],
+        "budget_exhausted"
+    );
+    expect(&mcp_cal, &["pages/scale.md"], &["raw/weight.md"]);
+
+    // pointerquartz: returns admitted sources/pointer-*.md labelled ungoverned_source.
+    let cli_ptr = cap.cli("pointerquartz", &["--include-sources"]);
+    assert_eq!(cli_ptr["groups"][0]["coverage"]["enumeration"], "partial");
+    assert_eq!(
+        cli_ptr["groups"][0]["coverage"]["stopped_reason"],
+        "budget_exhausted"
+    );
+    let ptr_rows = rows(&cli_ptr);
+    assert!(
+        ptr_rows
+            .iter()
+            .any(|(p, gov)| p.starts_with("sources/pointer-")
+                && gov.as_deref() == Some("ungoverned_source")),
+        "{cli_ptr}"
+    );
+
+    // absentquartz: empty hits still report partial + budget_exhausted in CLI and stdio MCP.
+    for empty in [
+        cap.cli("absentquartz", &["--include-sources"]),
+        cap.mcp("history", "absentquartz", 20, false, true)["search"].clone(),
+    ] {
+        assert_eq!(empty["groups"][0]["coverage"]["enumeration"], "partial");
+        assert_eq!(
+            empty["groups"][0]["coverage"]["stopped_reason"],
+            "budget_exhausted"
+        );
+        expect(&empty, &[], &[]);
+    }
+
+    // Page-only search stays complete even with 2,407 raw/sources present.
+    let page_only = cap.cli("calibrationquartz", &[]);
+    assert_eq!(
+        page_only["groups"][0]["coverage"]["enumeration"],
+        "complete"
+    );
+    assert_eq!(
+        page_only["groups"][0]["coverage"]["stopped_reason"],
+        Value::Null
+    );
+    expect(&page_only, &["pages/scale.md"], &[]);
+
+    // Legacy JSON stays an array on stdout with an incomplete/partial notice on stderr.
+    let legacy = cap
+        .command("history")
+        .args([
+            "search",
+            "calibrationquartz",
+            "--include-sources",
+            "--mode",
+            "bm25",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(legacy.status.success(), "{legacy:?}");
+    let legacy_json: Value = serde_json::from_slice(&legacy.stdout).unwrap();
+    assert!(legacy_json.is_array(), "{legacy_json}");
+    let legacy_err = String::from_utf8(legacy.stderr).unwrap().to_lowercase();
+    assert!(
+        legacy_err.contains("partial") || legacy_err.contains("incomplete"),
+        "expected partial/incomplete stderr notice, got: {legacy_err:?}"
+    );
+
+    // Access failure on a readable raw file still stops delivery.
+    fs::set_permissions(
+        cap.home.join("raw/weight.md"),
+        Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    let denied = cap.search("history", "calibrationquartz", &["--include-sources"]);
+    fs::set_permissions(
+        cap.home.join("raw/weight.md"),
+        Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    assert!(
+        !denied.status.success(),
+        "access failure must stop delivery"
+    );
+}

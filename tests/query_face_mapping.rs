@@ -630,6 +630,59 @@ fn canonical_mcp_catalog_selection_and_readonly_are_real() {
         wrong_digest["result"]["structuredContent"]["result"]["error"]["code"],
         "not_found"
     );
+
+    // An ungoverned OKF 0.2 library with a >64 KiB JSON manifest (65,537 bytes, within the 1 MiB
+    // native control-frame limit) still discovers and reads its opted-in BWM Skill.
+    let bwm_fixture = Fixture::new();
+    let bwm_root = &bwm_fixture.root;
+    fs::create_dir_all(bwm_root.join("schema")).unwrap();
+    fs::write(
+        bwm_root.join("schema/scope-schema.yaml"),
+        "schema_version: openkit-scope-knowledge-schema-v1\n\
+status: active\n\
+allowed_types: [Entity, Rule, Claim, Effect, Objective]\n\
+allowed_statuses: [draft, active, archived, superseded, invalid, deleted]\n\
+allowed_review_states: [unreviewed, user-authored, delegated, accepted, rejected, deferred, needs-review]\n\
+allowed_sensitivities: [public, normal, internal, confidential]\n\
+allowed_freshness: [evergreen, time-bound, stale, expired, unknown, current]\n",
+    )
+    .unwrap();
+    fs::create_dir_all(bwm_root.join("skills/bwm")).unwrap();
+    fs::write(bwm_root.join("skills/bwm/SKILL.md"), "# BWM Skill\n").unwrap();
+    let marker_path = bwm_root.join("omni-knowledge.json");
+    let mut padded = fs::read_to_string(&marker_path).unwrap();
+    assert!(padded.len() < 65_537);
+    padded.push_str(&" ".repeat(65_537 - padded.len()));
+    assert_eq!(padded.len(), 65_537);
+    fs::write(&marker_path, &padded).unwrap();
+    let mut bwm_session = Mcp::start(&bwm_fixture, false);
+    let bwm_list = bwm_session.tool("catalog_skill-list", json!({}));
+    assert_eq!(bwm_list["result"]["isError"], false, "{bwm_list}");
+    let bwm_skills = bwm_list["result"]["structuredContent"]["skills"]
+        .as_array()
+        .unwrap();
+    let bwm_entry = bwm_skills
+        .iter()
+        .find(|entry| entry["skillId"] == "bwm")
+        .expect("bwm skill must stay visible on a 65,537-byte ungoverned 0.2 manifest");
+    let bwm_read = bwm_session.tool(
+        "catalog_skill-content-read",
+        json!({
+            "skillId": "bwm",
+            "digest": bwm_entry["digest"].as_str().unwrap(),
+            "path": "SKILL.md"
+        }),
+    );
+    assert_eq!(bwm_read["result"]["isError"], false, "{bwm_read}");
+    let bwm_bytes = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        bwm_read["result"]["structuredContent"]["contentBase64"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bwm_bytes, b"# BWM Skill\n");
+    drop(bwm_session);
     let libraries = session.canonical("library_list", json!({}));
     let selected = libraries["libraries"].as_array().unwrap();
     assert_eq!(selected.len(), 1);

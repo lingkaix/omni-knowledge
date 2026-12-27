@@ -88,7 +88,7 @@ If a requested location is no longer present, report stale evidence instead of h
 A library is governed only when `journal/history.jsonl` exists or a History repository is bound to its library identity, so a scope schema alone leaves it ungoverned.
 For a governed library, select the accepted History revision proven by Storage before reading candidates.
 An unavailable History or missing proof of acceptance returns an error before ranking.
-Read page bytes and the scope schema from that same revision.
+Read page bytes and the scope schema from that same revision, applying the library manifest's admitted `convention_version` (`0.2` or `0.3`) across governed search, rule push, health, notebook listing and reading, local ripgrep filtering, and BWM skill opt-in.
 Apply current access, existing-page conformance, sensitivity, review state, lifecycle, unresolved conflicts, freshness, clock expiry and fired events before statistics or top-k selection.
 A parsed draft or active unresolved Observation holds its subjects even when the directive falls outside the visible page set.
 A pinned subject holds only the exact matching published SHA-256 bytes.
@@ -99,9 +99,9 @@ A registered source reference resolves through its local pointer and requires cu
 An optional registered source pin must match the pointer digest.
 Reserved navigation and history pages are outside governed retrieval.
 Use the existing-page rules when optional authoring fields are absent.
-Explicit inactive inspection keeps current access, sensitivity, review, validation and conflict checks.
+Explicit inactive inspection keeps current access, sensitivity, review, validation and conflict checks, preserves OKF 0.3 `superseded_by` successor page IDs for readable successors without disclosing restricted or excluded targets, and keeps freshness and lifecycle facts distinct.
 Explicit source inclusion admits readable raw originals and source pointers, labelled `ungoverned_source`.
-When optional source inclusion exhausts the governed 1,000-object, 8 MiB input, 4 MiB lexical projection, or claim-memory ceiling (or any tighter request ceiling), the accepted notebook remains searchable over the eligible pages and verified sources admitted within those limits.
+When optional source inclusion exhausts the governed 1,000-object, 8 MiB input, 4 MiB lexical projection, or claim-memory ceiling (or any tighter request ceiling), the accepted notebook remains searchable over the eligible pages and verified sources admitted within those limits for both OKF 0.2 and OKF 0.3 libraries.
 Canonical CLI and MCP mark that group `enumeration: partial` with `stopped_reason: "budget_exhausted"` (even when zero hits match), reserving `"bounded_search"` for requested or planned limits and keeping `limit_reached` and `result_extent` distinct from scan completeness.
 Non-canonical CLI `search --include-sources --json` preserves the legacy JSON result array on stdout and writes an explicit incomplete notice to stderr.
 Missing or damaged accepted snapshots, access loss, revocation, drift, cancellation, and non-budget search failures still stop delivery without falling back to a wider live tree.

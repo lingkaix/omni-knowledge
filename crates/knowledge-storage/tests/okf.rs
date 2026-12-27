@@ -1408,3 +1408,343 @@ fn okf_0_3_custom_playbook_and_reader_local_expansion_limits() {
         Conformance::ScopeSchemaValid
     );
 }
+
+/// OKF 0.3 trusted attribution stamps non-human/human actors, guards `human:` verification, and retains unchanged provenance.
+#[test]
+fn okf_03_attribution_stamping_guards_and_preservation() {
+    use knowledge_storage::okf::{
+        Actor, Convention, ReviewState, TrustTier, attribute_page,
+        inspect_published_page_with_convention, validate_with_convention,
+    };
+
+    let t1 = time::OffsetDateTime::parse(
+        "2026-01-02T12:00:00Z",
+        &time::format_description::well_known::Rfc3339,
+    )
+    .unwrap();
+    let t2 = time::OffsetDateTime::parse(
+        "2026-12-27T06:00:00.123Z",
+        &time::format_description::well_known::Rfc3339,
+    )
+    .unwrap();
+    let t3 = time::OffsetDateTime::parse(
+        "2026-12-27T07:00:00.456Z",
+        &time::format_description::well_known::Rfc3339,
+    )
+    .unwrap();
+
+    let workspace = workspace_id(LIBRARY);
+    let base_v2 = [
+        "---",
+        "type: Rule",
+        "title: Calibration",
+        "status: stable",
+        "sources:",
+        "  - id: weight",
+        "    resource: \"https://example.invalid/weight\"",
+        "    x-lab: {lot: 42}",
+        "generated: {by: \"human:alice\", at: \"2026-01-02T12:00:00Z\", x-lab: {batch: 7}}",
+        "verified:",
+        "  - by: \"human:alice\"",
+        "    at: \"2026-01-02T12:00:00Z\"",
+        "x-openkit-schema-version: openkit-scope-knowledge-schema-v2",
+        &format!("x-openkit-scope: {{kind: workspace, workspaceId: {workspace}}}"),
+        "x-openkit-required-features: [openkit.knowledge-owner-scope.v1, openkit.knowledge-git-notebook.v1]",
+        "x-openkit-review-state: user-authored",
+        "x-openkit-sensitivity: normal",
+        "x-openkit-freshness: evergreen",
+        "x-openkit-applies-to: [\"task:calibrate\"]",
+        "enforced_by: [none]",
+        "---",
+        "# Calibration",
+        "",
+        "Use the ten-gram weight.[^weight]",
+        "",
+    ]
+    .join("\n");
+
+    // Non-human actor claiming `human:` scheme is refused even on unchanged bytes.
+    let human_spoof = attribute_page(
+        Convention::V0_3,
+        "rules/calibration.md",
+        &base_v2,
+        &Actor::NonHuman("human:alice".into()),
+        ReviewState::Accepted,
+        Some(&base_v2),
+        t2,
+    )
+    .unwrap_err();
+    assert_eq!(human_spoof.code, "generated.human_actor_forbidden");
+
+    let upper_spoof = attribute_page(
+        Convention::V0_3,
+        "rules/calibration.md",
+        &base_v2,
+        &Actor::NonHuman("HUMAN:bob".into()),
+        ReviewState::Accepted,
+        Some(&base_v2),
+        t2,
+    )
+    .unwrap_err();
+    assert_eq!(upper_spoof.code, "generated.human_actor_forbidden");
+
+    // Reserved conversion actor `process:omni` is refused on ordinary non-human edits.
+    for reserved in ["process:omni", "PROCESS:OMNI"] {
+        let err = attribute_page(
+            Convention::V0_3,
+            "rules/calibration.md",
+            &base_v2.replace("Use the ten-gram weight.", "Use the fifteen-gram weight."),
+            &Actor::NonHuman(reserved.into()),
+            ReviewState::Accepted,
+            Some(&base_v2),
+            t2,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "generated.reserved_conversion_actor");
+    }
+
+    // Non-human meaningful edit carrying a `human:` verification at an equal or future timestamp
+    // is refused before proposal creation so new text never inherits human review.
+    for (label, verified_at) in [
+        ("equal", "2026-12-27T06:00:00.123Z"),
+        ("future", "2099-01-01T00:00:00Z"),
+    ] {
+        let base_with_ts = base_v2.replace(
+            "  - by: \"human:alice\"\n    at: \"2026-01-02T12:00:00Z\"",
+            &format!("  - by: \"human:alice\"\n    at: \"{verified_at}\""),
+        );
+        let edited = base_with_ts.replace("Use the ten-gram weight.", "Use the edited weight.");
+        let err = attribute_page(
+            Convention::V0_3,
+            "rules/calibration.md",
+            &edited,
+            &Actor::NonHuman("km".into()),
+            ReviewState::Accepted,
+            Some(&base_with_ts),
+            t2,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "verified.human_trust_ambiguous", "{label}");
+        // Human curator save may resolve the ambiguous edit explicitly.
+        let curator_ok = attribute_page(
+            Convention::V0_3,
+            "rules/calibration.md",
+            &edited,
+            &Actor::Human("curator".into()),
+            ReviewState::UserAuthored,
+            Some(&base_with_ts),
+            t2,
+        )
+        .unwrap();
+        let curator_facts = inspect_published_page_with_convention(
+            Convention::V0_3,
+            LIBRARY,
+            "rules/calibration.md",
+            &curator_ok,
+            Some(SCHEMA_V2),
+            |_| false,
+        )
+        .unwrap();
+        assert_eq!(curator_facts.trust_tier, TrustTier::HumanReviewed);
+    }
+
+    // Unchanged bytes and edits differing only in Core-owned attribution return exact base bytes.
+    let unchanged = attribute_page(
+        Convention::V0_3,
+        "rules/calibration.md",
+        &base_v2,
+        &Actor::NonHuman("km".into()),
+        ReviewState::Accepted,
+        Some(&base_v2),
+        t2,
+    )
+    .unwrap();
+    assert_eq!(unchanged, base_v2);
+
+    let core_only = base_v2
+        .replace("human:alice", "agent:fake")
+        .replace("2026-01-02T12:00:00Z", "2026-06-01T00:00:00Z")
+        .replace(
+            "x-openkit-review-state: user-authored",
+            "x-openkit-review-state: accepted",
+        )
+        .replace(
+            "  - by: \"agent:fake\"\n    at: \"2026-06-01T00:00:00Z\"",
+            "  - by: \"human:alice\"\n    at: \"2026-01-02T12:00:00Z\"",
+        );
+    let preserved = attribute_page(
+        Convention::V0_3,
+        "rules/calibration.md",
+        &core_only,
+        &Actor::NonHuman("km".into()),
+        ReviewState::Accepted,
+        Some(&base_v2),
+        t2,
+    )
+    .unwrap();
+    assert_eq!(preserved, base_v2);
+
+    // Non-human edit adding or modifying a `human:` verified entry is refused.
+    let added_human = base_v2
+        .replace("Use the ten-gram weight.", "Use the twenty-gram weight.")
+        .replace(
+            "    at: \"2026-01-02T12:00:00Z\"\n",
+            "    at: \"2026-01-02T12:00:00Z\"\n  - by: \"human:bob\"\n    at: \"2026-12-27T06:00:00Z\"\n",
+        );
+    let err = attribute_page(
+        Convention::V0_3,
+        "rules/calibration.md",
+        &added_human,
+        &Actor::NonHuman("km".into()),
+        ReviewState::Accepted,
+        Some(&base_v2),
+        t2,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "verified.human_actor_forbidden");
+
+    let altered_human = base_v2
+        .replace("Use the ten-gram weight.", "Use the twenty-gram weight.")
+        .replace(
+            "  - by: \"human:alice\"\n    at: \"2026-01-02T12:00:00Z\"",
+            "  - by: \"human:alice\"\n    at: \"2026-12-27T06:00:00Z\"",
+        );
+    let err = attribute_page(
+        Convention::V0_3,
+        "rules/calibration.md",
+        &altered_human,
+        &Actor::NonHuman("km".into()),
+        ReviewState::Accepted,
+        Some(&base_v2),
+        t2,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "verified.human_actor_forbidden");
+
+    // Meaningful agent edit overwrites spoofed frontmatter human authorship, preserves unknown
+    // nested extensions, keeps older human verified in history, and drops trust tier to Unverified.
+    let agent_draft = base_v2.replace("Use the ten-gram weight.", "Use the twenty-gram weight.");
+    let stamped_agent = attribute_page(
+        Convention::V0_3,
+        "rules/calibration.md",
+        &agent_draft,
+        &Actor::NonHuman("km".into()),
+        ReviewState::Accepted,
+        Some(&base_v2),
+        t2,
+    )
+    .unwrap();
+    assert_eq!(
+        validate_with_convention(
+            Convention::V0_3,
+            LIBRARY,
+            "rules/calibration.md",
+            &stamped_agent,
+            Some(SCHEMA_V2),
+            Check::Authoring,
+            |_| false,
+        )
+        .conformance,
+        Conformance::ScopeSchemaValid
+    );
+    let facts = inspect_published_page_with_convention(
+        Convention::V0_3,
+        LIBRARY,
+        "rules/calibration.md",
+        &stamped_agent,
+        Some(SCHEMA_V2),
+        |_| false,
+    )
+    .unwrap();
+    let generated = facts.generated.as_ref().unwrap();
+    assert_eq!(generated.by, "agent:km");
+    assert_eq!(generated.at, t2);
+    assert_eq!(facts.review_state, "accepted");
+    assert_eq!(facts.trust_tier, TrustTier::Unverified);
+    assert!(stamped_agent.contains("x-lab:"));
+    assert!(stamped_agent.contains("batch: 7"));
+    assert!(stamped_agent.contains("lot: 42"));
+    assert!(stamped_agent.contains("human:alice"));
+
+    // Explicit non-human scheme (process:ci) stays non-human without double prefixing.
+    let process_draft = stamped_agent.replace("twenty-gram", "thirty-gram");
+    let stamped_process = attribute_page(
+        Convention::V0_3,
+        "rules/calibration.md",
+        &process_draft,
+        &Actor::NonHuman("process:ci".into()),
+        ReviewState::Accepted,
+        Some(&stamped_agent),
+        t3,
+    )
+    .unwrap();
+    let process_facts = inspect_published_page_with_convention(
+        Convention::V0_3,
+        LIBRARY,
+        "rules/calibration.md",
+        &stamped_process,
+        Some(SCHEMA_V2),
+        |_| false,
+    )
+    .unwrap();
+    assert_eq!(process_facts.generated.as_ref().unwrap().by, "process:ci");
+    assert_eq!(process_facts.trust_tier, TrustTier::Unverified);
+
+    // Human actor may add/update human: verified and stamps human:curator + user-authored.
+    let human_verified_draft = stamped_process.replace(
+        "verified:\n",
+        "verified:\n- by: \"human:curator\"\n  at: \"2026-12-27T07:00:00.456Z\"\n",
+    );
+    let stamped_human = attribute_page(
+        Convention::V0_3,
+        "rules/calibration.md",
+        &human_verified_draft,
+        &Actor::Human("curator".into()),
+        ReviewState::UserAuthored,
+        Some(&stamped_process),
+        t3,
+    )
+    .unwrap();
+    let human_facts = inspect_published_page_with_convention(
+        Convention::V0_3,
+        LIBRARY,
+        "rules/calibration.md",
+        &stamped_human,
+        Some(SCHEMA_V2),
+        |_| false,
+    )
+    .unwrap();
+    assert_eq!(human_facts.generated.as_ref().unwrap().by, "human:curator");
+    assert_eq!(human_facts.review_state, "user-authored");
+    assert_eq!(human_facts.trust_tier, TrustTier::HumanReviewed);
+
+    // Convention::V0_2 and reserved index/log pages remain untouched.
+    let v1_page = page("Rule", "applies_to: [x]\n", "# V1\n");
+    assert_eq!(
+        attribute_page(
+            Convention::V0_2,
+            "rules/v1.md",
+            &v1_page,
+            &Actor::NonHuman("human:ignored-in-v1".into()),
+            ReviewState::Accepted,
+            None,
+            t1,
+        )
+        .unwrap(),
+        v1_page
+    );
+    let root_index = "---\nokf_version: \"0.3\"\n---\n# Index\n";
+    assert_eq!(
+        attribute_page(
+            Convention::V0_3,
+            "index.md",
+            root_index,
+            &Actor::NonHuman("km".into()),
+            ReviewState::Accepted,
+            None,
+            t2,
+        )
+        .unwrap(),
+        root_index
+    );
+}

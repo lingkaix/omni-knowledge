@@ -176,6 +176,9 @@ This local setup selects unsigned History explicitly and returns the accepted ba
 Keep the proposed bytes in a separate local file.
 Run `omni --root LIBRARY propose PROPOSAL pages/PAGE.md --operation-id DRAFT --base BASE --file CANDIDATE`.
 Use `wiki/PAGE.md` when the library manifest selects `text_root: "wiki"`.
+For an OKF 0.3 page, submit the complete earlier accepted file at its original path to preserve its attribution.
+Keep the local Git store intact.
+If a proposal stops before publication, retry with the same operation, proposal, actor, base, path and file bytes.
 Use `omni --root LIBRARY proposals` to list pending proposals and `omni --root LIBRARY proposal-diff PROPOSAL` to inspect the full patch.
 Pass the response's `base`, `candidate`, and `diff_digest` to `omni --root LIBRARY publish PROPOSAL --operation-id INTEGRATION --base BASE --candidate CANDIDATE_COMMIT --diff-digest DIGEST`.
 The curator confirms the displayed patch in the controlling terminal.

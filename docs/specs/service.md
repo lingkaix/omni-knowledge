@@ -137,6 +137,7 @@ type SearchResult = {
 The desktop normalizes ASCII/Chinese comma-separated input into trimmed, nonempty, case-insensitively deduplicated `keywords`.
 Keywords are alternatives through independently selected methods; `required_tags` is instead an all-required pre-limit filter.
 For local governed Query, `include_sources` and `include_inactive` are optional booleans with default false.
+Governed query, notebook read/list, rule push, and publication commands honor the selected library manifest's `convention_version` (`0.2` or `0.3`) without changing wire DTO shapes; authorized inactive inspection reports readable OKF 0.3 `superseded_by` successors and distinct freshness/lifecycle facts.
 Source opt-in hits carry `governance: "ungoverned_source"`.
 The [retrieval contract](search.md#freshness-eligibility-and-completeness) owns eligibility and current access checks.
 An empty keyword list with no image query means browsing, not a failed search.

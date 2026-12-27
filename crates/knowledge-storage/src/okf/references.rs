@@ -283,6 +283,17 @@ impl<F: FnMut(&str) -> bool> Links<'_, F> {
     }
 }
 
+/// Resolves a bundle-relative or root-relative Markdown link (such as OKF 0.3 `superseded_by`)
+/// to its canonical bundle-relative `.md` path without escaping the bundle or admitting URLs.
+pub fn resolve_bundle_page_path(page: &str, link: &str) -> Option<String> {
+    let local = link.split(['#', '?']).next().unwrap_or_default();
+    if local.is_empty() || local.starts_with("//") || url::Url::parse(link).is_ok() {
+        return None;
+    }
+    let resolved = bundle_path(page, local)?;
+    resolved.ends_with(".md").then_some(resolved)
+}
+
 /// Resolves one local Markdown destination lexically, without escaping the OKF bundle.
 fn bundle_path(page: &str, link: &str) -> Option<String> {
     let mut parts = Vec::new();
