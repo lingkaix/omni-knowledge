@@ -338,18 +338,7 @@ impl History {
             .advertised(self, scratch.path(), call)?
             .ok_or(Error::Conflict)?;
         let accepted = self.reference(ACCEPTED, scratch.path(), call)?;
-        let quarantine = scratch.path().join("quarantine.git");
-        fs::create_dir(&quarantine)?;
-        run(
-            &quarantine,
-            scratch.path(),
-            &["init", "--bare", "--object-format=sha1", "--template=", "."],
-            b"",
-            None,
-            call,
-            (None, &self.runtime),
-        )?;
-        fs::write(quarantine.join("config"), CONFIG)?;
+        let quarantine = create_quarantine(&scratch, call)?;
         consent.check(self, false, call)?;
         let refspec = format!(
             "{}:refs/heads/omni-proposals/{operation_id}",

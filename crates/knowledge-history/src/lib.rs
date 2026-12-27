@@ -2175,6 +2175,23 @@ fn persist<T: Serialize>(path: &Path, value: &T) -> Result<(), Error> {
     Ok(())
 }
 
+/// Create an empty bare SHA-1 repository in this call's private scratch directory.
+/// Git init briefly creates a symlink to probe the filesystem. Construct the fixed layout
+/// directly so the live artifact check can still reject every symlink during a pull.
+/// Return the quarantine path or propagate creation, capacity and claim errors.
+fn create_quarantine(scratch: &native::Scratch, call: &Call) -> Result<PathBuf, Error> {
+    call.check()?;
+    let repo = scratch.path().join("quarantine.git");
+    fs::create_dir(&repo)?;
+    for directory in ["objects", "objects/info", "objects/pack", "refs"] {
+        fs::create_dir(repo.join(directory))?;
+    }
+    File::create_new(repo.join("HEAD"))?.write_all(b"ref: refs/heads/main\n")?;
+    File::create_new(repo.join("config"))?.write_all(CONFIG.as_bytes())?;
+    call.check()?;
+    Ok(repo)
+}
+
 /// Execute finite local plumbing without shell, imported config, helpers or network.
 /// Nonblocking I/O and pinned-group native collection share one admitted whole-call deadline.
 fn run(
