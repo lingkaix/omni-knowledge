@@ -365,7 +365,7 @@ impl Runtime {
                         }
                     }
                     Err(_) if unseen < 5 => unseen += 1,
-                    Err(_) => return Err(Error::Recovery),
+                    Err(error) => return Err(trace_io("group-sample", error)),
                 }
                 out_done |= drain(&mut stdout, &mut stdout_bytes, cap)
                     .map_err(|e| trace_error("stdout-drain", e))?;
@@ -687,13 +687,25 @@ struct Stat {
     group: u32,
     state: char,
     start: u64,
+    rss: u64,
 }
+
+/// Read the bounded procfs record for this PID and propagate I/O or format errors.
 #[cfg(target_os = "linux")]
 fn stat(pid: u32) -> io::Result<Stat> {
     let mut value = String::new();
     File::open(format!("/proc/{pid}/stat"))?
         .take(4096)
         .read_to_string(&mut value)?;
+    parse_stat(&value)
+}
+
+/// Decode fields 3, 5, 22 and 24 after the parenthesized command name.
+/// Linux can drop VmRSS from status before the task becomes a zombie.
+/// Stat still reports resident pages. Zero resident bytes do not establish exit.
+/// Refuse missing or invalid fields and overflow in the conversion to bytes.
+#[cfg(target_os = "linux")]
+fn parse_stat(value: &str) -> io::Result<Stat> {
     let mut parts = value
         .rsplit_once(')')
         .ok_or_else(|| io::Error::other("invalid stat"))?
@@ -711,10 +723,16 @@ fn stat(pid: u32) -> io::Result<Stat> {
         .nth(16)
         .and_then(|v| v.parse().ok())
         .ok_or_else(|| io::Error::other("missing start"))?;
+    let rss = parts
+        .nth(1)
+        .and_then(|v| v.parse::<u64>().ok())
+        .and_then(|pages| pages.checked_mul(rustix::param::page_size() as u64))
+        .ok_or_else(|| io::Error::other("invalid RSS"))?;
     Ok(Stat {
         group,
         state,
         start,
+        rss,
     })
 }
 
@@ -738,25 +756,6 @@ fn process_identity(pid: u32) -> io::Result<ProcessIdentity> {
             ),
         })
     }
-}
-
-#[cfg(target_os = "linux")]
-fn resident(pid: u32) -> io::Result<u64> {
-    let mut text = String::new();
-    File::open(format!("/proc/{pid}/status"))?
-        .take(32 * 1024)
-        .read_to_string(&mut text)?;
-    for line in text.lines() {
-        if let Some(value) = line.strip_prefix("VmRSS:") {
-            return value
-                .split_whitespace()
-                .next()
-                .and_then(|v| v.parse::<u64>().ok())
-                .and_then(|n| n.checked_mul(1024))
-                .ok_or_else(|| io::Error::other("invalid RSS"));
-        }
-    }
-    Err(io::Error::other("missing RSS"))
 }
 
 #[cfg(target_os = "linux")]
@@ -800,16 +799,10 @@ fn group_sample(identity: ProcessIdentity) -> io::Result<Sample> {
         if current.group != identity.pid || matches!(current.state, 'Z' | 'X') {
             continue;
         }
-        let rss = match resident(pid) {
-            Ok(rss) => rss,
-            Err(_) if stat(pid).is_ok_and(|s| matches!(s.state, 'Z' | 'X')) => continue,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        };
         sample.live += 1;
         sample.rss = sample
             .rss
-            .checked_add(rss)
+            .checked_add(current.rss)
             .ok_or_else(|| io::Error::other("RSS overflow"))?;
     }
     Ok(sample)
@@ -879,4 +872,21 @@ fn group_sample(identity: ProcessIdentity) -> io::Result<Sample> {
             .ok_or_else(|| io::Error::other("RSS overflow"))?;
     }
     Ok(sample)
+}
+
+/// Linux can report a running task with its address space already released.
+/// Check that observation, a charged live task and incomplete or overflowing records.
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn observes_resident_pages_through_address_space_release() {
+    let fields =
+        "12 (name with ) inside) R 1 12 6 7 8 4194316 10 11 12 13 14 15 16 17 18 19 20 21 81";
+    let exiting = parse_stat(&format!("{fields} 0 0 25")).unwrap();
+    assert_eq!((exiting.group, exiting.state, exiting.start), (12, 'R', 81));
+    assert_eq!(exiting.rss, 0);
+    let live = parse_stat(&format!("{fields} 65536 3 25")).unwrap();
+    assert_eq!(live.rss, 3 * rustix::param::page_size() as u64);
+    assert!(parse_stat(&format!("{fields} 0")).is_err());
+    assert!(parse_stat(&format!("{fields} 0 invalid")).is_err());
+    assert!(parse_stat(&format!("{fields} 0 {}", u64::MAX)).is_err());
 }
