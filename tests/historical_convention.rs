@@ -22,7 +22,6 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::PathBuf,
     process::{Command, Output, Stdio},
-    sync::{Mutex, OnceLock},
     time::Instant,
 };
 
@@ -37,10 +36,29 @@ allowed_sensitivities: [public, normal, internal, confidential, restricted]
 allowed_freshness: [evergreen, time-bound, stale, expired, unknown, current]
 fired_events: ['tag:removed']
 ";
-/// Serialize submissions to the process-wide admission queue.
-static PUBLISH: Mutex<()> = Mutex::new(());
-/// Keep the admission directory live for the process-wide Account across independent histories.
-static CACHE: OnceLock<tempfile::TempDir> = OnceLock::new();
+
+/// Run one case per process so the admission account uses only that case's temporary directory.
+fn run_in_child(name: &str) -> bool {
+    /// Identify the selected case in the isolated process.
+    const CHILD: &str = "OMNI_HISTORICAL_CONVENTION_CHILD";
+    if std::env::var_os(CHILD).as_deref() == Some(std::ffi::OsStr::new(name)) {
+        return false;
+    }
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(CHILD, name)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("running 1 test"),
+        "{name} failed ({})\n{stdout}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr),
+    );
+    true
+}
 
 /// Explicit owner admission for the disposable Storage publisher.
 struct Policy(String);
@@ -64,6 +82,7 @@ struct Notebook {
     dir: tempfile::TempDir,
     home: PathBuf,
     manifest: Value,
+    account: &'static Account,
 }
 
 impl Notebook {
@@ -81,7 +100,22 @@ impl Notebook {
             fs::create_dir(&path).unwrap();
             fs::set_permissions(path, Permissions::from_mode(0o700)).unwrap();
         }
+        let account = Account::start(
+            File::open(dir.path()).unwrap(),
+            Configuration {
+                memory_bytes: Some(512 * MIB),
+                storage_bytes: Some(1024 * MIB),
+            },
+            Scheduling {
+                max_pending: 8,
+                max_records: 32,
+                max_descriptor_bytes: 64 * 1024,
+                per_mount: 8,
+            },
+        )
+        .unwrap();
         Self {
+            account,
             dir,
             home,
             manifest,
@@ -97,28 +131,12 @@ impl Notebook {
             marker.as_object_mut().unwrap().remove("convention_version");
         }
         changes.push(change("omni-knowledge.json", marker.to_string()));
-        let _serial = PUBLISH.lock().unwrap_or_else(|error| error.into_inner());
-        let cache = CACHE.get_or_init(|| {
-            let cache = tempfile::tempdir().unwrap();
-            fs::set_permissions(cache.path(), Permissions::from_mode(0o700)).unwrap();
-            cache
-        });
-        let account = Account::current().unwrap_or_else(|_| {
-            Account::start(
-                File::open(cache.path()).unwrap(),
-                Configuration {
-                    memory_bytes: Some(512 * MIB),
-                    storage_bytes: Some(1024 * MIB),
-                },
-                Scheduling {
-                    max_pending: 8,
-                    max_records: 32,
-                    max_descriptor_bytes: 64 * 1024,
-                    per_mount: 8,
-                },
-            )
-            .unwrap()
-        });
+        self.apply(changes)
+    }
+
+    /// Record exactly these files through the native History and Storage owners.
+    fn apply(&self, changes: Vec<Change>) -> Oid {
+        let account = self.account;
         let id = LIBRARY.to_string();
         let identity = ContentDigest::new(hex::encode(Sha256::digest(id.as_bytes()))).unwrap();
         let operation = uuid::Uuid::new_v4().to_string();
@@ -277,6 +295,9 @@ updated_at: '2000-01-01T00:00:00Z'
 /// A pinned read across a 0.2 to 0.3 change retains the original bytes in both CLI formats.
 #[test]
 fn reads_legacy_page_after_upgrade() {
+    if run_in_child("reads_legacy_page_after_upgrade") {
+        return;
+    }
     let book = Notebook::new();
     let before = legacy("Old instructions");
     let after = fixture("pages/basis.md");
@@ -305,6 +326,9 @@ fn reads_legacy_page_after_upgrade() {
 /// A pinned 0.3 rule stays readable when its citation is still visible under today's 0.2 marker.
 #[test]
 fn reads_modern_page_under_legacy_head() {
+    if run_in_child("reads_modern_page_under_legacy_head") {
+        return;
+    }
     let book = Notebook::new();
     let rule_path = format!("pages/{RULE}");
     let rule_id = RULE.strip_suffix(".md").unwrap();
@@ -356,18 +380,27 @@ fn unsupported(version: Option<&str>, reason: &str) {
 /// Missing convention metadata cannot default to the current version.
 #[test]
 fn missing_version_is_explicit() {
+    if run_in_child("missing_version_is_explicit") {
+        return;
+    }
     unsupported(None, "missing");
 }
 
 /// Unknown conventions cannot fall back to any known page parser.
 #[test]
 fn unknown_version_is_explicit() {
+    if run_in_child("unknown_version_is_explicit") {
+        return;
+    }
     unsupported(Some("9.9"), "unsupported");
 }
 
 /// Current restrictions, exclusions, conflict holds and revocations also govern prior pages and citations.
 #[test]
 fn old_convention_does_not_restore_access() {
+    if run_in_child("old_convention_does_not_restore_access") {
+        return;
+    }
     let mut book = Notebook::new();
     let rule_path = format!("pages/{RULE}");
     let rule = fixture(&rule_path);
@@ -420,4 +453,30 @@ fn old_convention_does_not_restore_access() {
         book.refusal(page, &older, "not_exposed");
     }
     book.refusal(rule_id, &older, "not_exposed");
+}
+
+/// A missing manifest is reported only for pages the caller can still read.
+#[test]
+fn missing_manifest_respects_current_visibility() {
+    if run_in_child("missing_manifest_respects_current_visibility") {
+        return;
+    }
+    let book = Notebook::new();
+    let body = legacy("Prior edition");
+    let older = book.apply(vec![
+        change(SCHEMA, LEGACY_SCHEMA),
+        change("pages/visible.md", &body),
+        change("pages/limited.md", &body),
+    ]);
+    let restricted = legacy("Limited").replace("sensitivity: normal", "sensitivity: restricted");
+    let newer = book.publish(Some("0.2"), vec![change("pages/limited.md", restricted)]);
+    book.expect_page("visible", &newer, &body);
+    book.refusal("limited", &newer, "not_exposed");
+    book.refusal("limited", &older, "not_exposed");
+    let err = book.refusal("visible", &older, "unsupported");
+    let message = err["error"].as_str().unwrap();
+    assert!(
+        message.contains("convention_version") && message.to_lowercase().contains("missing"),
+        "{err}"
+    );
 }
