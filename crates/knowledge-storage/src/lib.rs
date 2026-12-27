@@ -378,10 +378,37 @@ impl Drop for Work<'_> {
         }
     }
 }
+/// The process that acquired a home lock owns its release.
+struct LaneLock {
+    file: File,
+    owner: u32,
+}
+
+impl LaneLock {
+    /// Acquire the requested reader or writer lock, returning Busy on contention.
+    fn take(file: File, acquire: fn(&File) -> std::io::Result<()>) -> Result<Self, Error> {
+        acquire(&file).map_err(|_| Error::Busy)?;
+        Ok(Self {
+            file,
+            owner: std::process::id(),
+        })
+    }
+}
+
+impl Drop for LaneLock {
+    /// A concurrent fork can keep this open file description alive until exec.
+    /// Only the acquiring process may release its lock before closing the file.
+    fn drop(&mut self) {
+        if self.owner == std::process::id() {
+            let _ = FileExt::unlock(&self.file);
+        }
+    }
+}
+
 /// Native publication lock and visible bookkeeping directories.
 struct Lane {
     /// Lifetime lock, released only after synchronous effects finish.
-    _lock: File,
+    _lock: LaneLock,
     /// Visible journal directory.
     journal: File,
     /// Visible same-filesystem recovery directory.
@@ -473,7 +500,7 @@ impl<P: WritePolicy> Store<P> {
     fn lane(&self) -> Result<Lane, Error> {
         let journal = native::private_child(&self.root, "journal")?;
         let lock = native::append_file(&journal, ".write.lock")?;
-        lock.try_lock_exclusive().map_err(|_| Error::Busy)?;
+        let lock = LaneLock::take(lock, FileExt::try_lock_exclusive)?;
         let recovery = native::private_child(&journal, "recovery")?;
         Ok(Lane {
             _lock: lock,
@@ -499,7 +526,7 @@ impl<P: WritePolicy> Store<P> {
     ) -> Result<Lane, Error> {
         let journal = native::directory(&self.root, "journal")?;
         let lock = native::regular(&journal, ".write.lock")?.ok_or(Error::Recovery)?;
-        take_lock(&lock).map_err(|_| Error::Busy)?;
+        let lock = LaneLock::take(lock, take_lock)?;
         let recovery = native::directory(&journal, "recovery")?;
         Ok(Lane {
             _lock: lock,
@@ -1768,4 +1795,38 @@ impl Write for HashWriter {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+/// A fork can retain the same open file description until exec closes it.
+/// Each active reader or writer excludes a new writer only for its own lifetime.
+#[test]
+fn finished_lane_releases_lock_despite_inherited_descriptor() {
+    /// Exercise only the lock without admitting a home edit.
+    struct UnusedPolicy;
+    impl WritePolicy for UnusedPolicy {
+        /// Refuse unexpected policy calls in this lock-only fixture.
+        fn current(&self) -> Result<WriteContext, Error> {
+            unreachable!("only the native lane is exercised")
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(
+        &root.path().canonicalize().unwrap(),
+        "library",
+        "writer",
+        UnusedPolicy,
+    )
+    .unwrap();
+    let writer = store.lane().unwrap();
+    let inherited_writer = writer._lock.file.try_clone().unwrap();
+    assert!(matches!(store.existing_lane(), Err(Error::Busy)));
+    drop(writer);
+    let reader = store.lock_existing_lane(FileExt::try_lock_shared).unwrap();
+    let inherited_reader = reader._lock.file.try_clone().unwrap();
+    assert!(matches!(store.existing_lane(), Err(Error::Busy)));
+    drop(reader);
+    let next = store.existing_lane().unwrap();
+    drop((inherited_writer, inherited_reader));
+    assert!(matches!(store.existing_lane(), Err(Error::Busy)));
+    drop(next);
 }
