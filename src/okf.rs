@@ -2,23 +2,37 @@
 
 use crate::{KnowledgeBase, MAX_TEXT_BYTES, admitted};
 use anyhow::{Context, Result};
+use knowledge_core::manifest::TextRoot;
 use knowledge_storage::okf::{self, Check, Diagnostic, Report};
 use std::io::{ErrorKind, Read};
 
 impl KnowledgeBase {
-    /// Validates a library-relative `pages/*.md` file and the current project schema.
+    /// Validates a library-relative authored Markdown file under the declared text root and schema.
     /// This operation only reads authored files and does not require an index or provider.
-    /// Invalid authored inputs yield a typed report. A missing library identity or an I/O error
-    /// selecting the requested file is returned as an operational error.
+    /// Invalid authored inputs yield a typed report. A missing library identity, manifest mismatch
+    /// against this handle, unsupported manifest state, or I/O error selecting the requested file
+    /// is returned as an operational error.
     pub fn validate_okf(&self, relative: &str, check: Check) -> Result<Report> {
+        let (config, convention) = crate::storage::read_config_with_convention(&self.root)?;
+        anyhow::ensure!(
+            config.version == self.config.version
+                && config.library_id == self.config.library_id
+                && config.text_root == self.config.text_root,
+            "library manifest identity or layout changed after opening handle"
+        );
         let library_id = uuid::Uuid::parse_str(
-            self.config
+            config
                 .library_id
                 .as_deref()
                 .context("library has no native ID")?,
         )?;
+        let text_root = match config.text_root {
+            Some(TextRoot::Wiki) => "wiki",
+            _ => "pages",
+        };
+        let prefix = format!("{text_root}/");
         let Some(path) = relative
-            .strip_prefix("pages/")
+            .strip_prefix(&prefix)
             .filter(|path| okf::is_page_path(path))
         else {
             return Ok(Report::rejected(
@@ -60,13 +74,14 @@ impl KnowledgeBase {
                 ));
             }
         };
-        Ok(okf::validate(
+        Ok(okf::validate_with_convention(
+            convention,
             library_id,
             path,
             &page,
             schema.as_deref(),
             check,
-            |target| admitted::source_file(self, &format!("pages/{target}")).is_ok(),
+            |target| admitted::source_file(self, &format!("{text_root}/{target}")).is_ok(),
         ))
     }
 }

@@ -85,8 +85,8 @@ It supplies no mount/exposure editor, mount rename/alias map, path migration, in
 
 ### Interpretation Requiring Independent Review
 
-Storage specifies OKF 0.2 and the convention_version field, but not its exact JSON encoding.
-This projection recognizes the string `"0.2"`; different encodings stay verbatim read-only rather than being converted or rejected as malformed solely for their version.
+Storage specifies OKF 0.2 and OKF 0.3 for version-2 libraries via the `convention_version` field.
+This projection recognizes the strings `"0.2"` and `"0.3"`; different encodings stay verbatim read-only rather than being converted or rejected as malformed solely for their version.
 The writable/reconciliation manifest field projection also uses the service owner's current names because storage does not enumerate a full JSON manifest example.
 These are explicit implementation projections, not amendments to the owner or proof that every valid version-2 convention is editable.
 Independent owner/public-API scrutiny must resolve these details before persistent integration.

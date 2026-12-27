@@ -1,0 +1,7 @@
+schema_version: openkit-scope-knowledge-schema-v2
+status: active
+allowed_types: [Rule, KnowledgePage]
+allowed_statuses: [stable, draft, deprecated]
+allowed_review_states: [accepted, user-authored, delegated]
+allowed_sensitivities: [public, normal, internal, confidential, restricted]
+allowed_freshness: [evergreen, stale, unknown]

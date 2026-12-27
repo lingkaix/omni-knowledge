@@ -225,6 +225,31 @@ pub(crate) fn read_config(root: &Path) -> Result<Config> {
     Ok(read_config_document(root)?.0)
 }
 
+/// Reads the authoritative marker once and resolves its admitted OKF bundle convention.
+/// Version-2 libraries must carry a recognized `convention_version` (`"0.2"` or `"0.3"`).
+pub(crate) fn read_config_with_convention(
+    root: &Path,
+) -> Result<(Config, knowledge_storage::okf::Convention)> {
+    let (config, document) = read_config_document(root)?;
+    let convention = match config.version {
+        1 => knowledge_storage::okf::Convention::V0_2,
+        2 => match document
+            .get("convention_version")
+            .and_then(serde_json::Value::as_str)
+        {
+            Some(knowledge_core::manifest::CONVENTION_VERSION) => {
+                knowledge_storage::okf::Convention::V0_2
+            }
+            Some(knowledge_core::manifest::CONVENTION_VERSION_0_3) => {
+                knowledge_storage::okf::Convention::V0_3
+            }
+            _ => bail!("unsupported version-2 library manifest convention_version"),
+        },
+        other => bail!("unsupported configuration version {other}"),
+    };
+    Ok((config, convention))
+}
+
 /// Reads a validated marker and retains its unknown JSON fields for an explicit identity upgrade.
 fn read_config_document(root: &Path) -> Result<(Config, serde_json::Value)> {
     check_components(root, Path::new(CONFIG_FILE), true)?;

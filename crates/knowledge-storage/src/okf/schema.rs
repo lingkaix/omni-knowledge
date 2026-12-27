@@ -1,4 +1,4 @@
-//! The selected OpenKit scope schema and Omni-local authoring extensions.
+//! The selected OpenKit scope schema (v1 for OKF 0.2, v2 for OKF 0.3) and Omni authoring rules.
 
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,7 +23,15 @@ const REQUIREMENTS: &[&str] = &[
     "source_reference_shape",
     "review_rules",
 ];
-const ALLOW_LISTS: &[(&str, &[&str], &str, &str)] = &[
+/// Descriptor for one scope-schema allowlist: schema key, known domain, page field, error code.
+type AllowList = (
+    &'static str,
+    &'static [&'static str],
+    &'static str,
+    &'static str,
+);
+
+const ALLOW_LISTS_V1: &[AllowList] = &[
     (
         "allowed_types",
         TYPES,
@@ -32,13 +40,13 @@ const ALLOW_LISTS: &[(&str, &[&str], &str, &str)] = &[
     ),
     (
         "allowed_statuses",
-        STATUS,
+        STATUS_V1,
         "openkit_status",
         "scope_schema.status_not_allowed",
     ),
     (
         "allowed_review_states",
-        REVIEW,
+        REVIEW_V1,
         "review_state",
         "scope_schema.review_state_not_allowed",
     ),
@@ -50,30 +58,85 @@ const ALLOW_LISTS: &[(&str, &[&str], &str, &str)] = &[
     ),
     (
         "allowed_freshness",
-        FRESHNESS,
+        FRESHNESS_V1,
         "freshness",
+        "scope_schema.freshness_not_allowed",
+    ),
+];
+const ALLOW_LISTS_V2: &[AllowList] = &[
+    (
+        "allowed_types",
+        TYPES,
+        "type",
+        "scope_schema.type_not_allowed",
+    ),
+    (
+        "allowed_statuses",
+        STATUS_V2,
+        "status",
+        "scope_schema.status_not_allowed",
+    ),
+    (
+        "allowed_review_states",
+        REVIEW_V2,
+        K_REVIEW_STATE,
+        "scope_schema.review_state_not_allowed",
+    ),
+    (
+        "allowed_sensitivities",
+        SENSITIVITY,
+        K_SENSITIVITY,
+        "scope_schema.sensitivity_not_allowed",
+    ),
+    (
+        "allowed_freshness",
+        FRESHNESS_V2,
+        K_FRESHNESS,
         "scope_schema.freshness_not_allowed",
     ),
 ];
 
 /// A parsed and checked schema, with only the policies this validator implements.
 pub(super) struct ScopeSchema {
+    convention: Convention,
     allowed: BTreeMap<&'static str, BTreeSet<String>>,
     authoring: BTreeMap<String, Vec<&'static str>>,
     fired_events: BTreeSet<String>,
 }
 
 impl ScopeSchema {
-    /// Loads the optional project policy or uses the pinned OpenKit default.
+    /// Select the allowlist descriptors matching the active bundle convention.
+    fn allow_lists(convention: Convention) -> &'static [AllowList] {
+        match convention {
+            Convention::V0_2 => ALLOW_LISTS_V1,
+            Convention::V0_3 => ALLOW_LISTS_V2,
+        }
+    }
+
+    /// Loads the optional project policy or uses the pinned OpenKit default for `convention`.
     /// An unreadable or invalid supplied policy cannot silently fall back to defaults.
-    pub(super) fn load(schema: Option<&str>, report: &mut Report) -> Option<Self> {
+    pub(super) fn load(
+        convention: Convention,
+        schema: Option<&str>,
+        report: &mut Report,
+    ) -> Option<Self> {
+        let lists = Self::allow_lists(convention);
+        let expected_version = match convention {
+            Convention::V0_2 => SCHEMA_VERSION_V1,
+            Convention::V0_3 => SCHEMA_VERSION_V2,
+        };
+        let expected_profile = match convention {
+            Convention::V0_2 => PROFILE_V1,
+            Convention::V0_3 => PROFILE_V2,
+        };
         let mut result = Self {
+            convention,
             allowed: BTreeMap::new(),
             authoring: BTreeMap::new(),
             fired_events: BTreeSet::new(),
         };
         let Some(schema) = schema else {
-            for &(_, choices, field, _) in ALLOW_LISTS {
+            for &(_, choices, field, _) in lists {
                 let choices = choices
                     .iter()
                     .copied()
@@ -84,15 +147,15 @@ impl ScopeSchema {
             }
             return Some(result);
         };
-        let Ok(fields) =
-            yaml::mapping(schema).inspect_err(|code| report.error(code, "scope_schema"))
+        let Ok(fields) = yaml::mapping(schema, convention)
+            .inspect_err(|code| report.error(code, "scope_schema"))
         else {
             return None;
         };
         let error_count = report.errors.len();
         match string(fields.get("schema_version")) {
             None => report.error("scope_schema.missing_schema_version", "schema_version"),
-            Some(VERSION) => {}
+            Some(found) if found == expected_version => {}
             Some(_) => report.error("scope_schema.version_mismatch", "schema_version"),
         }
         if fields.contains_key("status") && string(fields.get("status")) != Some("active") {
@@ -108,7 +171,7 @@ impl ScopeSchema {
         }
         for (field, supported, complete) in [
             ("extension_points", EXTENSIONS, false),
-            ("validation_rules", &[PROFILE][..], true),
+            ("validation_rules", &[expected_profile][..], true),
             ("review_requirements", REQUIREMENTS, true),
         ] {
             if fields.contains_key(field)
@@ -121,9 +184,9 @@ impl ScopeSchema {
             }
         }
         if let Some(features) = fields.get("requiredFeatures") {
-            validate_features(features, "requiredFeatures", report);
+            validate_features(features, "requiredFeatures", false, report);
         }
-        for &(key, known, field, _) in ALLOW_LISTS {
+        for &(key, known, field, _) in lists {
             let Some(values) = strings(fields.get(key)) else {
                 report.error("scope_schema.invalid_list_field", key);
                 continue;
@@ -131,11 +194,11 @@ impl ScopeSchema {
             if values.is_empty() {
                 report.error("scope_schema.empty_allowed_values", key);
             }
-            if field == "type"
-                && values
-                    .iter()
-                    .any(|value| matches!(*value, "Procedure" | "Playbook"))
-            {
+            let skill_owned = |value: &str| match convention {
+                Convention::V0_2 => matches!(value, "Procedure" | "Playbook"),
+                Convention::V0_3 => value == "Procedure",
+            };
+            if field == "type" && values.iter().any(|value| skill_owned(value)) {
                 report.error("scope_schema.procedure_owned_by_skill", key);
             }
             // As in OpenKit, a scope may opt in to additional domain types by name.
@@ -202,57 +265,92 @@ impl ScopeSchema {
 
     /// Applies domain checks, scope narrowing, and any explicitly enabled authoring rules.
     pub(super) fn validate(&self, fields: &Mapping, check: Check, report: &mut Report) {
+        let (
+            applies_to_key,
+            basis_key,
+            last_checked_key,
+            confidence_key,
+            conflict_key,
+            subjects_key,
+            schema_version_key,
+            expected_version,
+        ) = match self.convention {
+            Convention::V0_2 => (
+                "applies_to",
+                "basis",
+                "last_checked_at",
+                "confidence",
+                "conflict_status",
+                "subject_refs",
+                "schema_version",
+                SCHEMA_VERSION_V1,
+            ),
+            Convention::V0_3 => (
+                K_APPLIES_TO,
+                K_BASIS,
+                K_LAST_CHECKED_AT,
+                K_CONFIDENCE,
+                K_CONFLICT_STATUS,
+                K_SUBJECT_REFS,
+                K_SCHEMA_VERSION,
+                SCHEMA_VERSION_V2,
+            ),
+        };
         let kind = string(fields.get("type"));
-        if matches!(kind, Some("Procedure" | "Playbook")) {
+        let skill_owned = match self.convention {
+            Convention::V0_2 => matches!(kind, Some("Procedure" | "Playbook")),
+            Convention::V0_3 => kind == Some("Procedure"),
+        };
+        if skill_owned {
             report.error("scope_schema.procedure_owned_by_skill", "type");
         }
         if matches!(kind, Some("Rule" | "Effect" | "Objective"))
-            && !strings(fields.get("applies_to")).is_some_and(|values| !values.is_empty())
+            && !strings(fields.get(applies_to_key)).is_some_and(|values| !values.is_empty())
         {
-            report.error("scope_schema.invalid_applies_to", "applies_to");
+            report.error("scope_schema.invalid_applies_to", applies_to_key);
         }
         if kind == Some("Effect") {
-            if string(fields.get("basis")).is_none() {
-                report.error("scope_schema.invalid_effect_basis", "basis");
+            if string(fields.get(basis_key)).is_none() {
+                report.error("scope_schema.invalid_effect_basis", basis_key);
             }
-            if !string(fields.get("last_checked_at")).is_some_and(timestamp) {
-                report.error("scope_schema.invalid_effect_last_check", "last_checked_at");
+            if !string(fields.get(last_checked_key)).is_some_and(timestamp) {
+                report.error("scope_schema.invalid_effect_last_check", last_checked_key);
             }
         }
         if kind == Some("Claim")
             && !fields
-                .get("confidence")
+                .get(confidence_key)
                 .and_then(Value::as_f64)
-                .is_some_and(|number| (0.0..=1.0).contains(&number))
+                .is_some_and(|number| number.is_finite() && (0.0..=1.0).contains(&number))
         {
-            report.error("scope_schema.invalid_confidence", "confidence");
+            report.error("scope_schema.invalid_confidence", confidence_key);
         }
         if matches!(kind, Some("Claim" | "Observation"))
-            && let Some(conflict) = fields.get("conflict_status")
+            && let Some(conflict) = fields.get(conflict_key)
             && !matches!(conflict.as_str(), Some("unresolved" | "resolved"))
         {
-            report.error("scope_schema.invalid_conflict_status", "conflict_status");
+            report.error("scope_schema.invalid_conflict_status", conflict_key);
         }
         if kind == Some("Observation")
-            && (fields.contains_key("conflict_status") || fields.contains_key("subject_refs"))
-            && !strings(fields.get("subject_refs")).is_some_and(|values| {
+            && (fields.contains_key(conflict_key) || fields.contains_key(subjects_key))
+            && !strings(fields.get(subjects_key)).is_some_and(|values| {
                 !values.is_empty()
                     && values
                         .iter()
                         .all(|value| references::openkit_reference(value, false))
             })
         {
-            report.error("scope_schema.invalid_conflict_subjects", "subject_refs");
+            report.error("scope_schema.invalid_conflict_subjects", subjects_key);
         }
-        for &(_, _, field, code) in ALLOW_LISTS {
+        for &(_, _, field, code) in Self::allow_lists(self.convention) {
             if let Some(value) = string(fields.get(field))
                 && !self.allowed[field].contains(value)
             {
                 report.error(code, field);
             }
         }
-        if string(fields.get("schema_version")) != Some(VERSION) {
-            report.error("scope_schema.version_mismatch", "schema_version");
+        if string(fields.get(schema_version_key)) != Some(expected_version) {
+            report.error("scope_schema.version_mismatch", schema_version_key);
         }
         if let Some(value) = fields.get("supersedes")
             && !strings(Some(value)).is_some_and(|ids| ids.iter().all(|id| references::page_id(id)))

@@ -967,3 +967,34 @@ fn repeated_codec_failures_keep_a_fixed_input_free_diagnostic() {
     assert_eq!(left, right);
     assert_eq!(left.to_string(), right.to_string());
 }
+
+/// Version-2 manifests with OKF 0.3 stay editable and preserve their convention and extensions.
+#[test]
+fn okf_0_3_convention_version_is_editable_and_preserves_extensions() {
+    let bytes = replace_once(
+        &compact_v2(r#""Shelf""#),
+        r#""convention_version":"0.2"}"#,
+        r#""convention_version":"0.3","ext":{"nested":{"exact":1e2,"note":"kept"}}}"#,
+    );
+    let document = admit_ok(bytes.as_bytes());
+    assert_eq!(document.state(), ManifestState::EditableV2);
+    assert_eq!(document.version(), Some(2));
+    assert_eq!(document.field_json("convention_version"), Some(r#""0.3""#));
+    let renamed = document.with_name("Shared Notebook").expect("rename 0.3");
+    assert_eq!(renamed.state(), ManifestState::EditableV2);
+    assert_eq!(renamed.field_json("convention_version"), Some(r#""0.3""#));
+    assert_raw_fields_preserved(
+        bytes.as_bytes(),
+        renamed.original_bytes(),
+        "Shared Notebook",
+    );
+
+    for unsupported in [r#"0.3"#, r#""OKF 0.3""#, r#""0.4""#, r#""0.1""#] {
+        let candidate = replace_once(
+            &compact_v2(r#""Shelf""#),
+            r#""convention_version":"0.2""#,
+            &format!(r#""convention_version":{unsupported}"#),
+        );
+        assert_read_only(&candidate, ManifestState::UnsupportedSemantics, Some(2));
+    }
+}

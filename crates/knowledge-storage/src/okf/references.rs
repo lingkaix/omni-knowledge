@@ -1,6 +1,6 @@
 //! Syntax and bundle-local checks for provenance and Markdown links.
 
-use super::{Report, Value, add_diagnostic, string};
+use super::{Convention, Report, Value, add_diagnostic, mapping_list, string};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use pulldown_cmark::{Event, Options, Parser, Tag};
 use std::collections::BTreeSet;
@@ -154,9 +154,11 @@ fn safe_segment(segment: &str) -> bool {
 /// Validates source attribution and finds Markdown links without treating code examples as links.
 /// Targets are checked through the caller's selected bundle and never fetched remotely.
 pub(super) fn links(
+    convention: Convention,
     path: &str,
     body: &str,
     sources: Option<&Value>,
+    superseded_by: Option<&str>,
     target_exists: &mut impl FnMut(&str) -> bool,
     report: &mut Report,
 ) -> BTreeSet<String> {
@@ -166,7 +168,13 @@ pub(super) fn links(
         report,
         checked: BTreeSet::new(),
     };
-    let labels = checker.sources(sources);
+    let labels = match convention {
+        Convention::V0_2 => checker.sources_v1(sources),
+        Convention::V0_3 => checker.sources_v2(sources),
+    };
+    if let Some(target) = superseded_by {
+        checker.target(target, "superseded_by", false);
+    }
     for event in Parser::new_ext(body, Options::ENABLE_OLD_FOOTNOTES) {
         match event {
             Event::FootnoteReference(label) if !labels.contains(label.as_ref()) => {
@@ -188,8 +196,8 @@ struct Links<'a, F> {
 }
 
 impl<F: FnMut(&str) -> bool> Links<'_, F> {
-    /// Checks source entries and collects the unique optional labels used by footnotes.
-    fn sources<'a>(&mut self, sources: Option<&'a Value>) -> BTreeSet<&'a str> {
+    /// Checks retained OKF 0.2 source entries and collects unique optional labels for footnotes.
+    fn sources_v1<'a>(&mut self, sources: Option<&'a Value>) -> BTreeSet<&'a str> {
         let mut labels = BTreeSet::new();
         let Some(sources) = sources else {
             return labels;
@@ -210,6 +218,25 @@ impl<F: FnMut(&str) -> bool> Links<'_, F> {
             } else {
                 self.report.error("okf.invalid_source_resource", "sources");
             }
+            if let Some(value) = fields.get("id") {
+                match string(Some(value)) {
+                    Some(label) if labels.insert(label) => {}
+                    Some(_) => self.report.error("okf.duplicate_source_id", "sources"),
+                    None => self.report.error("okf.invalid_source_id", "sources"),
+                }
+            }
+        }
+        labels
+    }
+
+    /// Collects unique optional OKF 0.3 source labels (bare mapping or list) for footnote checks.
+    /// Resource syntax is already validated by profile v2 without probing local filesystem paths.
+    fn sources_v2<'a>(&mut self, sources: Option<&'a Value>) -> BTreeSet<&'a str> {
+        let mut labels = BTreeSet::new();
+        let Some(entries) = sources.and_then(mapping_list) else {
+            return labels;
+        };
+        for fields in entries {
             if let Some(value) = fields.get("id") {
                 match string(Some(value)) {
                     Some(label) if labels.insert(label) => {}

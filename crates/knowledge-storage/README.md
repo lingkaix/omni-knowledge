@@ -13,8 +13,8 @@ It consumes the existing process admission account and [local Git seam](../knowl
 Native authorized context comes from the actual service owner, never a manifest declaration, wire boolean or recovery record.
 The [M1 native consumer freeze](m1-interface.md) gives compatible compiled calls and exact migration notes for the seven corrections of review subject `24f1d9f3535f3d932b8858883a0099bd2bd2a31d`.
 
-`okf` checks caller-supplied page and schema bytes against the [local OKF contract](../../docs/specs/storage.md#local-okf-validation).
-The caller supplies selected bundle link checks.
+`okf` checks caller-supplied page and schema bytes against the [local OKF contract](../../docs/specs/storage.md#local-okf-validation) for both retained OKF 0.2 (`openkit-knowledge-profile-v1` / `openkit-scope-knowledge-schema-v1`) and shared OKF 0.3 (`openkit-knowledge-profile-v2` / `openkit-scope-knowledge-schema-v2`) bundles.
+The default entry points stay pinned to OKF 0.2; callers validating or projecting an OKF 0.3 bundle select `Convention::V0_3` explicitly through the `*_with_convention` functions and supply bundle link checks.
 The validator reports conformance and never installs or rewrites bytes.
 The body editor uses `okf::authored_header` to compare exact front matter, including delimiters and line endings.
 

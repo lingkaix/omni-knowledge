@@ -95,15 +95,16 @@ Changing the policy invalidates the native search generation even when the origi
 
 ## Pages And Source Pointers
 
-`pages/` is the Open Knowledge Format (OKF) 0.2 bundle root.
-New libraries put the version declaration in `pages/index.md` and the bundle update history in `pages/log.md`.
+`pages/` (or mapped `wiki/`) is the Open Knowledge Format (OKF) bundle root, supporting retained OKF 0.2 and shared OKF 0.3 bundles.
+New libraries default to OKF 0.2 with `okf_version: "0.2"` in `pages/index.md` and bundle update history in `pages/log.md`.
 At any depth the names `index.md` and `log.md` are reserved for navigation and history.
-The bundle root index must declare `okf_version: "0.2"` as its only frontmatter field.
+In an OKF 0.2 bundle, the bundle root index declares `okf_version: "0.2"` as its only frontmatter field.
+In an OKF 0.3 bundle, the bundle root `index.md` may carry optional frontmatter with a `<major>.<minor>` `okf_version` string, optional string `title`, `description`, and `license` fields, and preserved unknown extension keys; nested `index.md` files (including under a `pages/` subdirectory) and all `log.md` files carry no frontmatter.
 Library-root navigation and history remain outside the bundle.
 
 ### Local OKF validation
 
-The local `omni validate pages/<path>.md` command checks authored bytes against `openkit-knowledge-profile-v1` and the selected scope schema.
+The local `omni validate pages/<path>.md` (or `wiki/<path>.md` for a `wiki` text root) command checks authored bytes against the selected library's convention: `openkit-knowledge-profile-v1` with `openkit-scope-knowledge-schema-v1` for OKF 0.2, or `openkit-knowledge-profile-v2` with `openkit-scope-knowledge-schema-v2` for OKF 0.3.
 It reports `scope-schema-valid` for a conforming concept, `reserved` for valid navigation or history, and `invalid` with typed errors for failed checks.
 A failed check produces a nonzero command status.
 Validation preserves authored bytes and existing index eligibility.
@@ -111,32 +112,46 @@ It makes no changes to page retrieval, publishing, or ownership.
 
 The OpenKit parser recognizes a frontmatter opener only as `---\n` at the start of the document.
 It then searches the remaining bytes for the closing pattern `\n---\n`.
+Frontmatter parses as one YAML 1.2 mapping with unique string keys and a bounded alias expansion budget, and OKF 0.3 bundles also reject custom YAML tags.
+Each reader may refuse an oversized or over-expanded document under its own local safety limit with a diagnostic naming that limit rather than the shared profile (such as `okf.yaml_too_large` or `okf.yaml_expansion_limit` in Omni, or an alias-count limit in OpenKit); cross-reader verdict agreement applies inside both readers' limits.
 Reserved headings and log entries are recognized in source text using the OpenKit line patterns.
 An index needs a nonempty ATX heading with one through six hash characters.
 A log needs a nonempty one-hash heading and at least one two-hash date group.
 Each group needs a plain `YYYY-MM-DD` date and a nonempty asterisk entry.
 Groups must appear in nonincreasing date order.
-OpenKit permits version frontmatter when the index concept ID is `index`, including when it derives that ID by stripping through the first `/pages/` in the bundle-relative path.
+For retained OKF 0.2 bundles, OpenKit permits version frontmatter when the index concept ID is `index`, including when it derives that ID by stripping through the first `/pages/` in the bundle-relative path; OKF 0.3 permits frontmatter only at the bundle-root `index.md`.
 
-The profile requires `type`, `title`, `schema_version`, `openkit_status`, `scope`, `required_features`, `source_refs`, `review_state`, `sensitivity`, `freshness`, `created_at`, and `updated_at`.
-The schema version is `openkit-scope-knowledge-schema-v1`.
-The two required features are `openkit.knowledge-owner-scope.v1` and `openkit.knowledge-git-notebook.v1`.
+For OKF 0.2 (`openkit-knowledge-profile-v1`), the profile requires `type`, `title`, `schema_version`, `openkit_status`, `scope`, `required_features`, `source_refs`, `review_state`, `sensitivity`, `freshness`, `created_at`, and `updated_at`.
+The v1 schema version is `openkit-scope-knowledge-schema-v1`, and `openkit_status` owns lifecycle and determines the optional OKF `status` projection.
+
+For OKF 0.3 (`openkit-knowledge-profile-v2`), the profile requires `type`, `title`, `status`, `sources`, `generated`, `x-openkit-schema-version`, `x-openkit-scope`, `x-openkit-required-features`, `x-openkit-review-state`, `x-openkit-sensitivity`, and `x-openkit-freshness`.
+The v2 schema version is `openkit-scope-knowledge-schema-v2`.
+`status` is `draft`, `stable`, or `deprecated`, and optional `superseded_by` is valid only when `status` is `deprecated`.
+A `deprecated` page with a nonempty `superseded_by` projects to `superseded`; without it, `archived`.
+`x-openkit-review-state` is `user-authored`, `delegated`, or `accepted`, and `x-openkit-freshness` is `evergreen`, `stale`, or `unknown`.
+`generated` requires a nonempty `by` actor and an OKF 0.3 timestamp `at` (RFC 3339 date-time with explicit offset, or date-only `YYYY-MM-DD` interpreted as `00:00:00Z`).
+Optional `verified` (single mapping or list of mappings), `stale_after`, `usage_window`, and `sources[].last_modified` use the same OKF 0.3 timestamp rules; an unparsable `stale_after` is never treated as fresh.
+Advisory trust tiers derive only from current `verified` events (`verified.at >= generated.at`), with `human:` giving `human-reviewed` and other actors giving `machine-confirmed`; older verification events remain as history.
+`sources` accepts a list of mappings or a bare mapping, each declaring a nonempty governed `resource` (`source:ks_…`, `openkit:page/…`, or `http(s)://…`) and optional unique `id` for Markdown `[^id]` footnotes.
+Domain fields in profile v2 use `x-openkit-applies-to`, `x-openkit-basis`, `x-openkit-last-checked-at`, `x-openkit-confidence`, `x-openkit-conflict-status`, and `x-openkit-subject-refs`.
+
+Both profiles require the two v1 features `openkit.knowledge-owner-scope.v1` and `openkit.knowledge-git-notebook.v1`.
 Unknown required features fail validation.
-`openkit_status` owns lifecycle and determines the optional OKF `status` projection.
-`scope` uses the form `{kind: workspace, workspaceId: "ws_…"}`.
+The owner scope uses `{kind: workspace, workspaceId: "ws_…"}` matching the selected library's portable Workspace ID.
 The portable Workspace ID is `ws_` followed by the UUIDv5 of `omni:library:<native UUID>` in namespace `41710f31-94f8-5e51-9589-1744ce75680d`.
 The name uses the lowercase hyphenated native UUID.
 Moving or copying a library with the same native ID preserves this mapping.
-The mapping conveys identity only.
+The mapping conveys identity only; a valid page alone grants no retrieval or write access.
 
-The default schema admits Entity, Rule, Decision, Observation, SourceSummary, Claim, Effect, Objective, Topic, KnowledgePage, Lesson, Proposal, Index, and Log.
-The selected library can supply `schema/scope-schema.yaml` with the same version and its `allowed_types`, `allowed_statuses`, `allowed_review_states`, `allowed_sensitivities`, and `allowed_freshness` lists.
-Procedure and Playbook belong outside `pages/`.
-Rule, Effect, and Objective require nonempty `applies_to` lists.
-Effect also requires descriptive `basis` and an offset timestamp in `last_checked_at`.
-Claim requires a finite `confidence` from zero through one.
-An Observation with a conflict assessment requires canonical OpenKit references in `subject_refs`.
-When present on a Claim or Observation, `conflict_status` is `unresolved` or `resolved`.
+The default schema admits Entity, Rule, Decision, Observation, SourceSummary, Claim, Effect, Objective, Topic, KnowledgePage, Lesson, Proposal, Index, and Log, and omits `restricted` from default `allowed_sensitivities`.
+The selected library can supply `schema/scope-schema.yaml` with the matching version (`openkit-scope-knowledge-schema-v1` for 0.2 or `openkit-scope-knowledge-schema-v2` for 0.3) and its `allowed_types`, `allowed_statuses`, `allowed_review_states`, `allowed_sensitivities`, and `allowed_freshness` lists.
+In OKF 0.2 bundles, Procedure and Playbook belong outside the bundle.
+In OKF 0.3 bundles, Procedure belongs outside the bundle in Skills, while a custom v2 scope schema may include Playbook in `allowed_types` without changing the default type list.
+Rule, Effect, and Objective require nonempty `applies_to` (`x-openkit-applies-to` in v2) lists.
+Effect also requires descriptive `basis` (`x-openkit-basis`) and an offset date-time timestamp in `last_checked_at` (`x-openkit-last-checked-at`).
+Claim requires a finite `confidence` (`x-openkit-confidence`) from zero through one.
+An Observation with a conflict assessment requires canonical OpenKit references in `subject_refs` (`x-openkit-subject-refs`).
+When present on a Claim or Observation, `conflict_status` (`x-openkit-conflict-status`) is `unresolved` or `resolved`.
 `supersedes` carries authored page IDs such as `topic/older-rule`.
 Omni resolves these IDs to Markdown files under the selected manifest text root.
 
@@ -157,8 +172,8 @@ A Markdown link such as `/path.md` resolves from the bundle root, and `./path.md
 Missing in-bundle targets produce warnings.
 Paths that leave the bundle fail validation.
 Link checks use the selected library only and make no network requests.
-`source_refs` shape checks leave target resolution and digest verification to the reference owner.
-All unknown optional YAML remains in the authored bytes.
+Governed citation shape checks leave target resolution and digest verification to the reference owner.
+All unknown optional YAML, including nested keys inside `sources`, `generated`, `verified`, and root `index.md`, remains in the authored bytes.
 
 ### Page and asset annotations
 

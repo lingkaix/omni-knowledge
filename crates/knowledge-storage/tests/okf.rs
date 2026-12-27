@@ -618,3 +618,793 @@ fn published_reference_resolution_retains_canonical_pins() {
     );
     assert!(registered_source_reference(&format!("source:{source}@sha256:bad")).is_none());
 }
+
+const SCHEMA_V2: &str = "schema_version: openkit-scope-knowledge-schema-v2
+status: \"active\"
+allowed_types: [Entity, Rule, Decision, Observation, SourceSummary, Claim, Effect, Objective, Topic, KnowledgePage, Lesson, Proposal, Index, Log]
+allowed_statuses: [draft, stable, deprecated]
+allowed_review_states: [user-authored, delegated, accepted]
+allowed_sensitivities: [public, normal, internal, confidential]
+allowed_freshness: [evergreen, stale, unknown]
+validation_rules: [openkit-knowledge-profile-v2]
+fired_events: ['tag:v0.3.0']
+required_authoring_fields: {Rule: [enforced_by]}
+";
+
+/// Builds a conforming OKF 0.3 (OpenKit profile v2) page for focused field and lifecycle checks.
+fn page_v2(kind: &str, status: &str, extra: &str, body: &str) -> String {
+    format!(
+        "---
+type: {kind}
+title: Shared notebook rule
+status: {status}
+sources:
+  - id: basis
+    resource: openkit:page/workspace/{}/kb_018fd2fb-90e5-7000-8000-000000000001/rules/ground
+    x-acme-source-rank: 42
+generated: {{ by: \"human:curator\", at: \"2026-12-20T09:00:00Z\", x-acme-run: r7 }}
+x-openkit-schema-version: openkit-scope-knowledge-schema-v2
+x-openkit-scope: {{ kind: workspace, workspaceId: {} }}
+x-openkit-required-features: [openkit.knowledge-owner-scope.v1, openkit.knowledge-git-notebook.v1]
+x-openkit-review-state: accepted
+x-openkit-sensitivity: normal
+x-openkit-freshness: evergreen
+{extra}---
+{body}",
+        workspace_id(LIBRARY),
+        workspace_id(LIBRARY),
+    )
+}
+
+/// OKF 0.3 root index admits bundle metadata and extensions while rejecting nested frontmatter.
+#[test]
+fn okf_0_3_reserved_documents_match_openkit_rules() {
+    use knowledge_storage::okf::{Convention, validate_with_convention};
+
+    let root_with_meta = "---
+okf_version: \"0.3\"
+title: Team notebook
+description: Shared rules and decisions for one Workspace.
+license: CC-BY-4.0
+x-acme-owner: platform
+---
+# Team Knowledge
+
+* [Rules](rules/index.md)
+";
+    let report = validate_with_convention(
+        Convention::V0_3,
+        LIBRARY,
+        "index.md",
+        root_with_meta,
+        None,
+        Check::Existing,
+        |_| true,
+    );
+    assert_eq!(report.conformance, Conformance::Reserved);
+    assert!(report.errors.is_empty());
+
+    let root_bare = "# Team Knowledge\n";
+    let bare_report = validate_with_convention(
+        Convention::V0_3,
+        LIBRARY,
+        "index.md",
+        root_bare,
+        None,
+        Check::Existing,
+        |_| false,
+    );
+    assert_eq!(bare_report.conformance, Conformance::Reserved);
+
+    let future_version = "---\nokf_version: \"0.4\"\ntitle: Future\n---\n# Future\n";
+    let future_report = validate_with_convention(
+        Convention::V0_3,
+        LIBRARY,
+        "index.md",
+        future_version,
+        None,
+        Check::Existing,
+        |_| false,
+    );
+    assert_eq!(future_report.conformance, Conformance::Reserved);
+
+    let bad_title = "---\nokf_version: \"0.3\"\ntitle: 42\n---\n# Index\n";
+    error(
+        &validate_with_convention(
+            Convention::V0_3,
+            LIBRARY,
+            "index.md",
+            bad_title,
+            None,
+            Check::Existing,
+            |_| false,
+        ),
+        "okf.invalid_index_frontmatter",
+        "title",
+    );
+
+    let nested_pages = validate_with_convention(
+        Convention::V0_3,
+        LIBRARY,
+        "guide/pages/index.md",
+        root_with_meta,
+        None,
+        Check::Existing,
+        |_| false,
+    );
+    error(&nested_pages, "okf.reserved_frontmatter", "frontmatter");
+
+    let log_valid = "# Update Log\n\n## 2026-12-26\n* **Update**: Synced notebook.\n";
+    let log_report = validate_with_convention(
+        Convention::V0_3,
+        LIBRARY,
+        "log.md",
+        log_valid,
+        None,
+        Check::Existing,
+        |_| false,
+    );
+    assert_eq!(log_report.conformance, Conformance::Reserved);
+}
+
+/// OKF 0.3 pages distinguish active rules, deprecated/superseded pages, restricted pages, and trust tiers.
+#[test]
+fn okf_0_3_shared_examples_validate_and_project_lifecycle_and_trust() {
+    use knowledge_storage::okf::{
+        Convention, TrustTier, inspect_published_page_with_convention,
+        local_rg_page_current_with_convention, observation_conflict_subjects_with_convention,
+        schema_allows_bwm_with_convention, validate_scope_schema_with_convention,
+        validate_with_convention,
+    };
+    use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+    assert_eq!(
+        validate_scope_schema_with_convention(Convention::V0_3, LIBRARY, SCHEMA_V2).conformance,
+        Conformance::ScopeSchemaValid
+    );
+    assert!(schema_allows_bwm_with_convention(
+        Convention::V0_3,
+        SCHEMA_V2
+    ));
+
+    let now = OffsetDateTime::parse("2026-12-27T00:00:00Z", &Rfc3339).unwrap();
+
+    // Active scoped Rule with applicability, citation, relative and root links, and unknown keys.
+    let active_rule = page_v2(
+        "Rule",
+        "stable",
+        "x-openkit-applies-to: [check:calibration]\n\
+         verified:\n  - { by: \"human:reviewer\", at: \"2026-12-21T09:00:00Z\", x-ticket: T-1 }\n\
+         scope: ordinary-unknown-key\n\
+         freshness: quarterly\n\
+         x-openkit-future-note: kept\n",
+        "# Calibration rule\n\nEvidence.[^basis]\n\n[Rel](./ground.md) [Root](/rules/ground.md)\n",
+    );
+    let mut probed = Vec::new();
+    let rule_page = inspect_published_page_with_convention(
+        Convention::V0_3,
+        LIBRARY,
+        "rules/calibration.md",
+        &active_rule,
+        Some(SCHEMA_V2),
+        |target| {
+            probed.push(target.to_owned());
+            target == "rules/ground.md"
+        },
+    )
+    .expect("active v2 Rule must conform");
+    assert_eq!(probed, ["rules/ground.md"]);
+    assert!(rule_page.is_rule);
+    assert_eq!(rule_page.status, "stable");
+    assert_eq!(rule_page.openkit_status, "active");
+    assert_eq!(rule_page.applies_to, ["check:calibration"]);
+    assert_eq!(rule_page.trust_tier, TrustTier::HumanReviewed);
+    assert!(rule_page.visible_sensitivity());
+    assert!(rule_page.eligible(now, false));
+    assert!(local_rg_page_current_with_convention(
+        Convention::V0_3,
+        LIBRARY,
+        "rules/calibration.md",
+        &active_rule,
+        Some(SCHEMA_V2),
+        now,
+        |_| true,
+    ));
+
+    // Deprecated page with a successor projects to superseded and cannot become active.
+    let deprecated = page_v2(
+        "Decision",
+        "deprecated",
+        "superseded_by: /decisions/current.md\n\
+         verified: { by: \"human:older\", at: \"2026-12-19T00:00:00Z\" }\n",
+        "# Old decision\n",
+    );
+    let retired = inspect_published_page_with_convention(
+        Convention::V0_3,
+        LIBRARY,
+        "decisions/old.md",
+        &deprecated,
+        Some(SCHEMA_V2),
+        |target| target == "decisions/current.md",
+    )
+    .expect("deprecated page with successor must conform");
+    assert_eq!(retired.status, "deprecated");
+    assert_eq!(retired.openkit_status, "superseded");
+    assert_eq!(
+        retired.superseded_by.as_deref(),
+        Some("/decisions/current.md")
+    );
+    // Older verification before generated.at stays as history and yields Unverified.
+    assert_eq!(retired.trust_tier, TrustTier::Unverified);
+    assert!(!retired.eligible(now, false));
+    assert!(retired.eligible(now, true));
+    assert!(!local_rg_page_current_with_convention(
+        Convention::V0_3,
+        LIBRARY,
+        "decisions/old.md",
+        &deprecated,
+        Some(SCHEMA_V2),
+        now,
+        |_| true,
+    ));
+
+    // Restricted page fails default schema, passes explicit schema, yet stays invisible to search.
+    let restricted_text = page_v2(
+        "Entity",
+        "stable",
+        "verified: { by: \"process:nightly\", at: \"2026-12-21\" }\n",
+        "# Restricted\n",
+    )
+    .replace(
+        "x-openkit-sensitivity: normal",
+        "x-openkit-sensitivity: restricted",
+    );
+    let default_rejected = validate_with_convention(
+        Convention::V0_3,
+        LIBRARY,
+        "secret.md",
+        &restricted_text,
+        None,
+        Check::Existing,
+        |_| false,
+    );
+    error(
+        &default_rejected,
+        "scope_schema.sensitivity_not_allowed",
+        "x-openkit-sensitivity",
+    );
+    let restricted_schema = SCHEMA_V2.replace(
+        "[public, normal, internal, confidential]",
+        "[public, normal, internal, confidential, restricted]",
+    );
+    let restricted = inspect_published_page_with_convention(
+        Convention::V0_3,
+        LIBRARY,
+        "secret.md",
+        &restricted_text,
+        Some(&restricted_schema),
+        |_| false,
+    )
+    .expect("restricted page conforms under explicit schema");
+    assert_eq!(restricted.sensitivity, "restricted");
+    assert_eq!(restricted.trust_tier, TrustTier::MachineConfirmed);
+    assert!(!restricted.visible_sensitivity());
+    assert!(!restricted.eligible(now, false));
+    assert!(!restricted.eligible(now, true));
+
+    // Stale page (via x-openkit-freshness: stale or date-only stale_after) cannot appear active.
+    let stale_text = page_v2(
+        "Entity",
+        "stable",
+        "stale_after: \"2026-12-27\"\n",
+        "# Stale\n",
+    );
+    let stale = inspect_published_page_with_convention(
+        Convention::V0_3,
+        LIBRARY,
+        "stale.md",
+        &stale_text,
+        Some(SCHEMA_V2),
+        |_| false,
+    )
+    .unwrap();
+    assert!(!stale.eligible(now, false));
+    assert!(stale.eligible(now, true));
+    let before = OffsetDateTime::parse("2026-12-26T23:59:59Z", &Rfc3339).unwrap();
+    assert!(stale.eligible(before, false));
+
+    // Unresolved v2 Observation retains its conflict subjects even in draft.
+    let subject = format!(
+        "openkit:page/workspace/{}/kb_018fd2fb-90e5-7000-8000-000000000001/rules/calibration",
+        workspace_id(LIBRARY)
+    );
+    let obs = page_v2(
+        "Observation",
+        "draft",
+        &format!("x-openkit-conflict-status: unresolved\nx-openkit-subject-refs: ['{subject}']\n"),
+        "# Conflict\n",
+    );
+    assert_eq!(
+        observation_conflict_subjects_with_convention(Convention::V0_3, "obs.md", &obs),
+        [subject.as_str()]
+    );
+}
+
+/// Legacy v1 callers stay pinned to OKF 0.2 and never let cross-convention keys drop conflict holds.
+#[test]
+fn convention_isolation_preserves_conflict_holds_and_v1_callers() {
+    use knowledge_storage::okf::{
+        Convention, inspect_published_page_with_convention, local_rg_page_current,
+        observation_conflict_subjects, observation_conflict_subjects_with_convention,
+        schema_allows_bwm, validate_scope_schema,
+    };
+    use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+    let now = OffsetDateTime::parse("2026-12-27T00:00:00Z", &Rfc3339).unwrap();
+    let subject = format!(
+        "openkit:page/workspace/{}/kb_018fd2fb-90e5-7000-8000-000000000001/rules/calibration",
+        workspace_id(LIBRARY)
+    );
+
+    // V1 visible and hidden unresolved Observations keep their subject holds even with inert v2 keys.
+    let v1_visible_obs = page(
+        "Observation",
+        &format!(
+            "conflict_status: unresolved\n\
+             subject_refs: ['{subject}']\n\
+             x-openkit-conflict-status: resolved\n\
+             x-openkit-schema-version: openkit-scope-knowledge-schema-v2\n"
+        ),
+        "# Visible v1 conflict\n",
+    );
+    let projected_v1 =
+        inspect_published_page(LIBRARY, "obs.md", &v1_visible_obs, Some(SCHEMA), |_| false)
+            .expect("v1 Observation with inert v2 keys stays valid in v1");
+    assert_eq!(projected_v1.conflict_subjects, [subject.as_str()]);
+    assert_eq!(
+        observation_conflict_subjects("obs.md", &v1_visible_obs),
+        [subject.as_str()]
+    );
+
+    let v1_hidden_obs = format!(
+        "---\n\
+type: Observation\n\
+openkit_status: draft\n\
+conflict_status: unresolved\n\
+subject_refs: ['{subject}']\n\
+x-openkit-conflict-status: resolved\n\
+---\n\
+# Hidden v1 conflict\n"
+    );
+    assert!(
+        inspect_published_page(LIBRARY, "obs-hidden.md", &v1_hidden_obs, None, |_| false).is_none()
+    );
+    assert_eq!(
+        observation_conflict_subjects("obs-hidden.md", &v1_hidden_obs),
+        [subject.as_str()]
+    );
+
+    // Inverse: V2 visible and hidden unresolved Observations keep their subject holds with inert v1 keys.
+    let v2_visible_obs = page_v2(
+        "Observation",
+        "stable",
+        &format!(
+            "x-openkit-conflict-status: unresolved\n\
+             x-openkit-subject-refs: ['{subject}']\n\
+             conflict_status: resolved\n\
+             openkit_status: archived\n"
+        ),
+        "# Visible v2 conflict\n",
+    );
+    let projected_v2 = inspect_published_page_with_convention(
+        Convention::V0_3,
+        LIBRARY,
+        "obs-v2.md",
+        &v2_visible_obs,
+        Some(SCHEMA_V2),
+        |_| false,
+    )
+    .expect("v2 Observation with inert v1 keys stays valid in v2");
+    assert_eq!(projected_v2.conflict_subjects, [subject.as_str()]);
+    assert_eq!(
+        observation_conflict_subjects_with_convention(
+            Convention::V0_3,
+            "obs-v2.md",
+            &v2_visible_obs
+        ),
+        [subject.as_str()]
+    );
+
+    let v2_hidden_obs = format!(
+        "---\n\
+type: Observation\n\
+status: draft\n\
+x-openkit-conflict-status: unresolved\n\
+x-openkit-subject-refs: ['{subject}']\n\
+conflict_status: resolved\n\
+---\n\
+# Hidden v2 conflict\n"
+    );
+    assert!(
+        inspect_published_page_with_convention(
+            Convention::V0_3,
+            LIBRARY,
+            "obs-v2-hidden.md",
+            &v2_hidden_obs,
+            None,
+            |_| false
+        )
+        .is_none()
+    );
+    assert_eq!(
+        observation_conflict_subjects_with_convention(
+            Convention::V0_3,
+            "obs-v2-hidden.md",
+            &v2_hidden_obs
+        ),
+        [subject.as_str()]
+    );
+
+    // V1 Entity with an inert x-openkit-freshness key and inert custom YAML tag stays valid in v1.
+    let v1_with_inert_keys = page(
+        "Entity",
+        "x-openkit-freshness: stale\nx-custom-tag: !custom inert\n",
+        "# Retained v1 page\n",
+    );
+    let report = validate(
+        LIBRARY,
+        "entity.md",
+        &v1_with_inert_keys,
+        None,
+        Check::Existing,
+        |_| false,
+    );
+    assert_eq!(
+        report.conformance,
+        Conformance::ScopeSchemaValid,
+        "{report:?}"
+    );
+    let projected =
+        inspect_published_page(LIBRARY, "entity.md", &v1_with_inert_keys, None, |_| false)
+            .expect("v1 Entity with inert v2 key and custom tag remains readable");
+    assert!(projected.eligible(now, false));
+    assert!(local_rg_page_current(
+        LIBRARY,
+        "entity.md",
+        &v1_with_inert_keys,
+        None,
+        now,
+        |_| false
+    ));
+
+    // Legacy v1 callers must NOT accept v2 pages or v2 scope schemas implicitly.
+    let v2_entity = page_v2("Entity", "stable", "", "# V2 page\n");
+    assert_eq!(
+        validate(LIBRARY, "v2.md", &v2_entity, None, Check::Existing, |_| {
+            false
+        })
+        .conformance,
+        Conformance::Invalid
+    );
+    assert!(inspect_published_page(LIBRARY, "v2.md", &v2_entity, None, |_| false).is_none());
+    assert_eq!(
+        validate_scope_schema(LIBRARY, SCHEMA_V2).conformance,
+        Conformance::Invalid
+    );
+    assert!(!schema_allows_bwm(SCHEMA_V2));
+}
+
+/// Wrong scope, unknown features, duplicate keys, custom tags, bad citations, and escaping paths fail.
+#[test]
+fn okf_0_3_rejects_identity_authority_yaml_and_escape_violations() {
+    use knowledge_storage::okf::{Convention, validate_with_convention};
+
+    // Wrong workspace scope.
+    let wrong_ws = page_v2("Entity", "stable", "", "# Wrong\n").replace(
+        &workspace_id(LIBRARY),
+        "ws_00000000-0000-5000-8000-000000000001",
+    );
+    error(
+        &validate_with_convention(
+            Convention::V0_3,
+            LIBRARY,
+            "wrong.md",
+            &wrong_ws,
+            Some(SCHEMA_V2),
+            Check::Existing,
+            |_| false,
+        ),
+        "profile.scope_mismatch",
+        "x-openkit-scope",
+    );
+
+    // Unknown required feature.
+    let unknown_feat = page_v2("Entity", "stable", "", "# Feat\n").replace(
+        "openkit.knowledge-git-notebook.v1]",
+        "openkit.knowledge-git-notebook.v1, openkit.future.v1]",
+    );
+    error(
+        &validate_with_convention(
+            Convention::V0_3,
+            LIBRARY,
+            "feat.md",
+            &unknown_feat,
+            Some(SCHEMA_V2),
+            Check::Existing,
+            |_| false,
+        ),
+        "profile.unsupported_required_feature",
+        "x-openkit-required-features",
+    );
+
+    // Duplicate YAML key.
+    let dup = page_v2("Entity", "stable", "title: Duplicate\n", "# Dup\n");
+    error(
+        &validate_with_convention(
+            Convention::V0_3,
+            LIBRARY,
+            "dup.md",
+            &dup,
+            Some(SCHEMA_V2),
+            Check::Existing,
+            |_| false,
+        ),
+        "okf.invalid_yaml",
+        "frontmatter",
+    );
+
+    // Custom YAML tag.
+    let custom_tag = page_v2("Entity", "stable", "x-tag: !custom value\n", "# Tag\n");
+    error(
+        &validate_with_convention(
+            Convention::V0_3,
+            LIBRARY,
+            "tag.md",
+            &custom_tag,
+            Some(SCHEMA_V2),
+            Check::Existing,
+            |_| false,
+        ),
+        "okf.custom_yaml_tag",
+        "frontmatter",
+    );
+
+    // Relative path in governed sources[].resource is rejected (must use scoped reference or URL).
+    let local_source = page_v2("Entity", "stable", "", "# Local source\n").replace(
+        &format!(
+            "openkit:page/workspace/{}/kb_018fd2fb-90e5-7000-8000-000000000001/rules/ground",
+            workspace_id(LIBRARY)
+        ),
+        "./ground.md",
+    );
+    error(
+        &validate_with_convention(
+            Convention::V0_3,
+            LIBRARY,
+            "local-src.md",
+            &local_source,
+            Some(SCHEMA_V2),
+            Check::Existing,
+            |_| panic!("governed source ref must not probe filesystem"),
+        ),
+        "reference.invalid_source_ref",
+        "sources",
+    );
+
+    // superseded_by on stable page is rejected; escaping superseded_by makes no outside read.
+    let bad_superseded = page_v2("Entity", "stable", "superseded_by: /next.md\n", "# Bad\n");
+    error(
+        &validate_with_convention(
+            Convention::V0_3,
+            LIBRARY,
+            "bad-sup.md",
+            &bad_superseded,
+            Some(SCHEMA_V2),
+            Check::Existing,
+            |_| false,
+        ),
+        "profile.invalid_superseded_by",
+        "superseded_by",
+    );
+    let escaping_superseded = page_v2(
+        "Entity",
+        "deprecated",
+        "superseded_by: ../../outside.md\n",
+        "# Escape\n",
+    );
+    error(
+        &validate_with_convention(
+            Convention::V0_3,
+            LIBRARY,
+            "dir/escape.md",
+            &escaping_superseded,
+            Some(SCHEMA_V2),
+            Check::Existing,
+            |_| panic!("escaping superseded_by cannot read outside bundle"),
+        ),
+        "okf.link_outside_bundle",
+        "superseded_by",
+    );
+
+    // V1 page cannot pass against a V2 schema.
+    let v1_page = page("Entity", "", "# Old v1 page\n");
+    error(
+        &validate_with_convention(
+            Convention::V0_3,
+            LIBRARY,
+            "old.md",
+            &v1_page,
+            Some(SCHEMA_V2),
+            Check::Existing,
+            |_| false,
+        ),
+        "profile.missing_required_field",
+        "x-openkit-schema-version",
+    );
+}
+
+/// Custom v2 schemas may allow Playbook (refusing only Procedure) and v2 YAML expansion names its limit.
+#[test]
+fn okf_0_3_custom_playbook_and_reader_local_expansion_limits() {
+    use knowledge_storage::okf::{
+        Convention, validate_scope_schema, validate_scope_schema_with_convention,
+        validate_with_convention,
+    };
+
+    let rule = page_v2(
+        "Rule",
+        "stable",
+        "x-openkit-applies-to: [check:calibration]\n",
+        "# Calibration rule\n",
+    );
+    let schema_with_playbook = SCHEMA_V2.replace(
+        "allowed_types: [Entity, Rule, Decision, Observation, SourceSummary, Claim, Effect, Objective, Topic, KnowledgePage, Lesson, Proposal, Index, Log]",
+        "allowed_types: [Rule, Playbook]",
+    );
+    assert_eq!(
+        validate_scope_schema_with_convention(Convention::V0_3, LIBRARY, &schema_with_playbook)
+            .conformance,
+        Conformance::ScopeSchemaValid
+    );
+    let valid_rule = validate_with_convention(
+        Convention::V0_3,
+        LIBRARY,
+        "rules/calibration.md",
+        &rule,
+        Some(&schema_with_playbook),
+        Check::Existing,
+        |_| false,
+    );
+    assert_eq!(
+        valid_rule.conformance,
+        Conformance::ScopeSchemaValid,
+        "{valid_rule:?}"
+    );
+
+    // Default v2 schema does not include Playbook, while Procedure stays refused in both schema and page.
+    let playbook_page = page_v2("Playbook", "stable", "", "# Custom playbook\n");
+    error(
+        &validate_with_convention(
+            Convention::V0_3,
+            LIBRARY,
+            "playbook.md",
+            &playbook_page,
+            None,
+            Check::Existing,
+            |_| false,
+        ),
+        "scope_schema.type_not_allowed",
+        "type",
+    );
+    assert_eq!(
+        validate_with_convention(
+            Convention::V0_3,
+            LIBRARY,
+            "playbook.md",
+            &playbook_page,
+            Some(&schema_with_playbook),
+            Check::Existing,
+            |_| false,
+        )
+        .conformance,
+        Conformance::ScopeSchemaValid
+    );
+    let schema_with_procedure = schema_with_playbook.replace("Playbook", "Procedure");
+    error(
+        &validate_scope_schema_with_convention(Convention::V0_3, LIBRARY, &schema_with_procedure),
+        "scope_schema.procedure_owned_by_skill",
+        "allowed_types",
+    );
+    let procedure_page = page_v2("Procedure", "stable", "", "# Procedure\n");
+    error(
+        &validate_with_convention(
+            Convention::V0_3,
+            LIBRARY,
+            "proc.md",
+            &procedure_page,
+            None,
+            Check::Existing,
+            |_| false,
+        ),
+        "scope_schema.procedure_owned_by_skill",
+        "type",
+    );
+
+    // Retained v1 continues refusing Playbook in both schema and page checks.
+    let v1_schema_with_playbook = SCHEMA.replace(
+        "allowed_types: [Entity, Rule, Effect, Observation]",
+        "allowed_types: [Rule, Playbook]",
+    );
+    assert!(v1_schema_with_playbook.contains("Playbook"));
+    error(
+        &validate_scope_schema(LIBRARY, &v1_schema_with_playbook),
+        "scope_schema.procedure_owned_by_skill",
+        "allowed_types",
+    );
+
+    // Over-expanded v2 YAML reports the reader safety limit while v1 preserves okf.invalid_yaml.
+    let payload = "a".repeat(4096);
+    let refs = vec!["*a"; 300].join(", ");
+    let expanded_v2 = page_v2(
+        "Rule",
+        "stable",
+        &format!(
+            "x-openkit-applies-to: [check:calibration]\nx-seed: &a '{payload}'\nx-bomb: [{refs}]\n"
+        ),
+        "# Expanded v2\n",
+    );
+    error(
+        &validate_with_convention(
+            Convention::V0_3,
+            LIBRARY,
+            "expanded.md",
+            &expanded_v2,
+            Some(SCHEMA_V2),
+            Check::Existing,
+            |_| false,
+        ),
+        "okf.yaml_expansion_limit",
+        "frontmatter",
+    );
+    let expanded_v1 = page(
+        "Entity",
+        &format!("x-seed: &a '{payload}'\nx-bomb: [{refs}]\n"),
+        "# Expanded v1\n",
+    );
+    error(
+        &validate(
+            LIBRARY,
+            "expanded-v1.md",
+            &expanded_v1,
+            None,
+            Check::Existing,
+            |_| false,
+        ),
+        "okf.invalid_yaml",
+        "frontmatter",
+    );
+
+    // Small 51-alias input stays inside Omni's byte/node budget (expected difference vs OpenKit's 50-alias cap).
+    let small_refs = vec!["*a"; 51].join(", ");
+    let aliases_51 = page_v2(
+        "Rule",
+        "stable",
+        &format!(
+            "x-openkit-applies-to: [check:calibration]\nx-note: &a yes\nx-notes: [{small_refs}]\n"
+        ),
+        "# Small aliases\n",
+    );
+    assert_eq!(
+        validate_with_convention(
+            Convention::V0_3,
+            LIBRARY,
+            "aliases-51.md",
+            &aliases_51,
+            Some(SCHEMA_V2),
+            Check::Existing,
+            |_| false,
+        )
+        .conformance,
+        Conformance::ScopeSchemaValid
+    );
+}

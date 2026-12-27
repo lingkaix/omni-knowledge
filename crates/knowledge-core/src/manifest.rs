@@ -15,11 +15,13 @@ use std::io::{self, Write};
 pub const MANIFEST_FILE_NAME: &str = "omni-knowledge.json";
 /// Required mutable format version; incompatible versions are inspectable but never editable here.
 pub const MANIFEST_VERSION: u64 = 2;
-/// Current OKF convention spelling recognized by this projection; see the crate's review limits.
+/// Retained OKF 0.2 convention spelling recognized by this projection; see the crate's review limits.
 ///
-/// Storage specifies OKF 0.2 but does not enumerate the JSON encoding of `convention_version`.
-/// This projection recognizes string `"0.2"`; other encodings remain untouched and read-only.
+/// Storage specifies OKF 0.2 and OKF 0.3 for version-2 libraries. This projection recognizes
+/// string `"0.2"` and `"0.3"`; other encodings remain untouched and read-only.
 pub const CONVENTION_VERSION: &str = "0.2";
+/// Shared OKF 0.3 convention spelling recognized alongside [`CONVENTION_VERSION`].
+pub const CONVENTION_VERSION_0_3: &str = "0.3";
 /// Parser safety ceiling, including the outer object; this is not a storage-format depth promise.
 pub const MAX_JSON_DEPTH: usize = 128;
 
@@ -344,7 +346,10 @@ fn interpret(fields: &RawObject) -> Result<ManifestMetadata, InterpretError> {
     let convention = fields
         .get("convention_version")
         .ok_or(InterpretError::Invalid)?;
-    if serde_json::from_str::<String>(convention).ok().as_deref() != Some(CONVENTION_VERSION) {
+    if !matches!(
+        serde_json::from_str::<String>(convention).ok().as_deref(),
+        Some(CONVENTION_VERSION | CONVENTION_VERSION_0_3)
+    ) {
         return Err(InterpretError::Unsupported);
     }
     let library_id: String = fields.required("library_id")?;
