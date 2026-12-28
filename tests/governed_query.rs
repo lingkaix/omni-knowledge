@@ -668,7 +668,7 @@ fn unavailable_history_is_a_typed_query_failure() {
     let stream = journal.join("history.jsonl");
     fs::create_dir(&journal).unwrap();
     fs::write(&stream, "").unwrap();
-    check("history");
+    expect_query_error(&f, "history", "needlediamond", "not_found");
     fs::remove_file(stream).unwrap();
     fs::remove_dir(journal).unwrap();
     f.publish(&[

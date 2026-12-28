@@ -52,7 +52,9 @@ Bind the working tree explicitly; do not put an absolute `.git` redirect file in
 Private indexes and proposal worktrees also live outside sync folders.
 History is durable state, separate from disposable derived cache.
 Moving or remapping a home requires explicit path/identity validation without turning a stored path into authorization.
-Directory bindings identify each bound root across reboots and remounts by lasting filesystem/subvolume volume identity, inode, and creation time where available rather than mount-assigned device numbers, while refusing replaced folders, copied repositories, and cross-filesystem moves with their specific cause and next step.
+Directory bindings identify each bound root across reboots and remounts by filesystem or subvolume volume identity (`ext4`, `btrfs`, and live `tmpfs` mount instances on Linux; volume UUIDs on macOS), inode, and creation time where available rather than mount-assigned device numbers, while refusing replaced folders, copied repositories, unsupported filesystems, and cross-filesystem moves with their specific cause and next step.
+Version-1 bindings whose mount device number still matches the live mount open as before and record their lasting identity on the next accepted publication; when a version-1 mount device number differs from the live mount, the stored bytes cannot distinguish a remount from a filesystem snapshot, so opening refuses without guessing and requires one interactive confirmation (`omni history-confirm`) that compares paths, inodes, the last published revision, and Storage operation records before recording lasting identity.
+Each accepted publication and any retry of an already-published accepted operation refreshes the stored mount device numbers to the live mount so an older version-1 binary can open the library on that mount; if the machine remounts again before any publication on the new mount, the older version-1 binary refuses as before.
 Visible home bytes remain authoritative.
 
 If the home is already a user Git repository, offer use-existing or separate omni history.

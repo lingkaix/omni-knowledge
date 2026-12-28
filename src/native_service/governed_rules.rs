@@ -72,22 +72,28 @@ fn run(
 ) -> Result<()> {
     let scope = job.scope();
     let refresh = matches!(operation, GovernedOperation::Refresh);
-    let history = LocalHistory::open(kb, &job.claim).map_err(|error| {
+    let Some(history) = LocalHistory::open(kb, &job.claim).map_err(|error| {
         if refresh {
             error
         } else {
             super::governed_query::classify_history_open_error(error)
         }
-    })?;
-    let snapshot = match &history {
-        Some(history) => history.accepted_snapshot(&scope)?,
-        None => None,
-    };
-    let (Some(history), Some(snapshot)) = (&history, snapshot) else {
+    })?
+    else {
         if refresh {
             return Ok(());
         }
         return Err(refused_error(wire::ErrorCode::Offline));
+    };
+    let history = &history;
+    let Some(snapshot) = history.accepted_snapshot(&scope)? else {
+        if refresh {
+            return Ok(());
+        }
+        return Err(super::source::refused_error_with_message(
+            wire::ErrorCode::NotFound,
+            Some("no published History revision is available yet; publish a proposal first"),
+        ));
     };
     let now = OffsetDateTime::now_utc();
     let view = refresh_pages(

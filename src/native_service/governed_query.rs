@@ -457,6 +457,9 @@ pub(crate) fn classify_history_open_error(error: anyhow::Error) -> anyhow::Error
         let code = match open_err {
             crate::publication::LocalHistoryOpenError::NotPrivate => wire::ErrorCode::Denied,
             crate::publication::LocalHistoryOpenError::Unbound => wire::ErrorCode::NotFound,
+            crate::publication::LocalHistoryOpenError::Diagnosis(
+                knowledge_history::BindingDiagnosis::UnsupportedFilesystem,
+            ) => wire::ErrorCode::Unsupported,
             crate::publication::LocalHistoryOpenError::Diagnosis(_) => {
                 wire::ErrorCode::RecoveryRequired
             }
@@ -477,6 +480,12 @@ pub(crate) fn classify_history_open_error(error: anyhow::Error) -> anyhow::Error
             knowledge_history::Error::SigningRequired => wire::ErrorCode::SigningRequired,
             knowledge_history::Error::Conflict => wire::ErrorCode::Conflict,
             knowledge_history::Error::OperationMismatch => wire::ErrorCode::OperationMismatch,
+            knowledge_history::Error::UnsupportedFilesystem => {
+                return super::source::refused_error_with_message(
+                    wire::ErrorCode::Unsupported,
+                    Some(knowledge_history::BindingDiagnosis::UnsupportedFilesystem.message()),
+                );
+            }
             knowledge_history::Error::ContextMismatch
             | knowledge_history::Error::Recovery
             | knowledge_history::Error::Invalid
@@ -782,9 +791,12 @@ fn project(
 ) -> Result<Projection> {
     let mut spend = InputSpend::default();
     let scope = job.scope();
-    let snapshot = history
-        .accepted_snapshot(&scope)?
-        .ok_or_else(|| refused_error(wire::ErrorCode::Offline))?;
+    let snapshot = history.accepted_snapshot(&scope)?.ok_or_else(|| {
+        super::source::refused_error_with_message(
+            wire::ErrorCode::NotFound,
+            Some("no published History revision is available yet; publish a proposal first"),
+        )
+    })?;
     let revision = wire::Id::new(snapshot.revision().as_str())?;
     let now = time::OffsetDateTime::now_utc();
     let view = refresh_pages(
@@ -1348,9 +1360,12 @@ pub(crate) fn write_notebook(
         let history = LocalHistory::open(kb, &job.claim)
             .map_err(classify_history_open_error)?
             .ok_or_else(|| refused_error(wire::ErrorCode::Offline))?;
-        let current = history
-            .accepted_snapshot(&scope)?
-            .ok_or_else(|| refused_error(wire::ErrorCode::NotFound))?;
+        let current = history.accepted_snapshot(&scope)?.ok_or_else(|| {
+            super::source::refused_error_with_message(
+                wire::ErrorCode::NotFound,
+                Some("no published History revision is available yet; publish a proposal first"),
+            )
+        })?;
         let current_revision = current.revision().clone();
         let now = time::OffsetDateTime::now_utc();
         let mut spend = InputSpend::default();

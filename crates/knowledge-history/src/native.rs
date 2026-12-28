@@ -896,30 +896,41 @@ fn stamp_ns(sec: impl TryInto<i64>, nsec: impl TryInto<u64>) -> Option<i128> {
 }
 
 /// Observe the directory creation timestamp in signed nanoseconds when the filesystem reports one.
-pub(crate) fn directory_birth_ns(file: &File) -> Option<i128> {
+pub(crate) fn directory_birth_ns(file: &File) -> io::Result<Option<i128>> {
     #[cfg(target_os = "linux")]
     {
         let flags = rustix::fs::AtFlags::EMPTY_PATH
             | rustix::fs::AtFlags::SYMLINK_NOFOLLOW
             | rustix::fs::AtFlags::NO_AUTOMOUNT;
-        let sample = rustix::fs::statx(file, c"", flags, rustix::fs::StatxFlags::BTIME).ok()?;
+        let sample = match rustix::fs::statx(file, c"", flags, rustix::fs::StatxFlags::BTIME) {
+            Ok(sample) => sample,
+            Err(errno)
+                if errno == rustix::io::Errno::NOSYS || errno == rustix::io::Errno::OPNOTSUPP =>
+            {
+                return Ok(None);
+            }
+            Err(errno) => return Err(io::Error::from(errno)),
+        };
         if (sample.stx_mask & rustix::fs::StatxFlags::BTIME.bits()) == 0 {
-            return None;
+            return Ok(None);
         }
-        stamp_ns(sample.stx_btime.tv_sec, u64::from(sample.stx_btime.tv_nsec))
+        Ok(stamp_ns(
+            sample.stx_btime.tv_sec,
+            u64::from(sample.stx_btime.tv_nsec),
+        ))
     }
     #[cfg(target_os = "macos")]
     {
-        let stat = rustix::fs::fstat(file).ok()?;
+        let stat = rustix::fs::fstat(file).map_err(io::Error::from)?;
         if stat.st_birthtime == 0 && stat.st_birthtime_nsec == 0 {
-            None
+            Ok(None)
         } else {
-            stamp_ns(stat.st_birthtime, stat.st_birthtime_nsec)
+            Ok(stamp_ns(stat.st_birthtime, stat.st_birthtime_nsec))
         }
     }
 }
 
-/// Return a canonical lasting filesystem or subvolume identifier for an open directory descriptor.
+/// Return a canonical filesystem, subvolume, or live `tmpfs` mount-instance identifier for an open directory descriptor.
 pub(crate) fn lasting_volume_id(file: &File) -> Result<String, VolumeIdError> {
     #[cfg(target_os = "linux")]
     {
@@ -1019,6 +1030,10 @@ pub(crate) fn lasting_volume_id(file: &File) -> Result<String, VolumeIdError> {
             )
         };
         if rc != 0 {
+            let err = io::Error::last_os_error();
+            if matches!(err.raw_os_error(), Some(libc::ENOTSUP | libc::EOPNOTSUPP)) {
+                return Err(VolumeIdError::UnsupportedFilesystem);
+            }
             return Err(VolumeIdError::Io);
         }
         if (out.length as usize) < std::mem::size_of::<VolUuidBuf>()

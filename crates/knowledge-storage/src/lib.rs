@@ -182,6 +182,15 @@ pub enum Phase {
     /// Facts require inspection and fresh explicit owner action, never blind retry.
     Indeterminate,
 }
+/// Read-only operation count summary returned before interactive `omni history-confirm`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StorageConfirmationSummary {
+    /// Total operation directories verified under `journal/recovery`.
+    pub total_operations: usize,
+    /// Subset of verified operation directories written before per-operation `root.json` existed.
+    pub legacy_operations: usize,
+}
+
 /// Honest inspection of retained evidence and CURRENT bytes, without replay.
 pub struct Inspection {
     /// True only for this call's freshly prepared operation; duplicates are inspected, never replayed.
@@ -546,6 +555,7 @@ impl<P: WritePolicy> Store<P> {
         let work = self.work(scope)?;
         work.check()?;
         let c = self.gate()?;
+        observe_supported_root(&self.root)?;
         if path.len() as u64 > work.control_limit() / 8 {
             return Err(Error::Budget);
         }
@@ -617,6 +627,7 @@ impl<P: WritePolicy> Store<P> {
         let work = self.work(scope)?;
         work.check()?;
         let c = self.gate()?;
+        observe_supported_root(&self.root)?;
         if request.changes.len() as u64 > scope.claim.budget().max_files
             || request.changes.len() != expected.len()
         {
@@ -725,15 +736,12 @@ impl<P: WritePolicy> Store<P> {
                 {
                     return Err(Error::Conflict);
                 }
-                drop(old);
-                drop(intent);
-                drop(changes);
-                drop(dir);
-                drop(lane);
-                drop(op);
-                drop(c);
-                drop(work);
-                return self.inspect(history, &request.operation_id, scope);
+                let inspection =
+                    self.inspect_in_lane(history, &request.operation_id, scope, &lane, &c, &work)?;
+                if !old.proposal && inspection.phase == Phase::SavedLocal {
+                    self.sync_saved_operation_device(history, &lane, &dir, old, scope, &c, &work)?;
+                }
+                return Ok(inspection);
             }
             Err(Error::Missing) => {}
             Err(e) => return Err(e),
@@ -763,6 +771,7 @@ impl<P: WritePolicy> Store<P> {
         let work = self.work(scope)?;
         work.check()?;
         let context = self.gate()?;
+        observe_supported_root(&self.root)?;
         history.check_home(&self.path)?;
         history.check_confirmation_context()?;
         match history.check_confirmation_eligible(operation, confirmation, scope.claim) {
@@ -791,6 +800,12 @@ impl<P: WritePolicy> Store<P> {
                             GitState::Prepared(_) | GitState::Published(_) | GitState::Unchanged(_),
                         ),
                     ) => Phase::FilesInstalled,
+                    (Phase::SavedLocal, _) => {
+                        self.sync_saved_operation_device(
+                            history, &lane, &dir, old, scope, &context, &work,
+                        )?;
+                        return Ok(inspection);
+                    }
                     _ => return Ok(inspection),
                 }
             }
@@ -921,6 +936,7 @@ impl<P: WritePolicy> Store<P> {
         work: &Work<'_>,
         prepare: impl FnOnce() -> Result<Prepared, Error>,
     ) -> Result<Inspection, Error> {
+        let root_identity = observe_supported_root(&self.root)?;
         self.admit_intent(intent, c, work)?;
         let dir = native::new_child(&lane.recovery, op)?.ok_or(Error::Conflict)?;
         let mut journal =
@@ -946,8 +962,6 @@ impl<P: WritePolicy> Store<P> {
             self.live(c)?;
             work.check()
         })?;
-        let root_identity = knowledge_history::DirectoryIdentity::observe_file(&self.root)
-            .map_err(|_| Error::Context)?;
         self.admit_intent(intent, c, work)?;
         native::control_new_checked(&dir, "root.json", &root_identity, || {
             self.live(c)?;
@@ -1001,6 +1015,7 @@ impl<P: WritePolicy> Store<P> {
         let work = self.work(scope)?;
         work.check()?;
         let c = self.gate()?;
+        observe_supported_root(&self.root)?;
         work.check()?;
         let lane = self.existing_lane()?;
         self.install_in_lane(history, operation, scope, &lane, &c, &work)
@@ -1018,7 +1033,7 @@ impl<P: WritePolicy> Store<P> {
     ) -> Result<Inspection, Error> {
         let dir = native::directory(&lane.recovery, &hash(operation.as_bytes()))?;
         let intent: Intent = work.control(&dir, "intent.json")?;
-        self.intent(&dir, &intent, operation, work)?;
+        self.intent(&lane.recovery, &dir, &intent, operation, work)?;
         self.begin(lane, &dir, &intent, work)?;
         if intent.proposal {
             return Err(Error::Context);
@@ -1028,7 +1043,6 @@ impl<P: WritePolicy> Store<P> {
         let installed = Self::installed(&dir, work)?;
         let confirmed = intent.confirmation.is_some();
         let live_root_dev = native::identity(&self.root)?.0;
-        let stored_root_dev = intent.root.0;
         // A previously completed install with changed home facts must not become a fresh install.
         if confirmed && installed && !self.matches(&intent, work)? {
             return Err(Error::Conflict);
@@ -1038,7 +1052,7 @@ impl<P: WritePolicy> Store<P> {
         let strict = confirmed && !installed;
         if confirmed {
             for (n, entry) in intent.entries.iter().enumerate() {
-                self.install_entry(&dir, n, entry, strict, stored_root_dev, live_root_dev, work)
+                self.install_entry(&dir, n, entry, strict, live_root_dev, work)
                     .map_err(install_conflict)?;
             }
         }
@@ -1048,8 +1062,7 @@ impl<P: WritePolicy> Store<P> {
             work.check()?;
             self.live(c)?;
             let path = &entry.expected.path;
-            let mut pending =
-                self.install_entry(&dir, n, entry, strict, stored_root_dev, live_root_dev, work)?;
+            let mut pending = self.install_entry(&dir, n, entry, strict, live_root_dev, work)?;
             let state = pending.state;
             if state == InstallState::Installed {
                 continue;
@@ -1070,7 +1083,7 @@ impl<P: WritePolicy> Store<P> {
             // Recheck bytes after journal I/O, then policy and native ancestry at the last effect boundary.
             if confirmed {
                 pending = self
-                    .install_entry(&dir, n, entry, strict, stored_root_dev, live_root_dev, work)
+                    .install_entry(&dir, n, entry, strict, live_root_dev, work)
                     .map_err(install_conflict)?;
                 if pending.state != state {
                     return Err(Error::Conflict);
@@ -1079,7 +1092,6 @@ impl<P: WritePolicy> Store<P> {
                 && !same_optional_home_version(
                     entry.expected.version.as_ref(),
                     work.observe(&self.root, path)?.as_ref(),
-                    stored_root_dev,
                     live_root_dev,
                 )
             {
@@ -1093,7 +1105,7 @@ impl<P: WritePolicy> Store<P> {
                 native::displace(&parent, &name, &dir, &format!("old-{n}"))?;
                 let old = work
                     .version(native::regular(&dir, &format!("old-{n}"))?.ok_or(Error::Recovery)?)?;
-                if !same_home_displaced(expected, &old, stored_root_dev, live_root_dev) {
+                if !same_home_displaced(expected, &old, live_root_dev) {
                     return Err(Error::Conflict);
                 }
             }
@@ -1130,9 +1142,10 @@ impl<P: WritePolicy> Store<P> {
                 let verified = native::regular(&dir, &name_in_recovery)?
                     .map(|file| work.version(file))
                     .transpose()?;
-                if !verified.as_ref().is_some_and(|live| {
-                    same_home_version(&copy.version, live, stored_root_dev, live_root_dev)
-                }) {
+                if !verified
+                    .as_ref()
+                    .is_some_and(|live| same_home_version(&copy.version, live, live_root_dev))
+                {
                     return Err(Error::Conflict);
                 }
                 check()?;
@@ -1171,16 +1184,14 @@ impl<P: WritePolicy> Store<P> {
         })
     }
 
-    /// Check all home and recovery facts for a single install entry across remount device changes.
+    /// Check all home and recovery facts for a single install entry across any number of remount device changes.
     /// A confirmed mid-install retry needs the copy's native identity for an already moved result.
-    #[allow(clippy::too_many_arguments)]
     fn install_entry(
         &self,
         dir: &File,
         n: usize,
         entry: &Entry,
         strict: bool,
-        stored_root_dev: u64,
         live_root_dev: u64,
         work: &Work<'_>,
     ) -> Result<InstallEntry, Error> {
@@ -1193,9 +1204,11 @@ impl<P: WritePolicy> Store<P> {
             .transpose()?;
         if staged.as_ref().map(|version| &version.digest) != entry.digest.as_ref()
             || old.as_ref().is_some_and(|old| {
-                !entry.expected.version.as_ref().is_some_and(|expected| {
-                    same_home_displaced(expected, old, stored_root_dev, live_root_dev)
-                })
+                !entry
+                    .expected
+                    .version
+                    .as_ref()
+                    .is_some_and(|expected| same_home_displaced(expected, old, live_root_dev))
             })
         {
             return Err(if strict {
@@ -1223,12 +1236,7 @@ impl<P: WritePolicy> Store<P> {
                 return Err(Error::Conflict);
             }
             if let Some(file) = native::regular(dir, &InstallCopy::name(n, copy.id))? {
-                if !same_home_version(
-                    &copy.version,
-                    &work.version(file)?,
-                    stored_root_dev,
-                    live_root_dev,
-                ) {
+                if !same_home_version(&copy.version, &work.version(file)?, live_root_dev) {
                     return Err(Error::Conflict);
                 }
                 true
@@ -1244,8 +1252,7 @@ impl<P: WritePolicy> Store<P> {
             && match (&current, &staged, &copy) {
                 (None, None, None) => true,
                 (Some(now), Some(_), Some(copy)) => {
-                    !copy_present
-                        && same_home_displaced(&copy.version, now, stored_root_dev, live_root_dev)
+                    !copy_present && same_home_displaced(&copy.version, now, live_root_dev)
                 }
                 (Some(now), Some(new), None) if !strict => {
                     now.length == new.length && now.digest == new.digest
@@ -1260,7 +1267,6 @@ impl<P: WritePolicy> Store<P> {
             && same_optional_home_version(
                 entry.expected.version.as_ref(),
                 current.as_ref(),
-                stored_root_dev,
                 live_root_dev,
             )
         {
@@ -1299,6 +1305,7 @@ impl<P: WritePolicy> Store<P> {
         let work = self.work(scope)?;
         work.check()?;
         let c = self.gate()?;
+        observe_supported_root(&self.root)?;
         work.check()?;
         let lane = self.existing_lane()?;
         self.publish_in_lane(history, operation, scope, &lane, &c, &work)
@@ -1316,7 +1323,7 @@ impl<P: WritePolicy> Store<P> {
     ) -> Result<Inspection, Error> {
         let dir = native::directory(&lane.recovery, &hash(operation.as_bytes()))?;
         let intent: Intent = work.control(&dir, "intent.json")?;
-        self.intent(&dir, &intent, operation, work)?;
+        self.intent(&lane.recovery, &dir, &intent, operation, work)?;
         self.admit_intent(&intent, c, work)?;
         self.begin(lane, &dir, &intent, work)?;
         let prepared = self.verify_prepared(history, &dir, &intent, scope, work, c, false)?;
@@ -1327,7 +1334,7 @@ impl<P: WritePolicy> Store<P> {
             let live_root_dev = native::identity(&self.root)?.0;
             for (n, entry) in intent.entries.iter().enumerate() {
                 if self
-                    .install_entry(&dir, n, entry, false, intent.root.0, live_root_dev, work)?
+                    .install_entry(&dir, n, entry, false, live_root_dev, work)?
                     .state
                     != InstallState::Installed
                 {
@@ -1390,6 +1397,7 @@ impl<P: WritePolicy> Store<P> {
                 work.check()
             })?;
         }
+        self.sync_saved_operation_device(history, lane, &dir, intent, scope, c, work)?;
         Ok(Inspection {
             newly_prepared: false,
             phase: Phase::SavedLocal,
@@ -1408,6 +1416,7 @@ impl<P: WritePolicy> Store<P> {
         let work = self.work(scope)?;
         work.check()?;
         let c = self.gate()?;
+        observe_supported_root(&self.root)?;
         let lane = self.existing_lane()?;
         self.inspect_in_lane(history, operation, scope, &lane, &c, &work)
     }
@@ -1424,7 +1433,7 @@ impl<P: WritePolicy> Store<P> {
     ) -> Result<Inspection, Error> {
         let dir = native::directory(&lane.recovery, &hash(operation.as_bytes()))?;
         let intent: Intent = work.control(&dir, "intent.json")?;
-        self.intent(&dir, &intent, operation, work)?;
+        self.intent(&lane.recovery, &dir, &intent, operation, work)?;
         self.begin(lane, &dir, &intent, work)?;
         for e in &intent.entries {
             self.selected(&e.expected.path, c)?;
@@ -1698,38 +1707,301 @@ impl<P: WritePolicy> Store<P> {
         }
         Ok(())
     }
-    /// Verify the bound home directory against `root.json` (`{volume, inode, birth_ns}`) or version-1 `legacy_root.1`.
+    /// Refresh `binding.json`, `intent.root`, and equal-device legacy `root.json` records after an accepted publish or already-published retry.
+    #[allow(clippy::too_many_arguments)]
+    fn sync_saved_operation_device(
+        &self,
+        history: &History,
+        lane: &Lane,
+        dir: &File,
+        mut intent: Intent,
+        scope: &Scope<'_>,
+        c: &WriteContext,
+        work: &Work<'_>,
+    ) -> Result<(), Error> {
+        history.sync_accepted_binding(scope.claim)?;
+        let actual = observe_supported_root(&self.root)?;
+        if native::regular(dir, "root.json")?.is_none() {
+            native::control_new_checked(dir, "root.json", &actual, || {
+                self.live(c)?;
+                work.check()
+            })?;
+        }
+        if !intent.proposal && intent.root.1 == actual.inode && intent.root.0 != actual.device {
+            intent.root.0 = actual.device;
+            native::replace_control_checked(dir, "intent.json", &intent, || {
+                self.live(c)?;
+                work.check()
+            })?;
+        }
+        self.upgrade_equal_device_recovery_roots(&lane.recovery, &actual, work.control_limit())?;
+        Ok(())
+    }
+
+    /// Record `root.json` for older legacy operation directories in `recovery` that match the live `(device, inode)` pair.
+    fn upgrade_equal_device_recovery_roots(
+        &self,
+        recovery: &File,
+        actual: &knowledge_history::DirectoryIdentity,
+        control_limit: u64,
+    ) -> Result<(), Error> {
+        #[derive(Deserialize)]
+        struct MinimalOpRoot {
+            library_id: String,
+            root: (u64, u64),
+        }
+
+        let iter_fd = rustix::fs::openat(
+            recovery,
+            ".",
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(|_| Error::Io)?;
+        for entry in rustix::fs::Dir::read_from(iter_fd).map_err(|_| Error::Io)? {
+            let entry = entry.map_err(|_| Error::Io)?;
+            let Ok(name) = entry.file_name().to_str() else {
+                continue;
+            };
+            if name == "." || name == ".." {
+                continue;
+            }
+            let Ok(op_dir) = native::directory(recovery, name) else {
+                continue;
+            };
+            if native::regular(&op_dir, "root.json")?.is_some() {
+                continue;
+            }
+            for candidate in ["intent.json", "init.json", "import.json"] {
+                if native::regular(&op_dir, candidate)?.is_some() {
+                    if let Ok(header) =
+                        native::control::<MinimalOpRoot>(&op_dir, candidate, control_limit)
+                        && header.library_id == self.library
+                        && header.root == (actual.device, actual.inode)
+                    {
+                        let _ = native::control_new(&op_dir, "root.json", actual);
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Read-only inspection of `journal/recovery` and the accepted revision receipt before interactive `omni history-confirm`.
+    pub fn inspect_for_confirmation(
+        &self,
+        accepted_operation: Option<(&str, &knowledge_history::Oid)>,
+        preflight: &Preflight<'_>,
+    ) -> Result<StorageConfirmationSummary, Error> {
+        #[derive(Deserialize)]
+        struct MinimalOpRoot {
+            library_id: String,
+            root: (u64, u64),
+        }
+
+        let b = bootstrap::Bounds::new(preflight)?;
+        let c = self.gate()?;
+        let actual = observe_supported_root(&self.root)?;
+        let lane = match self.lock_existing_lane(FileExt::try_lock_shared) {
+            Ok(lane) => lane,
+            Err(Error::Missing) => {
+                if accepted_operation.is_some() {
+                    return Err(Error::Recovery);
+                }
+                self.live(&c)?;
+                return Ok(StorageConfirmationSummary {
+                    total_operations: 0,
+                    legacy_operations: 0,
+                });
+            }
+            Err(err) => return Err(err),
+        };
+        if native::regular(&lane.recovery, "confirmed-root.json")?.is_some() {
+            let confirmed: knowledge_history::DirectoryIdentity =
+                native::control(&lane.recovery, "confirmed-root.json", b.control())?;
+            if confirmed.volume.is_none() || actual.matches_stored(&confirmed).is_err() {
+                return Err(Error::Context);
+            }
+        }
+        let iter_fd = rustix::fs::openat(
+            &lane.recovery,
+            ".",
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(|_| Error::Io)?;
+        let mut total_operations = 0usize;
+        let mut legacy_operations = 0usize;
+        for entry in rustix::fs::Dir::read_from(iter_fd).map_err(|_| Error::Io)? {
+            b.check()?;
+            let entry = entry.map_err(|_| Error::Io)?;
+            let name = entry.file_name().to_str().map_err(|_| Error::Unsupported)?;
+            if name == "." || name == ".." {
+                continue;
+            }
+            let stat =
+                rustix::fs::statat(&lane.recovery, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+                    .map_err(|_| Error::Io)?;
+            if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::Directory
+            {
+                continue;
+            }
+            let op_dir = native::directory(&lane.recovery, name)?;
+            let mut found_header = None;
+            for candidate in ["intent.json", "init.json", "import.json"] {
+                if native::regular(&op_dir, candidate)?.is_some() {
+                    found_header = Some(native::control::<MinimalOpRoot>(
+                        &op_dir,
+                        candidate,
+                        b.control(),
+                    )?);
+                    break;
+                }
+            }
+            let Some(header) = found_header else {
+                return Err(Error::Recovery);
+            };
+            if header.library_id != self.library || header.root.1 != actual.inode {
+                return Err(Error::Context);
+            }
+            if native::regular(&op_dir, "root.json")?.is_some() {
+                let stored: knowledge_history::DirectoryIdentity =
+                    native::control(&op_dir, "root.json", b.control())?;
+                if stored.volume.is_none() || actual.matches_stored(&stored).is_err() {
+                    return Err(Error::Context);
+                }
+            } else {
+                legacy_operations += 1;
+            }
+            total_operations += 1;
+        }
+        if let Some((op_id, expected_oid)) = accepted_operation {
+            let head_dir = native::directory(&lane.recovery, &hash(op_id.as_bytes()))
+                .map_err(|_| Error::Recovery)?;
+            let head_intent: Intent = native::control(&head_dir, "intent.json", b.control())?;
+            if head_intent.format_version != 1
+                || head_intent.operation_id != op_id
+                || head_intent.library_id != self.library
+                || head_intent.root.1 != actual.inode
+                || head_intent.proposal
+            {
+                return Err(Error::Recovery);
+            }
+            let head_prepared: Prepared = native::control(&head_dir, "prepared.json", b.control())?;
+            if head_prepared.candidate.as_ref() != Some(expected_oid) {
+                return Err(Error::Recovery);
+            }
+            let saved: journal::Proof = native::control(&head_dir, "saved.json", b.control())?;
+            journal::Journal::read(&lane.journal, &saved.writer, b.control())?.verify_saved(
+                &saved,
+                &head_intent.operation_id,
+                &head_intent.fingerprint,
+                Some(expected_oid.as_str()),
+            )?;
+        }
+        self.live(&c)?;
+        Ok(StorageConfirmationSummary {
+            total_operations,
+            legacy_operations,
+        })
+    }
+
+    /// Record the operator-confirmed home [`knowledge_history::DirectoryIdentity`] under `journal/recovery/confirmed-root.json`.
+    pub fn record_confirmed_root(
+        &self,
+        accepted_operation: Option<&str>,
+        preflight: &Preflight<'_>,
+    ) -> Result<(), Error> {
+        let b = bootstrap::Bounds::new(preflight)?;
+        let c = self.gate()?;
+        let actual = observe_supported_root(&self.root)?;
+        if matches!(
+            native::directory(&self.root, "journal"),
+            Err(Error::Missing)
+        ) {
+            self.live(&c)?;
+            return Ok(());
+        }
+        let lane = self.lane()?;
+        native::replace_control_checked(&lane.recovery, "confirmed-root.json", &actual, || {
+            self.live(&c)?;
+            b.check()
+        })?;
+        if let Some(op_id) = accepted_operation
+            && let Ok(head_dir) = native::directory(&lane.recovery, &hash(op_id.as_bytes()))
+            && native::regular(&head_dir, "intent.json")?.is_some()
+        {
+            let mut head_intent: Intent = native::control(&head_dir, "intent.json", b.control())?;
+            if !head_intent.proposal
+                && head_intent.root.1 == actual.inode
+                && head_intent.root.0 != actual.device
+            {
+                head_intent.root.0 = actual.device;
+                native::replace_control_checked(&head_dir, "intent.json", &head_intent, || {
+                    self.live(&c)?;
+                    b.check()
+                })?;
+            }
+        }
+        self.live(&c)?;
+        Ok(())
+    }
+
+    /// Verify the bound home directory against `root.json` or an equal-device / explicitly confirmed legacy root.
     pub(crate) fn check_operation_root(
         &self,
+        recovery: &File,
         dir: &File,
         legacy_root: (u64, u64),
         control_limit: u64,
         check: impl Fn() -> Result<(), Error>,
     ) -> Result<(), Error> {
         check()?;
-        let actual = knowledge_history::DirectoryIdentity::observe_file(&self.root)
-            .map_err(|_| Error::Recovery)?;
+        let actual = observe_supported_root(&self.root).map_err(|err| match err {
+            Error::Io => Error::Io,
+            _ => Error::Recovery,
+        })?;
         if native::regular(dir, "root.json")?.is_some() {
             let stored: knowledge_history::DirectoryIdentity =
                 native::control_checked(dir, "root.json", control_limit, check)?;
             if stored.volume.is_none() || actual.matches_stored(&stored).is_err() {
                 return Err(Error::Recovery);
             }
-        } else if actual.inode != legacy_root.1 {
+            return Ok(());
+        }
+        if actual.inode != legacy_root.1 {
             return Err(Error::Recovery);
         }
-        Ok(())
+        if actual.device == legacy_root.0 {
+            return Ok(());
+        }
+        if native::regular(recovery, "confirmed-root.json")?.is_some() {
+            let confirmed: knowledge_history::DirectoryIdentity =
+                native::control_checked(recovery, "confirmed-root.json", control_limit, check)?;
+            if confirmed.volume.is_some() && actual.matches_stored(&confirmed).is_ok() {
+                return Ok(());
+            }
+        }
+        Err(Error::Recovery)
     }
 
     /// Validate recovery scope, not declarations as authority; current policy is checked separately.
     fn intent(
         &self,
+        recovery: &File,
         dir: &File,
         intent: &Intent,
         operation: &str,
         work: &Work<'_>,
     ) -> Result<(), Error> {
-        self.check_operation_root(dir, intent.root, work.control_limit(), || work.check())?;
+        self.check_operation_root(recovery, dir, intent.root, work.control_limit(), || {
+            work.check()
+        })?;
         if intent.format_version != 1
             || intent.operation_id != operation
             || !component(&intent.writer_id)
@@ -1811,15 +2083,21 @@ fn install_conflict(error: Error) -> Error {
     }
 }
 
-/// Compare a persisted home file version against a live observation on the validated home mount.
-pub(crate) fn same_home_version(
-    stored: &Version,
-    live: &Version,
-    stored_root_dev: u64,
-    live_root_dev: u64,
-) -> bool {
+/// Observe the held home root's supported lasting identity before creating durable state.
+pub(crate) fn observe_supported_root(
+    root: &File,
+) -> Result<knowledge_history::DirectoryIdentity, Error> {
+    match knowledge_history::DirectoryIdentity::observe_file(root) {
+        Ok(id) => Ok(id),
+        Err(knowledge_history::Error::UnsupportedFilesystem) => Err(Error::Unsupported),
+        Err(knowledge_history::Error::Io) => Err(Error::Io),
+        Err(_) => Err(Error::Context),
+    }
+}
+
+/// Compare a persisted home file version against a live observation on the validated home mount across any number of remounts.
+pub(crate) fn same_home_version(stored: &Version, live: &Version, live_root_dev: u64) -> bool {
     live.device == live_root_dev
-        && (stored.device == stored_root_dev || stored.device == live_root_dev)
         && stored.inode == live.inode
         && stored.length == live.length
         && stored.modified == live.modified
@@ -1827,31 +2105,22 @@ pub(crate) fn same_home_version(
         && stored.digest == live.digest
 }
 
-/// Compare optional persisted and live home file versions across a remount device change.
+/// Compare optional persisted and live home file versions across remount device changes.
 fn same_optional_home_version(
     stored: Option<&Version>,
     live: Option<&Version>,
-    stored_root_dev: u64,
     live_root_dev: u64,
 ) -> bool {
     match (stored, live) {
         (None, None) => true,
-        (Some(stored), Some(live)) => {
-            same_home_version(stored, live, stored_root_dev, live_root_dev)
-        }
+        (Some(stored), Some(live)) => same_home_version(stored, live, live_root_dev),
         _ => false,
     }
 }
 
-/// Preserve full byte/version evidence across rename's expected ctime change and remount device changes.
-fn same_home_displaced(
-    stored: &Version,
-    live: &Version,
-    stored_root_dev: u64,
-    live_root_dev: u64,
-) -> bool {
+/// Preserve full byte/version evidence across rename's expected ctime change and any number of remount device changes.
+fn same_home_displaced(stored: &Version, live: &Version, live_root_dev: u64) -> bool {
     live.device == live_root_dev
-        && (stored.device == stored_root_dev || stored.device == live_root_dev)
         && stored.inode == live.inode
         && stored.length == live.length
         && stored.modified == live.modified

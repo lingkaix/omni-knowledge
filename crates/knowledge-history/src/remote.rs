@@ -228,15 +228,66 @@ impl RemoteConsent {
         }
         Ok(())
     }
-    /// Bind durable recipes to the selected endpoint/ref/effects without storing credentials or paths.
-    pub(crate) fn fingerprint(&self) -> String {
+    /// Bind new durable recipes to the selected endpoint's lasting identity, config, ref, and effects without mount `st_dev`.
+    pub(crate) fn durable_fingerprint(&self) -> String {
+        digest(
+            &serde_json::to_vec(&(
+                "remote-endpoint-v2",
+                &self.identity.volume,
+                self.identity.inode,
+                self.identity.birth_ns,
+                &self.config,
+                &self.reference,
+                format!("{:?}", self.effects),
+            ))
+            .expect("infallible endpoint fingerprint serialization"),
+        )
+    }
+
+    /// Reproduce the version-1 `Identity { device, inode }` endpoint digest for retained operations on an unchanged mount.
+    pub(crate) fn legacy_v1_fingerprint(&self) -> String {
         digest(
             format!(
-                "{:?}:{}:{}:{:?}",
-                self.identity, self.config, self.reference, self.effects
+                "Identity {{ device: {}, inode: {} }}:{}:{}:{:?}",
+                self.identity.device,
+                self.identity.inode,
+                self.config,
+                self.reference,
+                self.effects
             )
             .as_bytes(),
         )
+    }
+
+    /// Bind durable recipes to the selected endpoint/ref/effects without storing credentials or paths.
+    pub(crate) fn fingerprint(&self) -> String {
+        self.durable_fingerprint()
+    }
+
+    /// Check whether `stored` matches either the remount-safe endpoint fingerprint or an unchanged version-1 mount fingerprint.
+    pub(crate) fn matches_endpoint_fingerprint(&self, stored: &str) -> bool {
+        stored == self.durable_fingerprint() || stored == self.legacy_v1_fingerprint()
+    }
+
+    /// Check whether a persisted `PushIntent` fingerprint matches either the durable or unchanged version-1 endpoint encoding.
+    fn matches_push_fingerprint(
+        &self,
+        stored: &str,
+        candidate: &Oid,
+        expected: Option<&Oid>,
+    ) -> Result<bool, Error> {
+        let durable = digest(
+            &serde_json::to_vec(&(self.durable_fingerprint(), candidate, expected))
+                .map_err(|_| Error::Invalid)?,
+        );
+        if stored == durable {
+            return Ok(true);
+        }
+        let legacy = digest(
+            &serde_json::to_vec(&(self.legacy_v1_fingerprint(), candidate, expected))
+                .map_err(|_| Error::Invalid)?,
+        );
+        Ok(stored == legacy)
     }
     /// Build only the already approved file transport, with bounded packs and disabled remote executable hooks.
     fn command(&self, repo: &Path, scratch: &Path, program: &str) -> Command {
@@ -328,7 +379,7 @@ impl History {
         let scratch = self.scratch(call)?;
         if path.exists() {
             let retained = self.read_pull(operation_id)?;
-            if retained.fingerprint != fingerprint {
+            if !consent.matches_endpoint_fingerprint(&retained.fingerprint) {
                 return Err(Error::OperationMismatch);
             }
             self.publish_pull(&retained.result, scratch.path(), call)?;
@@ -479,7 +530,7 @@ impl History {
         let scratch = self.scratch(call)?;
         if path.exists() {
             let intent: PushIntent = load(&path)?;
-            if intent.fingerprint != fingerprint
+            if !consent.matches_push_fingerprint(&intent.fingerprint, candidate, expected)?
                 || &intent.candidate != candidate
                 || intent.expected.as_ref() != expected
             {
@@ -647,7 +698,9 @@ impl History {
         let call = work.call(self, &consent.owner)?;
         consent.check(self, false, &call)?;
         let retained = self.read_pull(&displayed.proposal_id)?;
-        if retained.fingerprint != consent.fingerprint() || retained.result != *displayed {
+        if !consent.matches_endpoint_fingerprint(&retained.fingerprint)
+            || retained.result != *displayed
+        {
             return Err(Error::Conflict);
         }
         if let Some(base) = &displayed.accepted {

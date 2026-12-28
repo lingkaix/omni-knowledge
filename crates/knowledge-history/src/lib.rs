@@ -206,6 +206,8 @@ pub struct Comparison {
 pub enum Error {
     /// Invalid path, ID, identity or unsupported repository shape.
     Invalid,
+    /// Selected directory resides on a filesystem without a supported volume identity.
+    UnsupportedFilesystem,
     /// Operation ID already binds a different normalized intent.
     OperationMismatch,
     /// Selected home/repository/human context does not match retained authority facts.
@@ -269,6 +271,10 @@ pub enum DirectoryMismatch {
     DifferentVolume,
     /// The directory node on the bound volume was replaced, copied, or recreated on a reused inode.
     ReplacedOrCopied,
+    /// Stored creation time exists, but the filesystem did not report live directory creation time.
+    BirthTimeUnavailable,
+    /// Legacy version-1 record lacks `volume` (`inode` matches) and `device` differs from the live mount.
+    LegacyDeviceChangedUnconfirmed,
 }
 
 /// Fixed, input-free classification naming why a bound History open failed and what to do next.
@@ -282,8 +288,12 @@ pub enum BindingDiagnosis {
     LibraryOnDifferentFilesystem,
     /// The History repository is on a different filesystem or subvolume than the bound volume.
     HistoryOnDifferentFilesystem,
-    /// Either directory resides on a filesystem that provides no tested lasting volume identity.
+    /// Either directory resides on a filesystem that provides no supported volume identity.
     UnsupportedFilesystem,
+    /// A version-1 binding's mount device number changed and needs one explicit operator confirmation.
+    LegacyRemountConfirmationRequired,
+    /// Stored directory creation time exists, but the live filesystem did not report creation time.
+    BirthTimeUnavailable,
     /// The library manifest `text_root` differs from the bound History `text_root`.
     TextRootMismatch,
     /// The bound repository's Git configuration changed after binding.
@@ -307,7 +317,13 @@ impl BindingDiagnosis {
                 "local History repository is on another filesystem or volume than the bound repository; use the original History filesystem volume or run omni history-bind on a clean repository"
             }
             Self::UnsupportedFilesystem => {
-                "filesystem does not provide a supported lasting volume identity for History binding (supported: ext4 and btrfs on Linux, APFS and HFS+ on macOS); place the library and History repository on a supported local filesystem"
+                "filesystem does not provide a supported volume identity for History binding (supported: ext4, btrfs, and live tmpfs instances on Linux; APFS and HFS+ volumes with UUIDs on macOS); place the library and History repository on a supported local filesystem"
+            }
+            Self::LegacyRemountConfirmationRequired => {
+                "version-1 History binding has a different mount device number than the live mount; version-1 records cannot prove whether these folders are the same folders after a remount or a filesystem snapshot, so inspect and confirm them once with omni history-confirm"
+            }
+            Self::BirthTimeUnavailable => {
+                "filesystem did not report directory creation time needed to verify the bound folder; check filesystem support or confirm the bound folders with omni history-confirm"
             }
             Self::TextRootMismatch => {
                 "library manifest text_root differs from the bound History text_root; restore the bound text_root in omni-knowledge.json"
@@ -328,14 +344,40 @@ impl std::fmt::Display for BindingDiagnosis {
 
 impl std::error::Error for BindingDiagnosis {}
 
+/// Read-only comparison facts gathered before interactive `omni history-confirm` mutates any file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BindingConfirmationPlan {
+    /// Persisted repository identity read from `omni-state/binding.json`.
+    pub stored_repo: DirectoryIdentity,
+    /// Persisted home identity read from `omni-state/binding.json`.
+    pub stored_home: DirectoryIdentity,
+    /// Live repository identity observed at preflight.
+    pub actual_repo: DirectoryIdentity,
+    /// Live home identity observed at preflight.
+    pub actual_home: DirectoryIdentity,
+    /// Current `refs/heads/omni-accepted` commit OID, if any accepted revision exists.
+    pub accepted_revision: Option<Oid>,
+    /// Recorded `Omni-Operation-Id` trailer on `accepted_revision` when created by an Omni operation.
+    pub accepted_operation_id: Option<String>,
+}
+
+/// Failure during read-only `History::inspect_for_confirmation` preflight.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BindingConfirmError {
+    /// Fixed binding diagnosis when a contradiction or unsupported filesystem is proven.
+    Diagnosis(BindingDiagnosis),
+    /// Underlying input-free History error.
+    History(Error),
+}
+
 /// Remount-safe selected directory identity, preserving version-1 JSON deserialization compatibility.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectoryIdentity {
-    /// Mount-local kernel device number (`st_dev`), kept for version-1 compatibility and legacy same-mount parity.
+    /// Mount-local kernel device number (`st_dev`), kept for live checks and version-1 compatibility.
     pub device: u64,
     /// Directory inode number (`st_ino`) within its filesystem volume.
     pub inode: u64,
-    /// Lasting filesystem or subvolume identity (`fstatfs` `(f_type, f_fsid)` on Linux `ext4`/`btrfs`; volume UUID on macOS).
+    /// Filesystem, subvolume, or `tmpfs` mount-instance identity (`fstatfs` `(f_type, f_fsid)` on Linux; volume UUID on macOS).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume: Option<String>,
     /// Directory creation timestamp in signed nanoseconds since the Unix epoch, when reported by the filesystem.
@@ -352,14 +394,16 @@ impl DirectoryIdentity {
         }
         let volume = match native::lasting_volume_id(dir) {
             Ok(id) => Some(id),
-            Err(native::VolumeIdError::UnsupportedFilesystem) => return Err(Error::Invalid),
+            Err(native::VolumeIdError::UnsupportedFilesystem) => {
+                return Err(Error::UnsupportedFilesystem);
+            }
             Err(native::VolumeIdError::Io) => return Err(Error::Io),
         };
         Ok(Self {
             device: meta.dev(),
             inode: meta.ino(),
             volume,
-            birth_ns: native::directory_birth_ns(dir),
+            birth_ns: native::directory_birth_ns(dir)?,
         })
     }
 
@@ -396,47 +440,61 @@ impl DirectoryIdentity {
         if self.inode != stored.inode {
             return Err(DirectoryMismatch::ReplacedOrCopied);
         }
-        if let Some(expected_birth) = stored.birth_ns
-            && self.birth_ns != Some(expected_birth)
-        {
-            return Err(DirectoryMismatch::ReplacedOrCopied);
+        match (stored.birth_ns, self.birth_ns) {
+            (Some(expected), Some(actual)) if actual != expected => {
+                return Err(DirectoryMismatch::ReplacedOrCopied);
+            }
+            (Some(_), None) => return Err(DirectoryMismatch::BirthTimeUnavailable),
+            _ => {}
+        }
+        if stored.volume.is_none() && self.device != stored.device {
+            return Err(DirectoryMismatch::LegacyDeviceChangedUnconfirmed);
         }
         Ok(())
     }
 }
 
-/// Verify both bound directories (`repo` and `home`), including legacy version-1 same-mount parity.
+/// Verify both bound directories (`repo` and `home`) using the single [`DirectoryIdentity`] rule.
 pub fn verify_binding_pair(
     stored_repo: &DirectoryIdentity,
     stored_home: &DirectoryIdentity,
     actual_repo: &DirectoryIdentity,
     actual_home: &DirectoryIdentity,
 ) -> Result<(), BindingDiagnosis> {
-    if stored_repo.volume.is_none() || stored_home.volume.is_none() {
-        let stored_same_mount = stored_repo.device == stored_home.device;
-        let actual_same_mount = actual_repo.device == actual_home.device
-            && actual_repo.volume.is_some()
-            && actual_repo.volume == actual_home.volume;
-        if stored_same_mount != actual_same_mount {
-            if actual_home.inode == stored_home.inode && actual_repo.inode != stored_repo.inode {
-                return Err(BindingDiagnosis::HistoryOnDifferentFilesystem);
-            }
-            return Err(BindingDiagnosis::LibraryOnDifferentFilesystem);
+    let repo_check = actual_repo.matches_stored(stored_repo);
+    let home_check = actual_home.matches_stored(stored_home);
+    match repo_check {
+        Ok(()) | Err(DirectoryMismatch::LegacyDeviceChangedUnconfirmed) => {}
+        Err(DirectoryMismatch::DifferentVolume) => {
+            return Err(BindingDiagnosis::HistoryOnDifferentFilesystem);
+        }
+        Err(DirectoryMismatch::ReplacedOrCopied) => {
+            return Err(BindingDiagnosis::HistoryRepositoryCopiedOrReplaced);
+        }
+        Err(DirectoryMismatch::BirthTimeUnavailable) => {
+            return Err(BindingDiagnosis::BirthTimeUnavailable);
         }
     }
-    if let Err(mismatch) = actual_repo.matches_stored(stored_repo) {
-        return Err(match mismatch {
-            DirectoryMismatch::DifferentVolume => BindingDiagnosis::HistoryOnDifferentFilesystem,
-            DirectoryMismatch::ReplacedOrCopied => {
-                BindingDiagnosis::HistoryRepositoryCopiedOrReplaced
-            }
-        });
+    match home_check {
+        Ok(()) | Err(DirectoryMismatch::LegacyDeviceChangedUnconfirmed) => {}
+        Err(DirectoryMismatch::DifferentVolume) => {
+            return Err(BindingDiagnosis::LibraryOnDifferentFilesystem);
+        }
+        Err(DirectoryMismatch::ReplacedOrCopied) => {
+            return Err(BindingDiagnosis::LibraryFolderReplaced);
+        }
+        Err(DirectoryMismatch::BirthTimeUnavailable) => {
+            return Err(BindingDiagnosis::BirthTimeUnavailable);
+        }
     }
-    if let Err(mismatch) = actual_home.matches_stored(stored_home) {
-        return Err(match mismatch {
-            DirectoryMismatch::DifferentVolume => BindingDiagnosis::LibraryOnDifferentFilesystem,
-            DirectoryMismatch::ReplacedOrCopied => BindingDiagnosis::LibraryFolderReplaced,
-        });
+    if matches!(
+        repo_check,
+        Err(DirectoryMismatch::LegacyDeviceChangedUnconfirmed)
+    ) || matches!(
+        home_check,
+        Err(DirectoryMismatch::LegacyDeviceChangedUnconfirmed)
+    ) {
+        return Err(BindingDiagnosis::LegacyRemountConfirmationRequired);
     }
     Ok(())
 }
@@ -511,8 +569,10 @@ pub struct History {
     repo: PathBuf,
     /// Canonical visible home selected by the owner.
     home: PathBuf,
-    /// Native and human binding.
+    /// Native and human binding metadata.
     binding: Binding,
+    /// Current bound `(repo, home)` directory identities, refreshed in-place on upgrade or accepted publish.
+    bound_roots: std::sync::RwLock<(DirectoryIdentity, DirectoryIdentity)>,
     /// Trusted current attribution context.
     owner: OwnerContext,
     /// Actual bounded tool owner and unresolved native capabilities.
@@ -773,10 +833,12 @@ impl History {
             mode: owner.mode.clone(),
             existing: None,
         };
+        let bound_roots = std::sync::RwLock::new((binding.repo.clone(), binding.home.clone()));
         let history = Self {
             repo,
             home,
             binding,
+            bound_roots,
             owner,
             runtime: native::Runtime::default(),
             signer: None,
@@ -831,10 +893,12 @@ impl History {
         {
             return Err(Error::ContextMismatch);
         }
+        let bound_roots = std::sync::RwLock::new((binding.repo.clone(), binding.home.clone()));
         let history = Self {
             repo,
             home,
             binding,
+            bound_roots,
             owner,
             runtime: native::Runtime::default(),
             signer: None,
@@ -1278,6 +1342,11 @@ impl History {
         }
         let state = self.inspect_intent(&intent, call)?;
         if !matches!(state, State::Prepared(_)) {
+            if intent.target == ACCEPTED
+                && matches!(state, State::Published(_) | State::Unchanged(_))
+            {
+                self.sync_binding_identity_under_lock()?;
+            }
             return Ok(state);
         }
         let prepared = self.finish_prepare(intent.clone(), call)?;
@@ -1329,7 +1398,7 @@ impl History {
                     if intent.target == ACCEPTED
                         && matches!(state, State::Published(_) | State::Unchanged(_))
                     {
-                        self.upgrade_legacy_binding_under_lock()?;
+                        self.sync_binding_identity_under_lock()?;
                     }
                     Ok(state)
                 }
@@ -1338,7 +1407,15 @@ impl History {
             },
             Err(Error::Git) => match self.inspect_intent(&intent, call) {
                 Ok(State::Prepared(p)) => Ok(State::Indeterminate(p)),
-                result => result,
+                Ok(state) => {
+                    if intent.target == ACCEPTED
+                        && matches!(state, State::Published(_) | State::Unchanged(_))
+                    {
+                        self.sync_binding_identity_under_lock()?;
+                    }
+                    Ok(state)
+                }
+                Err(err) => Err(err),
             },
             Err(error @ Error::Unsettled(_)) => Err(error),
             // A deadline may follow actual ref effects; never blindly retry or assert rollback.
@@ -1593,21 +1670,170 @@ impl History {
         None
     }
 
-    /// Upgrade a legacy version-1 `binding.json` (lacking `volume`) atomically under the held writer lock.
-    fn upgrade_legacy_binding_under_lock(&self) -> Result<(), Error> {
-        let state = self.repo.join("omni-state");
-        let binding_path = state.join("binding.json");
-        let mut current: Binding = load(&binding_path)?;
-        if current.repo.volume.is_some() && current.home.volume.is_some() {
-            return Ok(());
+    /// Refresh `binding.json` and this handle's live bound roots after an accepted publish or already-published retry.
+    pub fn sync_accepted_binding(&self, claim: &Claim) -> Result<(), Error> {
+        let call = Call::new(claim)?;
+        let _lock = self.lock(&call)?;
+        self.sync_binding_identity_under_lock()
+    }
+
+    /// Inspect a legacy or remounted binding read-only without creating or mutating any repository file.
+    pub fn inspect_for_confirmation(
+        repo: &Path,
+        home: &Path,
+        text_root: &str,
+        claim: &Claim,
+    ) -> Result<BindingConfirmationPlan, BindingConfirmError> {
+        validate_root(text_root).map_err(BindingConfirmError::History)?;
+        let call = Call::new(claim).map_err(BindingConfirmError::History)?;
+        let map_dir_err = |err: Error| match err {
+            Error::UnsupportedFilesystem => {
+                BindingConfirmError::Diagnosis(BindingDiagnosis::UnsupportedFilesystem)
+            }
+            other => BindingConfirmError::History(other),
+        };
+        let repo = selected_directory(repo).map_err(map_dir_err)?;
+        let home = selected_directory(home).map_err(map_dir_err)?;
+        let state = selected_directory(&repo.join("omni-state")).map_err(map_dir_err)?;
+        let binding: Binding =
+            load(&state.join("binding.json")).map_err(BindingConfirmError::History)?;
+        if binding.version != 1 {
+            return Err(BindingConfirmError::History(Error::ContextMismatch));
         }
-        let actual_repo = identity(&self.repo)?;
-        let actual_home = identity(&self.home)?;
-        verify_binding_pair(&current.repo, &current.home, &actual_repo, &actual_home)
-            .map_err(|_| Error::ContextMismatch)?;
-        current.repo = actual_repo;
-        current.home = actual_home;
-        let bytes = serde_json::to_vec(&current).map_err(|_| Error::Recovery)?;
+        if binding.text_root != text_root {
+            return Err(BindingConfirmError::Diagnosis(
+                BindingDiagnosis::TextRootMismatch,
+            ));
+        }
+        let actual_repo = identity(&repo).map_err(map_dir_err)?;
+        let actual_home = identity(&home).map_err(map_dir_err)?;
+        match verify_binding_pair(&binding.repo, &binding.home, &actual_repo, &actual_home) {
+            Ok(())
+            | Err(
+                BindingDiagnosis::LegacyRemountConfirmationRequired
+                | BindingDiagnosis::BirthTimeUnavailable,
+            ) => {}
+            Err(contradiction) => return Err(BindingConfirmError::Diagnosis(contradiction)),
+        }
+        if (repo.starts_with(&home) && binding.existing.is_none()) || home.starts_with(&repo) {
+            return Err(BindingConfirmError::History(Error::ContextMismatch));
+        }
+        let config = bounded_read(&repo.join("config"), CONTROL_LIMIT)
+            .map_err(BindingConfirmError::History)?;
+        if let Some(existing) = &binding.existing {
+            if digest(&config) != existing.config_digest {
+                return Err(BindingConfirmError::Diagnosis(
+                    BindingDiagnosis::ConfigurationChanged,
+                ));
+            }
+        } else if config != CONFIG.as_bytes() {
+            return Err(BindingConfirmError::Diagnosis(
+                BindingDiagnosis::ConfigurationChanged,
+            ));
+        }
+        let mut preview_binding = binding.clone();
+        preview_binding.repo = actual_repo.clone();
+        preview_binding.home = actual_home.clone();
+        let owner = OwnerContext {
+            name: preview_binding.name.clone(),
+            email: preview_binding.email.clone(),
+            mode: preview_binding.mode.clone(),
+            agent: None,
+            tool: None,
+            session: None,
+        };
+        let preview = Self {
+            repo: repo.clone(),
+            home: home.clone(),
+            bound_roots: std::sync::RwLock::new((actual_repo.clone(), actual_home.clone())),
+            binding: preview_binding,
+            owner,
+            runtime: native::Runtime::default(),
+            signer: None,
+            committer: None,
+            quiet: Default::default(),
+        };
+        preview.validate().map_err(BindingConfirmError::History)?;
+        let temp_scratch = native::Scratch::new(&std::env::temp_dir(), &call)
+            .map_err(BindingConfirmError::History)?;
+        let accepted_revision = preview
+            .reference(ACCEPTED, temp_scratch.path(), &call)
+            .map_err(BindingConfirmError::History)?;
+        let accepted_operation_id = match &accepted_revision {
+            Some(oid) => {
+                preview
+                    .commit_info(oid, temp_scratch.path(), &call)
+                    .map_err(BindingConfirmError::History)?
+                    .attribution
+                    .operation_id
+            }
+            None => None,
+        };
+        Ok(BindingConfirmationPlan {
+            stored_repo: binding.repo,
+            stored_home: binding.home,
+            actual_repo,
+            actual_home,
+            accepted_revision,
+            accepted_operation_id,
+        })
+    }
+
+    /// Persist a human-confirmed lasting directory identity into `omni-state/binding.json` under the writer lock.
+    pub fn record_confirmed_binding(
+        repo: &Path,
+        home: &Path,
+        text_root: &str,
+        plan: &BindingConfirmationPlan,
+        claim: &Claim,
+    ) -> Result<(), Error> {
+        validate_root(text_root)?;
+        let call = Call::new(claim)?;
+        let repo = selected_directory(repo)?;
+        let home = selected_directory(home)?;
+        let state = selected_directory(&repo.join("omni-state"))?;
+        let binding_path = state.join("binding.json");
+        let current: Binding = load(&binding_path)?;
+        if current.version != 1
+            || current.text_root != text_root
+            || current.repo != plan.stored_repo
+            || current.home != plan.stored_home
+        {
+            return Err(Error::ContextMismatch);
+        }
+        let live_repo = identity(&repo)?;
+        let live_home = identity(&home)?;
+        if live_repo != plan.actual_repo || live_home != plan.actual_home {
+            return Err(Error::ContextMismatch);
+        }
+        let mut updated = current.clone();
+        updated.repo = live_repo.clone();
+        updated.home = live_home.clone();
+        let owner = OwnerContext {
+            name: updated.name.clone(),
+            email: updated.email.clone(),
+            mode: updated.mode.clone(),
+            agent: None,
+            tool: None,
+            session: None,
+        };
+        let handle = Self {
+            repo,
+            home,
+            bound_roots: std::sync::RwLock::new((live_repo, live_home)),
+            binding: updated.clone(),
+            owner,
+            runtime: native::Runtime::default(),
+            signer: None,
+            committer: None,
+            quiet: Default::default(),
+        };
+        let _lock = handle.lock(&call)?;
+        let rechecked: Binding = load(&binding_path)?;
+        if rechecked != current {
+            return Err(Error::Conflict);
+        }
+        let bytes = serde_json::to_vec(&updated).map_err(|_| Error::Recovery)?;
         if bytes.len() > CONTROL_LIMIT {
             return Err(Error::Capacity);
         }
@@ -1619,17 +1845,40 @@ impl History {
         Ok(())
     }
 
+    /// Upgrade or refresh `binding.json` (both lasting `{volume, inode, birth_ns}` and live `device` numbers) under the held writer lock.
+    fn sync_binding_identity_under_lock(&self) -> Result<(), Error> {
+        let state = self.repo.join("omni-state");
+        let binding_path = state.join("binding.json");
+        let mut current: Binding = load(&binding_path)?;
+        let actual_repo = identity(&self.repo)?;
+        let actual_home = identity(&self.home)?;
+        verify_binding_pair(&current.repo, &current.home, &actual_repo, &actual_home)
+            .map_err(|_| Error::ContextMismatch)?;
+        if current.repo != actual_repo || current.home != actual_home {
+            current.repo = actual_repo.clone();
+            current.home = actual_home.clone();
+            let bytes = serde_json::to_vec(&current).map_err(|_| Error::Recovery)?;
+            if bytes.len() > CONTROL_LIMIT {
+                return Err(Error::Capacity);
+            }
+            let mut file = tempfile::NamedTempFile::new_in(&state)?;
+            file.write_all(&bytes)?;
+            file.as_file().sync_all()?;
+            file.persist(&binding_path).map_err(|_| Error::Io)?;
+            File::open(&state)?.sync_all()?;
+        }
+        let mut roots = self.bound_roots.write().map_err(|_| Error::Recovery)?;
+        *roots = (actual_repo, actual_home);
+        Ok(())
+    }
+
     /// Require the installer's selected native home to match this repository's binding.
     pub fn check_home(&self, home: &Path) -> Result<(), Error> {
         let actual_repo = identity(&self.repo)?;
         let actual_home = identity(home)?;
-        verify_binding_pair(
-            &self.binding.repo,
-            &self.binding.home,
-            &actual_repo,
-            &actual_home,
-        )
-        .map_err(|_| Error::ContextMismatch)
+        let roots = self.bound_roots.read().map_err(|_| Error::Recovery)?;
+        verify_binding_pair(&roots.0, &roots.1, &actual_repo, &actual_home)
+            .map_err(|_| Error::ContextMismatch)
     }
 
     /// Recheck native root bindings and all configuration capable of redirecting Git object access.
@@ -1638,13 +1887,8 @@ impl History {
         selected_directory(&self.home)?;
         let actual_repo = identity(&self.repo)?;
         let actual_home = identity(&self.home)?;
-        if verify_binding_pair(
-            &self.binding.repo,
-            &self.binding.home,
-            &actual_repo,
-            &actual_home,
-        )
-        .is_err()
+        let roots = self.bound_roots.read().map_err(|_| Error::Recovery)?;
+        if verify_binding_pair(&roots.0, &roots.1, &actual_repo, &actual_home).is_err()
             || (self.repo.starts_with(&self.home) && self.binding.existing.is_none())
             || self.home.starts_with(&self.repo)
         {

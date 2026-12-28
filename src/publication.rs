@@ -236,6 +236,12 @@ impl LocalHistory {
         let convention = policy.convention;
         let history = match History::open_configured(repo, &kb.root, &text_root, agent, claim) {
             Ok(history) => history,
+            Err(knowledge_history::Error::UnsupportedFilesystem) => {
+                return Err(LocalHistoryOpenError::Diagnosis(
+                    knowledge_history::BindingDiagnosis::UnsupportedFilesystem,
+                )
+                .into());
+            }
             Err(error) => {
                 if matches!(
                     error,
@@ -648,6 +654,8 @@ pub enum Command<'a> {
         /// Locally selected curator's Git email.
         email: &'a str,
     },
+    /// Inspect and interactively confirm a version-1 binding and recovery records after a mount device change.
+    Confirm,
     /// Validate and record an isolated proposal.
     Propose(Draft<'a>),
     /// List a bounded page of pending proposals.
@@ -671,7 +679,10 @@ pub enum Command<'a> {
 /// Execute one native foreground CLI request and write its JSON result before releasing the Core claim.
 /// This entry point runs in a one-command process. A transport must use its admitted host instead.
 pub fn run_cli(kb: &KnowledgeBase, command: Command<'_>, output: &mut impl Write) -> Result<()> {
-    let mut terminal = if matches!(command, Command::Bind { .. } | Command::Publish { .. }) {
+    let mut terminal = if matches!(
+        command,
+        Command::Bind { .. } | Command::Confirm | Command::Publish { .. }
+    ) {
         ensure!(
             io::stdin().is_terminal(),
             "owner-required: use an interactive curator terminal"
@@ -701,6 +712,18 @@ pub fn run_cli(kb: &KnowledgeBase, command: Command<'_>, output: &mut impl Write
                 !repo.join("omni-state").exists(),
                 "local History is already bound"
             );
+            for path in [repo, kb.root.as_path()] {
+                match knowledge_history::DirectoryIdentity::observe_path(path) {
+                    Ok(_) => {}
+                    Err(knowledge_history::Error::UnsupportedFilesystem) => {
+                        return Err(LocalHistoryOpenError::Diagnosis(
+                            knowledge_history::BindingDiagnosis::UnsupportedFilesystem,
+                        )
+                        .into());
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
             let original_repo = fs::symlink_metadata(repo)?;
             approve(
                 terminal.as_mut().context("owner terminal required")?,
@@ -734,7 +757,7 @@ pub fn run_cli(kb: &KnowledgeBase, command: Command<'_>, output: &mut impl Write
                     && private_directory(repo)?,
                 "selected History repository changed"
             );
-            let history = History::use_existing(
+            let history = match History::use_existing(
                 ExistingRepository {
                     git_dir: repo,
                     baseline,
@@ -751,10 +774,147 @@ pub fn run_cli(kb: &KnowledgeBase, command: Command<'_>, output: &mut impl Write
                     mode: Mode::UnsignedExplicit,
                 },
                 scope.claim,
-            )?;
+            ) {
+                Ok(history) => history,
+                Err(knowledge_history::Error::UnsupportedFilesystem) => {
+                    return Err(LocalHistoryOpenError::Diagnosis(
+                        knowledge_history::BindingDiagnosis::UnsupportedFilesystem,
+                    )
+                    .into());
+                }
+                Err(err) => return Err(err.into()),
+            };
             return write_json(
                 output,
                 &serde_json::json!({"base": history.head(scope.claim)?}),
+            );
+        }
+        if matches!(command, Command::Confirm) {
+            if !repo.join("omni-state/binding.json").try_exists()? {
+                return Err(LocalHistoryOpenError::Unbound.into());
+            }
+            let text_root = policy.context.text_root.clone();
+            let library = policy.context.library_id.clone();
+            let plan =
+                match History::inspect_for_confirmation(repo, &kb.root, &text_root, scope.claim) {
+                    Ok(plan) => plan,
+                    Err(knowledge_history::BindingConfirmError::Diagnosis(diag)) => {
+                        return Err(LocalHistoryOpenError::Diagnosis(diag).into());
+                    }
+                    Err(knowledge_history::BindingConfirmError::History(err)) => {
+                        return Err(err.into());
+                    }
+                };
+            let account = Account::current()?;
+            let mut holding = account.split_claim(
+                scope.claim,
+                scope.key,
+                Reservation {
+                    memory_bytes: STORAGE_SCRATCH,
+                    temporary_bytes: 0,
+                },
+            )?;
+            let preflight = knowledge_storage::Preflight {
+                holding: &holding,
+                budget: Budget {
+                    max_files: 4096,
+                    max_bytes: 4 * 1024 * 1024,
+                    max_millis: 60_000,
+                    max_memory_bytes: STORAGE_SCRATCH,
+                },
+            };
+            let root = policy.root.try_clone()?;
+            let store =
+                Store::from_selected_directory(&kb.root, root, &library, "history", policy)?;
+            let accepted_pair = match (&plan.accepted_operation_id, &plan.accepted_revision) {
+                (Some(op), Some(oid)) => Some((op.as_str(), oid)),
+                _ => None,
+            };
+            let inspect_res = store.inspect_for_confirmation(accepted_pair, &preflight);
+            let _ = account.rejoin_claim(&mut holding, scope.claim, scope.key);
+            let summary = inspect_res?;
+            let original_repo = fs::symlink_metadata(repo)?;
+            let original_home = fs::symlink_metadata(&kb.root)?;
+            let rev_display = plan.accepted_revision.as_ref().map_or("none", Oid::as_str);
+            approve(
+                terminal.as_mut().context("owner terminal required")?,
+                scope,
+                "history-confirm",
+                |tty| {
+                    writeln!(
+                        tty,
+                        "Confirm that these bound directories are the original folders and not a filesystem snapshot:"
+                    )?;
+                    writeln!(
+                        tty,
+                        "  Library path: {} (inode {} -> {}, device {} -> {})",
+                        kb.root.display(),
+                        plan.stored_home.inode,
+                        plan.actual_home.inode,
+                        plan.stored_home.device,
+                        plan.actual_home.device
+                    )?;
+                    writeln!(
+                        tty,
+                        "  History path: {} (inode {} -> {}, device {} -> {})",
+                        repo.display(),
+                        plan.stored_repo.inode,
+                        plan.actual_repo.inode,
+                        plan.stored_repo.device,
+                        plan.actual_repo.device
+                    )?;
+                    writeln!(tty, "  Last published revision: {rev_display}")?;
+                    writeln!(
+                        tty,
+                        "  Verified Storage operation records: {} ({} legacy records without lasting volume identity)",
+                        summary.total_operations, summary.legacy_operations
+                    )
+                },
+            )?;
+            let current_home = fs::symlink_metadata(&kb.root)?;
+            ensure!(
+                current_home.is_dir()
+                    && (current_home.dev(), current_home.ino())
+                        == (original_home.dev(), original_home.ino()),
+                "selected library changed"
+            );
+            let current_repo = fs::symlink_metadata(repo)?;
+            ensure!(
+                (current_repo.dev(), current_repo.ino())
+                    == (original_repo.dev(), original_repo.ino())
+                    && private_directory(repo)?,
+                "selected History repository changed"
+            );
+            let mut write_holding = account.split_claim(
+                scope.claim,
+                scope.key,
+                Reservation {
+                    memory_bytes: STORAGE_SCRATCH,
+                    temporary_bytes: 0,
+                },
+            )?;
+            let write_preflight = knowledge_storage::Preflight {
+                holding: &write_holding,
+                budget: Budget {
+                    max_files: 4096,
+                    max_bytes: 4 * 1024 * 1024,
+                    max_millis: 60_000,
+                    max_memory_bytes: STORAGE_SCRATCH,
+                },
+            };
+            let record_root_res = store
+                .record_confirmed_root(plan.accepted_operation_id.as_deref(), &write_preflight);
+            let _ = account.rejoin_claim(&mut write_holding, scope.claim, scope.key);
+            record_root_res?;
+            History::record_confirmed_binding(repo, &kb.root, &text_root, &plan, scope.claim)?;
+            return write_json(
+                output,
+                &serde_json::json!({
+                    "confirmed": true,
+                    "accepted_revision": plan.accepted_revision,
+                    "operation_records": summary.total_operations,
+                    "legacy_operation_records": summary.legacy_operations,
+                }),
             );
         }
         let agent = match &command {
@@ -763,7 +923,7 @@ pub fn run_cli(kb: &KnowledgeBase, command: Command<'_>, output: &mut impl Write
         };
         let local = LocalHistory::from_selected(kb, policy, repo, agent, scope.claim)?;
         match command {
-            Command::Bind { .. } => unreachable!(),
+            Command::Bind { .. } | Command::Confirm => unreachable!(),
             Command::Propose(draft) => write_json(output, &local.draft(draft, scope)?),
             Command::Proposals { after, limit } => {
                 let page = match local.history.head(scope.claim)? {

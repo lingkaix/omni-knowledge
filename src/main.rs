@@ -83,6 +83,8 @@ enum Operation {
         #[arg(long, required = true)]
         unsigned: bool,
     },
+    /// Inspect and interactively confirm a version-1 History binding across a mount device change.
+    HistoryConfirm,
     /// Draft an isolated OKF page or scope schema without modifying the library.
     Propose {
         /// Stable operation ID for the draft.
@@ -488,6 +490,7 @@ fn run(arguments: &Arguments) -> Result<()> {
             Ok(())
         }
         Operation::HistoryBind { .. }
+        | Operation::HistoryConfirm
         | Operation::Propose { .. }
         | Operation::Proposals { .. }
         | Operation::ProposalDiff { .. }
@@ -689,6 +692,7 @@ fn publication_command(operation: &Operation) -> Result<omni_knowledge::publicat
             name,
             email,
         },
+        Operation::HistoryConfirm => Command::Confirm,
         Operation::Propose {
             operation_id,
             proposal_id,

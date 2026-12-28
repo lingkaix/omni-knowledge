@@ -141,10 +141,12 @@ impl History {
             mode: owner.mode.clone(),
             existing: Some(existing),
         };
+        let bound_roots = std::sync::RwLock::new((binding.repo.clone(), binding.home.clone()));
         let history = Self {
             repo,
             home,
             binding,
+            bound_roots,
             owner,
             runtime,
             signer: None,

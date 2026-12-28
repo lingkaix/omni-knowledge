@@ -60,7 +60,7 @@ impl<P: WritePolicy> Store<P> {
         let lane = self.lock_existing_lane(FileExt::try_lock_shared)?;
         let dir = native::directory(&lane.recovery, &hash(operation.as_bytes()))?;
         let intent: Intent = work.control(&dir, "intent.json")?;
-        self.intent(&dir, &intent, &operation, &work)?;
+        self.intent(&lane.recovery, &dir, &intent, &operation, &work)?;
         self.begin(&lane, &dir, &intent, &work)?;
         let prepared: Prepared = work.control(&dir, "prepared.json")?;
         let state = if let Some(confirmation) = &intent.confirmation {

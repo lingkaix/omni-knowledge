@@ -325,6 +325,19 @@ pub(crate) fn control_new_checked<T: serde::Serialize>(
     check()?;
     parent.sync_all().map_err(|_| Error::Io)
 }
+/// Atomically replace an existing control record under an exclusive lane lock without truncating in place.
+pub(crate) fn replace_control_checked<T: serde::Serialize>(
+    parent: &File,
+    name: &str,
+    value: &T,
+    check: impl Fn() -> Result<(), Error>,
+) -> Result<(), Error> {
+    let attempt = format!(".{name}-{}", uuid::Uuid::new_v4());
+    control_new_checked(parent, &attempt, value, &check)?;
+    check()?;
+    rustix::fs::renameat(parent, &attempt, parent, name).map_err(|_| Error::Io)?;
+    parent.sync_all().map_err(|_| Error::Io)
+}
 /// Borrow one actual native writer with no intermediate output allocation.
 struct CheckedWriter<W, F> {
     /// Actual exclusive evidence descriptor.
