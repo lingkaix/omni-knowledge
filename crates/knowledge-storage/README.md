@@ -138,3 +138,5 @@ The composed Git seam includes correction 2c86db624bc705343e51483b70f087588b29ad
 Native FSEvents now has an explicit locked macOS binding and a real native-only delivery test.
 Native macOS compilation/execution and consequential independent review remain qualification gaps, not Linux-derived successes.
 See the [M1 change record](../../docs/changes/2026-11-05-m1-storage.md) for exact gates, remaining integration ownership, historical ENOSPC receipts and later actual positive Linux event/resource-lifetime passes without limit changes.
+
+Persisted Storage `Intent.root`, `Version.device`, and bootstrap `Payload.root` records use `knowledge_core::volume::durable_identity` (`fstatvfs().f_fsid` on Linux btrfs, native `st_dev` elsewhere), while within-command containment and race checks continue to compare live `st_dev`.
