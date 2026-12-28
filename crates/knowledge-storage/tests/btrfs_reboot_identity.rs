@@ -713,7 +713,7 @@ fn btrfs_device_renumbering_reopens_publishes_and_recovers_every_durable_step() 
     );
 }
 
-/// Snapshot of either folder alone (even reusing the exact old st_dev), changed inode, or failed identity lookup is refused at every public entry point with both folders unchanged.
+/// Snapshot of either folder alone (even reusing the exact old st_dev), changed inode, or failed identity lookup is refused across the exercised History and Storage calls with both folders unchanged.
 #[test]
 fn snapshot_changed_inode_and_unavailable_lookup_refused_without_mutation() {
     let f = Fixture::new();
@@ -750,7 +750,7 @@ fn snapshot_changed_inode_and_unavailable_lookup_refused_without_mutation() {
         }
     });
 
-    // Create repo + initial publication (keep a second pair without journal/ to verify zero creation too).
+    // Create repo + initial publication.
     let h = History::init(&repo_path, &home_path, "pages", f.owner(), &f.claim).unwrap();
     let s = f.store();
     publish_direct(&s, &h, &f.scope(), "op-1", "pages/a.md", "alpha\n");
@@ -1180,7 +1180,7 @@ fn real_btrfs_subvolumes_snapshots_and_use_existing() {
     )
     .unwrap();
 
-    // Real btrfs init + publish + external batch check (verifies batch.rs raw_identity on btrfs).
+    // Real btrfs init, direct publication, accepted snapshot read, and LocalMount root identity check.
     let h = History::init(&repo, &home, "pages", f.owner(), &f.claim).unwrap();
     let b = read_binding(&repo);
     assert_eq!(b["version"], 2);
@@ -1263,7 +1263,7 @@ fn real_btrfs_subvolumes_snapshots_and_use_existing() {
     let orig_home_before = tree_snapshot(&home);
     let orig_repo_before = tree_snapshot(&repo);
 
-    // Real snapshot of home alone is refused at every public entry point with zero mutations.
+    // Real snapshot of home alone is refused by open, open_configured, check_home, and accepted_snapshot with zero mutations.
     assert_eq!(
         History::open(&repo, &snap_home, "pages", f.owner(), &f.claim).err(),
         Some(HistoryError::ContextMismatch)
@@ -1279,7 +1279,7 @@ fn real_btrfs_subvolumes_snapshots_and_use_existing() {
     let snap_store = f.store_at(&snap_home);
     assert!(snap_store.accepted_snapshot(&h, &f.scope()).is_err());
 
-    // Real snapshot of repo alone is refused at every public entry point with zero mutations.
+    // Real snapshot of repo alone is refused by open and open_configured with zero mutations (open-handle Store::apply replacement is exercised below).
     assert_eq!(
         History::open(&snap_repo, &home, "pages", f.owner(), &f.claim).err(),
         Some(HistoryError::ContextMismatch)
