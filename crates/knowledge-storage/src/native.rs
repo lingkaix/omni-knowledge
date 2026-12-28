@@ -77,6 +77,15 @@ pub(crate) fn identity(f: &File) -> Result<(u64, u64), Error> {
     }
     Ok((m.dev(), m.ino()))
 }
+/// Read durable volume/inode identity (`f_fsid` on btrfs, native `st_dev` elsewhere) for stored records.
+pub(crate) fn durable_identity(f: &File) -> Result<(u64, u64), Error> {
+    let m = f.metadata().map_err(|_| Error::Io)?;
+    if !m.is_dir() {
+        return Err(Error::Context);
+    }
+    let id = knowledge_core::volume::durable_identity(f).map_err(|_| Error::Io)?;
+    Ok((id.device, id.inode))
+}
 /// Determine actual descriptor ancestry without path-prefix guesses or following symlinks.
 pub(crate) fn within(child: &File, ancestor: &File) -> Result<bool, Error> {
     let target = identity(ancestor)?;
@@ -431,18 +440,23 @@ pub(crate) fn version_checked(
     if stamp(&before) != stamp(&after) || bytes != before.len() {
         return Err(Error::Conflict);
     }
-    Ok(version_stamp(&before, format!("{:x}", h.finalize())))
+    version_stamp(&f, &before, format!("{:x}", h.finalize()))
 }
-/// Bind a digest already verified on the held inode to its complete native version.
-fn version_stamp(metadata: &std::fs::Metadata, digest: String) -> Version {
-    Version {
-        device: metadata.dev(),
+/// Bind a digest already verified on the held inode to its complete durable version.
+fn version_stamp(
+    file: &File,
+    metadata: &std::fs::Metadata,
+    digest: String,
+) -> Result<Version, Error> {
+    let durable = knowledge_core::volume::durable_identity(file).map_err(|_| Error::Io)?;
+    Ok(Version {
+        device: durable.device,
         inode: metadata.ino(),
         length: metadata.len(),
         modified: (metadata.mtime(), metadata.mtime_nsec()),
         changed: (metadata.ctime(), metadata.ctime_nsec()),
         digest,
-    }
+    })
 }
 /// Compare complete stat identities without treating modification time as content or move identity.
 fn stamp(m: &std::fs::Metadata) -> (u64, u64, u64, i64, i64, i64, i64) {
@@ -505,17 +519,26 @@ pub(crate) fn copy_evidence(
     check()?;
     let mut source = regular(stage, name)?.ok_or(Error::Recovery)?;
     let before = source.metadata().map_err(|_| Error::Io)?;
-    if stamp(&before)
-        != (
-            expected.device,
-            expected.inode,
-            expected.length,
-            expected.modified.0,
-            expected.modified.1,
-            expected.changed.0,
-            expected.changed.1,
-        )
-    {
+    let source_device = knowledge_core::volume::durable_identity(&source)
+        .map_err(|_| Error::Io)?
+        .device;
+    if (
+        source_device,
+        before.ino(),
+        before.len(),
+        before.mtime(),
+        before.mtime_nsec(),
+        before.ctime(),
+        before.ctime_nsec(),
+    ) != (
+        expected.device,
+        expected.inode,
+        expected.length,
+        expected.modified.0,
+        expected.modified.1,
+        expected.changed.0,
+        expected.changed.1,
+    ) {
         return Err(Error::Recovery);
     }
     if before.len().checked_mul(2).is_none_or(|n| n > max) {
@@ -548,10 +571,8 @@ pub(crate) fn copy_evidence(
     copy.sync_all().map_err(|_| Error::Io)?;
     stage.sync_all().map_err(|_| Error::Io)?;
     check()?;
-    Ok(version_stamp(
-        &copy.metadata().map_err(|_| Error::Io)?,
-        expected.digest.clone(),
-    ))
+    let after_copy = copy.metadata().map_err(|_| Error::Io)?;
+    version_stamp(&copy, &after_copy, expected.digest.clone())
 }
 /// Install a staged inode atomically without replacing any competing destination.
 /// Bootstrap payloads have no historical text-save receipt; text writes use an independent copy.

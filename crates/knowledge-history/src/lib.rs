@@ -36,6 +36,7 @@ use writer_lock::OwnedWriterLock;
 
 use fs2::FileExt;
 use knowledge_core::jobs::Claim;
+use knowledge_core::volume::{VolumeIdentity, durable_directory_identity};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
@@ -210,6 +211,8 @@ pub enum Error {
     OperationMismatch,
     /// Selected home/repository/human context does not match retained authority facts.
     ContextMismatch,
+    /// Existing btrfs library still holds a version 1 device binding and requires offline conversion.
+    LegacyBtrfsBinding,
     /// Required signing is unavailable; never downgrade to unsigned.
     SigningRequired,
     /// Admitted per-call capacity is insufficient.
@@ -236,7 +239,13 @@ pub enum Error {
 impl std::fmt::Display for Error {
     /// Emit a fixed classification without data reflection.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "history {self:?}")
+        match self {
+            Self::LegacyBtrfsBinding => write!(
+                f,
+                "history LegacyBtrfsBinding: btrfs library uses an old version 1 device binding; run scripts/convert-btrfs-binding.py offline while no operation is in progress"
+            ),
+            _ => write!(f, "history {self:?}"),
+        }
     }
 }
 impl std::error::Error for Error {
@@ -262,13 +271,26 @@ impl From<std::io::Error> for Error {
     }
 }
 
+/// Binding version for ordinary filesystems using native `st_dev`.
+const BINDING_VERSION_DEFAULT: u32 = 1;
+/// Binding version for pairs with at least one btrfs root using `fstatvfs().f_fsid`.
+const BINDING_VERSION_BTRFS: u32 = 2;
+
 /// Native selected directory identity, not a stored-path authorization grant.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Identity {
-    /// Native device.
+    /// Durable volume identifier (`f_fsid` on btrfs, native `st_dev` otherwise).
     device: u64,
     /// Native inode.
     inode: u64,
+}
+impl From<VolumeIdentity> for Identity {
+    fn from(value: VolumeIdentity) -> Self {
+        Self {
+            device: value.device,
+            inode: value.inode,
+        }
+    }
 }
 /// Fixed binding persisted at creation and revalidated against caller-selected paths.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -592,10 +614,12 @@ impl History {
         }
         fs::create_dir(&repo)?;
         let repo = selected_directory(&repo)?;
+        let repo_id = volume_identity(&repo)?;
+        let home_id = volume_identity(&home)?;
         let binding = Binding {
-            version: 1,
-            repo: identity(&repo)?,
-            home: identity(&home)?,
+            version: binding_version(repo_id, home_id),
+            repo: repo_id.into(),
+            home: home_id.into(),
             text_root: text_root.to_owned(),
             name: owner.name.clone(),
             email: owner.email.clone(),
@@ -652,8 +676,8 @@ impl History {
         let home = selected_directory(home)?;
         selected_directory(&repo.join("omni-state"))?;
         let binding: Binding = load(&repo.join("omni-state/binding.json"))?;
-        if binding.version != 1
-            || binding.text_root != text_root
+        check_binding(&binding, volume_identity(&repo)?, volume_identity(&home)?)?;
+        if binding.text_root != text_root
             || binding.name != owner.name
             || binding.email != owner.email
             || binding.mode != owner.mode
@@ -1360,7 +1384,13 @@ impl History {
 
     /// Require the installer's selected native home to match this repository's binding.
     pub fn check_home(&self, home: &Path) -> Result<(), Error> {
-        if identity(home)? != self.binding.home {
+        let home_id = volume_identity(home)?;
+        if home_id.btrfs && self.binding.version == BINDING_VERSION_DEFAULT {
+            return Err(Error::LegacyBtrfsBinding);
+        }
+        if (home_id.btrfs && self.binding.version != BINDING_VERSION_BTRFS)
+            || Identity::from(home_id) != self.binding.home
+        {
             return Err(Error::ContextMismatch);
         }
         Ok(())
@@ -1370,9 +1400,12 @@ impl History {
     fn validate(&self) -> Result<(), Error> {
         selected_directory(&self.repo)?;
         selected_directory(&self.home)?;
-        if identity(&self.repo)? != self.binding.repo
-            || identity(&self.home)? != self.binding.home
-            || (self.repo.starts_with(&self.home) && self.binding.existing.is_none())
+        check_binding(
+            &self.binding,
+            volume_identity(&self.repo)?,
+            volume_identity(&self.home)?,
+        )?;
+        if (self.repo.starts_with(&self.home) && self.binding.existing.is_none())
             || self.home.starts_with(&self.repo)
         {
             return Err(Error::ContextMismatch);
@@ -2158,16 +2191,55 @@ fn selected_directory(path: &Path) -> Result<PathBuf, Error> {
     identity(path)?;
     Ok(canonical)
 }
-/// Capture directory identity without following a leaf symlink.
+/// Choose the persisted binding schema version for a repository/home volume pair.
+fn binding_version(repo: VolumeIdentity, home: VolumeIdentity) -> u32 {
+    if repo.btrfs || home.btrfs {
+        BINDING_VERSION_BTRFS
+    } else {
+        BINDING_VERSION_DEFAULT
+    }
+}
+/// Validate a persisted binding against live durable identities, refusing unconverted btrfs v1.
+fn check_binding(
+    binding: &Binding,
+    repo: VolumeIdentity,
+    home: VolumeIdentity,
+) -> Result<(), Error> {
+    let has_btrfs = repo.btrfs || home.btrfs;
+    if has_btrfs && binding.version == BINDING_VERSION_DEFAULT {
+        return Err(Error::LegacyBtrfsBinding);
+    }
+    if binding.version != binding_version(repo, home)
+        || binding.repo != Identity::from(repo)
+        || binding.home != Identity::from(home)
+    {
+        return Err(Error::ContextMismatch);
+    }
+    Ok(())
+}
+/// Capture durable directory identity without following a leaf symlink.
+fn volume_identity(path: &Path) -> Result<VolumeIdentity, Error> {
+    durable_directory_identity(path).map_err(|error| {
+        if matches!(error.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP))
+            || error.kind() == std::io::ErrorKind::InvalidInput
+        {
+            Error::Invalid
+        } else {
+            Error::from(error)
+        }
+    })
+}
+/// Capture persisted `Identity` projection without following a leaf symlink.
 fn identity(path: &Path) -> Result<Identity, Error> {
+    Ok(volume_identity(path)?.into())
+}
+/// Capture live `(st_dev, st_ino)` for within-command comparisons against an already-validated root.
+fn raw_identity(path: &Path) -> Result<(u64, u64), Error> {
     let m = fs::symlink_metadata(path)?;
     if !m.is_dir() || m.file_type().is_symlink() {
         return Err(Error::Invalid);
     }
-    Ok(Identity {
-        device: m.dev(),
-        inode: m.ino(),
-    })
+    Ok((m.dev(), m.ino()))
 }
 /// Hash complete bounded bytes using lowercase SHA-256.
 fn digest(bytes: &[u8]) -> String {

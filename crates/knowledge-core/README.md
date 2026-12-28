@@ -285,3 +285,5 @@ This is one cooperative in-memory owner, not a durable operation store or restar
 Creating another queue or observing empty counters after losing all owner handles does not establish that old workers stopped or authorize starting replacement capacity.
 The runtime owner must retain/drain accounting while workers can remain live; durable restart reconciliation and cache lifecycle remain separate unimplemented obligations.
 Independent public-API cases and consequential review must precede any actual caller/authority cutover; builder queue/thread smoke is not product-bound or M1 acceptance.
+
+`knowledge_core::volume` supplies the single durable volume-identity check shared by History and Storage: on Linux btrfs it records `fstatvfs().f_fsid` from the held descriptor so stored records survive reboot device renumbering while distinguishing subvolumes and snapshots, and on every other filesystem it keeps native `st_dev`.

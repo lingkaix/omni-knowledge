@@ -108,7 +108,7 @@ impl History {
         call.check()?;
         self.validate()?;
         let actual = backend.root_identity().map_err(backend_error)?;
-        if actual != (self.binding.home.device, self.binding.home.inode) {
+        if actual != raw_identity(&self.home)? {
             return Err(Error::ContextMismatch);
         }
         Ok(())

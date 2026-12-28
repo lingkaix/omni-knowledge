@@ -75,7 +75,10 @@ pub enum Error {
 impl std::fmt::Display for Error {
     /// Format only a fixed classification.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "storage {self:?}")
+        match self {
+            Self::History(error) => write!(f, "storage History({error})"),
+            _ => write!(f, "storage {self:?}"),
+        }
     }
 }
 impl std::error::Error for Error {}
@@ -617,6 +620,7 @@ impl<P: WritePolicy> Store<P> {
         let work = self.work(scope)?;
         work.check()?;
         let c = self.gate()?;
+        history.check_home(&self.path)?;
         if request.changes.len() as u64 > scope.claim.budget().max_files
             || request.changes.len() != expected.len()
         {
@@ -705,7 +709,7 @@ impl<P: WritePolicy> Store<P> {
             format_version: 1,
             operation_id: request.operation_id.clone(),
             writer_id: self.writer.clone(),
-            root: native::identity(&self.root)?,
+            root: native::durable_identity(&self.root)?,
             library_id: self.library.clone(),
             revision: c.revision,
             fingerprint,
@@ -810,7 +814,7 @@ impl<P: WritePolicy> Store<P> {
                     format_version: 1,
                     operation_id: operation.to_owned(),
                     writer_id: self.writer.clone(),
-                    root: native::identity(&self.root)?,
+                    root: native::durable_identity(&self.root)?,
                     library_id: self.library.clone(),
                     revision: context.revision,
                     fingerprint,
@@ -994,6 +998,7 @@ impl<P: WritePolicy> Store<P> {
         let work = self.work(scope)?;
         work.check()?;
         let c = self.gate()?;
+        history.check_home(&self.path)?;
         work.check()?;
         let lane = self.existing_lane()?;
         self.install_in_lane(history, operation, scope, &lane, &c, &work)
@@ -1268,6 +1273,7 @@ impl<P: WritePolicy> Store<P> {
         let work = self.work(scope)?;
         work.check()?;
         let c = self.gate()?;
+        history.check_home(&self.path)?;
         work.check()?;
         let lane = self.existing_lane()?;
         self.publish_in_lane(history, operation, scope, &lane, &c, &work)
@@ -1373,6 +1379,7 @@ impl<P: WritePolicy> Store<P> {
         let work = self.work(scope)?;
         work.check()?;
         let c = self.gate()?;
+        history.check_home(&self.path)?;
         let lane = self.existing_lane()?;
         self.inspect_in_lane(history, operation, scope, &lane, &c, &work)
     }
@@ -1669,7 +1676,7 @@ impl<P: WritePolicy> Store<P> {
             || intent.operation_id != operation
             || !component(&intent.writer_id)
             || intent.library_id != self.library
-            || intent.root != native::identity(&self.root)?
+            || intent.root != native::durable_identity(&self.root)?
             || intent.confirmation.as_ref().is_some_and(|confirmation| {
                 intent.proposal
                     || intent.destination != Destination::Accepted

@@ -94,12 +94,14 @@ impl History {
         if fs::symlink_metadata(&state).is_ok() {
             selected_directory(&state)?;
         }
+        let repo_id = volume_identity(&repo)?;
+        let home_id = volume_identity(&home)?;
         let binding_path = state.join("binding.json");
-        let existing = if binding_path.exists() {
+        let had_binding = binding_path.exists();
+        let existing = if had_binding {
             let previous: Binding = load(&binding_path)?;
-            if previous.repo != identity(&repo)?
-                || previous.home != identity(&home)?
-                || previous.name != owner.name
+            check_binding(&previous, repo_id, home_id)?;
+            if previous.name != owner.name
                 || previous.email != owner.email
                 || previous.mode != owner.mode
                 || previous.text_root != text_root
@@ -130,9 +132,9 @@ impl History {
         };
         drop(scratch);
         let binding = Binding {
-            version: 1,
-            repo: identity(&repo)?,
-            home: identity(&home)?,
+            version: binding_version(repo_id, home_id),
+            repo: repo_id.into(),
+            home: home_id.into(),
             text_root: text_root.to_owned(),
             name: owner.name.clone(),
             email: owner.email.clone(),
@@ -150,7 +152,12 @@ impl History {
             quiet: Default::default(),
         };
         let lock = history.lock(&call)?;
-        if binding_path.exists() {
+        let live_repo = volume_identity(&history.repo)?;
+        let live_home = volume_identity(&history.home)?;
+        check_binding(&history.binding, live_repo, live_home)?;
+        if had_binding {
+            let current: Binding = load(&binding_path)?;
+            check_binding(&current, live_repo, live_home)?;
             let mut file = tempfile::NamedTempFile::new_in(&state)?;
             file.write_all(&serde_json::to_vec(&history.binding).map_err(|_| Error::Recovery)?)?;
             file.as_file().sync_all()?;

@@ -225,7 +225,7 @@ impl<P: WritePolicy> Store<P> {
             kind: "init".into(),
             operation_id: operation.to_owned(),
             library_id: self.library.clone(),
-            root: native::identity(&self.root)?,
+            root: native::durable_identity(&self.root)?,
             writer_id: self.writer.clone(),
             files: items,
             source_stamp: None,
@@ -559,7 +559,7 @@ impl<P: WritePolicy> Store<P> {
             kind: "import".into(),
             operation_id: operation.to_owned(),
             library_id: self.library.clone(),
-            root: native::identity(&self.root)?,
+            root: native::durable_identity(&self.root)?,
             writer_id: self.writer.clone(),
             files: vec![Item {
                 path: path.clone(),
@@ -641,7 +641,7 @@ impl<P: WritePolicy> Store<P> {
             || i.operation_id != operation
             || i.kind != kind
             || i.library_id != self.library
-            || i.root != native::identity(&self.root)?
+            || i.root != native::durable_identity(&self.root)?
             || !component(&i.writer_id)
         {
             return Err(Error::Recovery);
