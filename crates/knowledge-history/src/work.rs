@@ -26,9 +26,9 @@ pub(crate) struct Selection {
     /// Native-selected authoritative home.
     pub(crate) home: PathBuf,
     /// Bound actual repository directory identity.
-    pub(crate) repo_id: Identity,
+    pub(crate) repo_id: DirectoryIdentity,
     /// Bound actual home directory identity.
-    pub(crate) home_id: Identity,
+    pub(crate) home_id: DirectoryIdentity,
     /// Existing admitted security namespace.
     pub(crate) context: String,
     /// Existing admitted library within that namespace.
@@ -46,8 +46,8 @@ impl NativeHistoryOwner {
                 live: AtomicBool::new(true),
                 repo: history.repo.clone(),
                 home: history.home.clone(),
-                repo_id: history.binding.repo.clone(),
-                home_id: history.binding.home.clone(),
+                repo_id: identity(&history.repo)?,
+                home_id: identity(&history.home)?,
                 context: context.into(),
                 library: library.into(),
             }),

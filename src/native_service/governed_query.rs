@@ -417,8 +417,7 @@ pub(crate) fn execute(
 ) -> Result<PublishedDelivery> {
     let job = PublishedJob::start(request, library)?;
     let history = LocalHistory::open(kb, &job.claim)
-        .inspect_err(collect_history_error)
-        .map_err(|_| refused_error(wire::ErrorCode::Offline))?
+        .map_err(classify_history_open_error)?
         .ok_or_else(|| refused_error(wire::ErrorCode::Offline))?;
     let projection = project(kb, &permit, request, library, &job, &history)
         .inspect_err(collect_history_error)?;
@@ -445,6 +444,81 @@ pub(crate) fn execute(
         reference_paths: projection.reference_paths,
         job,
     })
+}
+
+/// Classify a `LocalHistory::open` failure into its truthful wire refusal code and fixed public diagnostic.
+pub(crate) fn classify_history_open_error(error: anyhow::Error) -> anyhow::Error {
+    collect_history_error(&error);
+    if let Some(open_err) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<crate::publication::LocalHistoryOpenError>())
+        .copied()
+    {
+        let code = match open_err {
+            crate::publication::LocalHistoryOpenError::NotPrivate => wire::ErrorCode::Denied,
+            crate::publication::LocalHistoryOpenError::Unbound => wire::ErrorCode::NotFound,
+            crate::publication::LocalHistoryOpenError::Diagnosis(_) => {
+                wire::ErrorCode::RecoveryRequired
+            }
+        };
+        return super::source::refused_error_with_message(code, Some(open_err.message()));
+    }
+    let code = if let Some(history_err) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<knowledge_history::Error>())
+    {
+        match history_err {
+            knowledge_history::Error::Denied => wire::ErrorCode::Denied,
+            knowledge_history::Error::Busy => wire::ErrorCode::Busy,
+            knowledge_history::Error::Capacity | knowledge_history::Error::Deadline => {
+                wire::ErrorCode::BudgetExhausted
+            }
+            knowledge_history::Error::Cancelled => wire::ErrorCode::Cancelled,
+            knowledge_history::Error::SigningRequired => wire::ErrorCode::SigningRequired,
+            knowledge_history::Error::Conflict => wire::ErrorCode::Conflict,
+            knowledge_history::Error::OperationMismatch => wire::ErrorCode::OperationMismatch,
+            knowledge_history::Error::ContextMismatch
+            | knowledge_history::Error::Recovery
+            | knowledge_history::Error::Invalid
+            | knowledge_history::Error::Git => wire::ErrorCode::RecoveryRequired,
+            knowledge_history::Error::Io | knowledge_history::Error::Unsettled(_) => {
+                wire::ErrorCode::Internal
+            }
+        }
+    } else if let Some(io_err) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+    {
+        if io_err.kind() == std::io::ErrorKind::PermissionDenied {
+            wire::ErrorCode::Denied
+        } else if is_offline_io_error(io_err) {
+            wire::ErrorCode::Offline
+        } else {
+            wire::ErrorCode::Internal
+        }
+    } else {
+        wire::ErrorCode::RecoveryRequired
+    };
+    super::source::refused_error(code)
+}
+
+/// Detect genuine OS network or stale-mount errors; ordinary local mismatches are never Offline.
+fn is_offline_io_error(error: &std::io::Error) -> bool {
+    let Some(raw) = error.raw_os_error() else {
+        return false;
+    };
+    let errno = rustix::io::Errno::from_raw_os_error(raw);
+    #[cfg(target_os = "linux")]
+    let nonet = errno == rustix::io::Errno::NONET;
+    #[cfg(not(target_os = "linux"))]
+    let nonet = false;
+    nonet
+        || errno == rustix::io::Errno::STALE
+        || errno == rustix::io::Errno::NETDOWN
+        || errno == rustix::io::Errno::NETUNREACH
+        || errno == rustix::io::Errno::HOSTDOWN
+        || errno == rustix::io::Errno::NETRESET
+        || errno == rustix::io::Errno::TIMEDOUT
 }
 
 /// Keep an admitted History child through controlled collection before releasing its claim.
@@ -1272,9 +1346,8 @@ pub(crate) fn write_notebook(
     let result = (|| {
         let scope = job.scope();
         let history = LocalHistory::open(kb, &job.claim)
-            .inspect_err(collect_history_error)
-            .map_err(|_| refused_error(wire::ErrorCode::Offline))?
-            .ok_or_else(|| refused_error(wire::ErrorCode::NotFound))?;
+            .map_err(classify_history_open_error)?
+            .ok_or_else(|| refused_error(wire::ErrorCode::Offline))?;
         let current = history
             .accepted_snapshot(&scope)?
             .ok_or_else(|| refused_error(wire::ErrorCode::NotFound))?;

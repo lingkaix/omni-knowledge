@@ -90,6 +90,41 @@ pub struct LocalCommitPage {
     pub next: Option<String>,
 }
 
+/// Fixed, redacted reasons for a local History open refusal, without leaking paths or Git stderr.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalHistoryOpenError {
+    /// The History parent or repository directory is not owned by the current user with `0700` permissions.
+    NotPrivate,
+    /// The History repository directory exists without an `omni-state/binding.json` binding record.
+    Unbound,
+    /// The bound History repository or library directory failed its identity or configuration check.
+    Diagnosis(knowledge_history::BindingDiagnosis),
+}
+
+impl LocalHistoryOpenError {
+    /// Return a fixed, redacted diagnostic naming the cause and the operator's next step.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::NotPrivate => {
+                "local History directory must be private (mode 0700) and owned by the current user; fix permissions with chmod 700 or set OMNI_HISTORY_ROOT to a private directory"
+            }
+            Self::Unbound => {
+                "local History repository is not bound; mount the bound History directory or run omni history-bind"
+            }
+            Self::Diagnosis(diagnosis) => diagnosis.message(),
+        }
+    }
+}
+
+impl std::fmt::Display for LocalHistoryOpenError {
+    /// Emit the fixed, input-free cause and next-step diagnostic.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for LocalHistoryOpenError {}
+
 /// Typed outcome classes for an accepted-history read. Details that could expose
 /// paths, identities, or Git diagnostics stay in the owning error chain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -195,11 +230,24 @@ impl LocalHistory {
         claim: &Claim,
     ) -> Result<Self> {
         if !repo.join("omni-state/binding.json").try_exists()? {
-            bail!("local History repository is not bound; run omni history-bind");
+            return Err(LocalHistoryOpenError::Unbound.into());
         }
         let text_root = policy.context.text_root.clone();
         let convention = policy.convention;
-        let history = History::open_configured(repo, &kb.root, &text_root, agent, claim)?;
+        let history = match History::open_configured(repo, &kb.root, &text_root, agent, claim) {
+            Ok(history) => history,
+            Err(error) => {
+                if matches!(
+                    error,
+                    knowledge_history::Error::ContextMismatch | knowledge_history::Error::Invalid
+                ) && let Some(diagnosis) =
+                    History::diagnose_configured(repo, &kb.root, &text_root)
+                {
+                    return Err(LocalHistoryOpenError::Diagnosis(diagnosis).into());
+                }
+                return Err(error.into());
+            }
+        };
         let root = policy.root.try_clone()?;
         let library = policy.context.library_id.clone();
         let store = Store::from_selected_directory(&kb.root, root, &library, "history", policy)?;
@@ -1117,11 +1165,11 @@ fn private_directory(path: &Path) -> Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error.into()),
     };
-    ensure!(
-        metadata.is_dir()
-            && metadata.uid() == rustix::process::geteuid().as_raw()
-            && metadata.mode() & 0o077 == 0,
-        "local History directory must be private and owner-held"
-    );
+    if !(metadata.is_dir()
+        && metadata.uid() == rustix::process::geteuid().as_raw()
+        && metadata.mode() & 0o077 == 0)
+    {
+        return Err(LocalHistoryOpenError::NotPrivate.into());
+    }
     Ok(true)
 }

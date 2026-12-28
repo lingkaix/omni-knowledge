@@ -946,6 +946,13 @@ impl<P: WritePolicy> Store<P> {
             self.live(c)?;
             work.check()
         })?;
+        let root_identity = knowledge_history::DirectoryIdentity::observe_file(&self.root)
+            .map_err(|_| Error::Context)?;
+        self.admit_intent(intent, c, work)?;
+        native::control_new_checked(&dir, "root.json", &root_identity, || {
+            self.live(c)?;
+            work.check()
+        })?;
         self.live(c)?;
         work.check()?;
         let prepared = prepare()?;
@@ -1011,7 +1018,7 @@ impl<P: WritePolicy> Store<P> {
     ) -> Result<Inspection, Error> {
         let dir = native::directory(&lane.recovery, &hash(operation.as_bytes()))?;
         let intent: Intent = work.control(&dir, "intent.json")?;
-        self.intent(&intent, operation)?;
+        self.intent(&dir, &intent, operation, work)?;
         self.begin(lane, &dir, &intent, work)?;
         if intent.proposal {
             return Err(Error::Context);
@@ -1020,6 +1027,8 @@ impl<P: WritePolicy> Store<P> {
         let prepared = self.verify_prepared(history, &dir, &intent, scope, work, c, true)?;
         let installed = Self::installed(&dir, work)?;
         let confirmed = intent.confirmation.is_some();
+        let live_root_dev = native::identity(&self.root)?.0;
+        let stored_root_dev = intent.root.0;
         // A previously completed install with changed home facts must not become a fresh install.
         if confirmed && installed && !self.matches(&intent, work)? {
             return Err(Error::Conflict);
@@ -1029,7 +1038,7 @@ impl<P: WritePolicy> Store<P> {
         let strict = confirmed && !installed;
         if confirmed {
             for (n, entry) in intent.entries.iter().enumerate() {
-                self.install_entry(&dir, n, entry, strict, work)
+                self.install_entry(&dir, n, entry, strict, stored_root_dev, live_root_dev, work)
                     .map_err(install_conflict)?;
             }
         }
@@ -1039,7 +1048,8 @@ impl<P: WritePolicy> Store<P> {
             work.check()?;
             self.live(c)?;
             let path = &entry.expected.path;
-            let mut pending = self.install_entry(&dir, n, entry, strict, work)?;
+            let mut pending =
+                self.install_entry(&dir, n, entry, strict, stored_root_dev, live_root_dev, work)?;
             let state = pending.state;
             if state == InstallState::Installed {
                 continue;
@@ -1060,13 +1070,18 @@ impl<P: WritePolicy> Store<P> {
             // Recheck bytes after journal I/O, then policy and native ancestry at the last effect boundary.
             if confirmed {
                 pending = self
-                    .install_entry(&dir, n, entry, strict, work)
+                    .install_entry(&dir, n, entry, strict, stored_root_dev, live_root_dev, work)
                     .map_err(install_conflict)?;
                 if pending.state != state {
                     return Err(Error::Conflict);
                 }
             } else if state == InstallState::Unstarted
-                && work.observe(&self.root, path)? != entry.expected.version
+                && !same_optional_home_version(
+                    entry.expected.version.as_ref(),
+                    work.observe(&self.root, path)?.as_ref(),
+                    stored_root_dev,
+                    live_root_dev,
+                )
             {
                 return Err(Error::Conflict);
             }
@@ -1078,7 +1093,7 @@ impl<P: WritePolicy> Store<P> {
                 native::displace(&parent, &name, &dir, &format!("old-{n}"))?;
                 let old = work
                     .version(native::regular(&dir, &format!("old-{n}"))?.ok_or(Error::Recovery)?)?;
-                if !same_displaced(expected, &old) {
+                if !same_home_displaced(expected, &old, stored_root_dev, live_root_dev) {
                     return Err(Error::Conflict);
                 }
             }
@@ -1115,7 +1130,9 @@ impl<P: WritePolicy> Store<P> {
                 let verified = native::regular(&dir, &name_in_recovery)?
                     .map(|file| work.version(file))
                     .transpose()?;
-                if verified.as_ref() != Some(&copy.version) {
+                if !verified.as_ref().is_some_and(|live| {
+                    same_home_version(&copy.version, live, stored_root_dev, live_root_dev)
+                }) {
                     return Err(Error::Conflict);
                 }
                 check()?;
@@ -1154,14 +1171,17 @@ impl<P: WritePolicy> Store<P> {
         })
     }
 
-    /// Check all home and recovery facts for a single install entry.
+    /// Check all home and recovery facts for a single install entry across remount device changes.
     /// A confirmed mid-install retry needs the copy's native identity for an already moved result.
+    #[allow(clippy::too_many_arguments)]
     fn install_entry(
         &self,
         dir: &File,
         n: usize,
         entry: &Entry,
         strict: bool,
+        stored_root_dev: u64,
+        live_root_dev: u64,
         work: &Work<'_>,
     ) -> Result<InstallEntry, Error> {
         let current = work.observe(&self.root, &entry.expected.path)?;
@@ -1173,11 +1193,9 @@ impl<P: WritePolicy> Store<P> {
             .transpose()?;
         if staged.as_ref().map(|version| &version.digest) != entry.digest.as_ref()
             || old.as_ref().is_some_and(|old| {
-                !entry
-                    .expected
-                    .version
-                    .as_ref()
-                    .is_some_and(|expected| same_displaced(expected, old))
+                !entry.expected.version.as_ref().is_some_and(|expected| {
+                    same_home_displaced(expected, old, stored_root_dev, live_root_dev)
+                })
             })
         {
             return Err(if strict {
@@ -1205,7 +1223,12 @@ impl<P: WritePolicy> Store<P> {
                 return Err(Error::Conflict);
             }
             if let Some(file) = native::regular(dir, &InstallCopy::name(n, copy.id))? {
-                if work.version(file)? != copy.version {
+                if !same_home_version(
+                    &copy.version,
+                    &work.version(file)?,
+                    stored_root_dev,
+                    live_root_dev,
+                ) {
                     return Err(Error::Conflict);
                 }
                 true
@@ -1221,7 +1244,8 @@ impl<P: WritePolicy> Store<P> {
             && match (&current, &staged, &copy) {
                 (None, None, None) => true,
                 (Some(now), Some(_), Some(copy)) => {
-                    !copy_present && same_displaced(&copy.version, now)
+                    !copy_present
+                        && same_home_displaced(&copy.version, now, stored_root_dev, live_root_dev)
                 }
                 (Some(now), Some(new), None) if !strict => {
                     now.length == new.length && now.digest == new.digest
@@ -1232,7 +1256,14 @@ impl<P: WritePolicy> Store<P> {
             InstallState::Installed
         } else if copy.is_some() && !copy_present {
             return Err(Error::Conflict);
-        } else if !old_displaced && current == entry.expected.version {
+        } else if !old_displaced
+            && same_optional_home_version(
+                entry.expected.version.as_ref(),
+                current.as_ref(),
+                stored_root_dev,
+                live_root_dev,
+            )
+        {
             InstallState::Unstarted
         } else if old_displaced && current.is_none() {
             InstallState::Displaced
@@ -1285,7 +1316,7 @@ impl<P: WritePolicy> Store<P> {
     ) -> Result<Inspection, Error> {
         let dir = native::directory(&lane.recovery, &hash(operation.as_bytes()))?;
         let intent: Intent = work.control(&dir, "intent.json")?;
-        self.intent(&intent, operation)?;
+        self.intent(&dir, &intent, operation, work)?;
         self.admit_intent(&intent, c, work)?;
         self.begin(lane, &dir, &intent, work)?;
         let prepared = self.verify_prepared(history, &dir, &intent, scope, work, c, false)?;
@@ -1293,8 +1324,12 @@ impl<P: WritePolicy> Store<P> {
             return Err(Error::Conflict);
         }
         if intent.confirmation.is_some() {
+            let live_root_dev = native::identity(&self.root)?.0;
             for (n, entry) in intent.entries.iter().enumerate() {
-                if self.install_entry(&dir, n, entry, false, work)?.state != InstallState::Installed
+                if self
+                    .install_entry(&dir, n, entry, false, intent.root.0, live_root_dev, work)?
+                    .state
+                    != InstallState::Installed
                 {
                     return Err(Error::Conflict);
                 }
@@ -1389,7 +1424,7 @@ impl<P: WritePolicy> Store<P> {
     ) -> Result<Inspection, Error> {
         let dir = native::directory(&lane.recovery, &hash(operation.as_bytes()))?;
         let intent: Intent = work.control(&dir, "intent.json")?;
-        self.intent(&intent, operation)?;
+        self.intent(&dir, &intent, operation, work)?;
         self.begin(lane, &dir, &intent, work)?;
         for e in &intent.entries {
             self.selected(&e.expected.path, c)?;
@@ -1663,13 +1698,42 @@ impl<P: WritePolicy> Store<P> {
         }
         Ok(())
     }
+    /// Verify the bound home directory against `root.json` (`{volume, inode, birth_ns}`) or version-1 `legacy_root.1`.
+    pub(crate) fn check_operation_root(
+        &self,
+        dir: &File,
+        legacy_root: (u64, u64),
+        control_limit: u64,
+        check: impl Fn() -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        check()?;
+        let actual = knowledge_history::DirectoryIdentity::observe_file(&self.root)
+            .map_err(|_| Error::Recovery)?;
+        if native::regular(dir, "root.json")?.is_some() {
+            let stored: knowledge_history::DirectoryIdentity =
+                native::control_checked(dir, "root.json", control_limit, check)?;
+            if stored.volume.is_none() || actual.matches_stored(&stored).is_err() {
+                return Err(Error::Recovery);
+            }
+        } else if actual.inode != legacy_root.1 {
+            return Err(Error::Recovery);
+        }
+        Ok(())
+    }
+
     /// Validate recovery scope, not declarations as authority; current policy is checked separately.
-    fn intent(&self, intent: &Intent, operation: &str) -> Result<(), Error> {
+    fn intent(
+        &self,
+        dir: &File,
+        intent: &Intent,
+        operation: &str,
+        work: &Work<'_>,
+    ) -> Result<(), Error> {
+        self.check_operation_root(dir, intent.root, work.control_limit(), || work.check())?;
         if intent.format_version != 1
             || intent.operation_id != operation
             || !component(&intent.writer_id)
             || intent.library_id != self.library
-            || intent.root != native::identity(&self.root)?
             || intent.confirmation.as_ref().is_some_and(|confirmation| {
                 intent.proposal
                     || intent.destination != Destination::Accepted
@@ -1745,6 +1809,53 @@ fn install_conflict(error: Error) -> Error {
         Error::Unsupported => Error::Conflict,
         other => other,
     }
+}
+
+/// Compare a persisted home file version against a live observation on the validated home mount.
+pub(crate) fn same_home_version(
+    stored: &Version,
+    live: &Version,
+    stored_root_dev: u64,
+    live_root_dev: u64,
+) -> bool {
+    live.device == live_root_dev
+        && (stored.device == stored_root_dev || stored.device == live_root_dev)
+        && stored.inode == live.inode
+        && stored.length == live.length
+        && stored.modified == live.modified
+        && stored.changed == live.changed
+        && stored.digest == live.digest
+}
+
+/// Compare optional persisted and live home file versions across a remount device change.
+fn same_optional_home_version(
+    stored: Option<&Version>,
+    live: Option<&Version>,
+    stored_root_dev: u64,
+    live_root_dev: u64,
+) -> bool {
+    match (stored, live) {
+        (None, None) => true,
+        (Some(stored), Some(live)) => {
+            same_home_version(stored, live, stored_root_dev, live_root_dev)
+        }
+        _ => false,
+    }
+}
+
+/// Preserve full byte/version evidence across rename's expected ctime change and remount device changes.
+fn same_home_displaced(
+    stored: &Version,
+    live: &Version,
+    stored_root_dev: u64,
+    live_root_dev: u64,
+) -> bool {
+    live.device == live_root_dev
+        && (stored.device == stored_root_dev || stored.device == live_root_dev)
+        && stored.inode == live.inode
+        && stored.length == live.length
+        && stored.modified == live.modified
+        && stored.digest == live.digest
 }
 
 /// Preserve full byte/version evidence across rename's expected ctime change; body drift still refuses.

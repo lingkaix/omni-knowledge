@@ -236,8 +236,11 @@ impl<P: WritePolicy> Store<P> {
         let fingerprint = payload_hash(&intent)?;
         let mut journal = journal::Journal::open(&lane.journal, &self.writer, bounds.control())?;
         let begin = journal.append(operation, &fingerprint, None, "init_intent")?;
+        let root_identity = knowledge_history::DirectoryIdentity::observe_file(&self.root)
+            .map_err(|_| Error::Context)?;
         native::control_new(&dir, "init.json", &intent)?;
         native::control_new(&dir, "begin.json", &begin)?;
+        native::control_new(&dir, "root.json", &root_identity)?;
         for (n, seed) in seeds.iter().enumerate() {
             bounds.check()?;
             native::create(&dir, &format!("new-{n}"), seed.bytes)?;
@@ -267,7 +270,7 @@ impl<P: WritePolicy> Store<P> {
         let lane = self.existing_lane()?;
         let dir = native::directory(&lane.recovery, &hash(operation.as_bytes()))?;
         let intent: Payload = native::control(&dir, "init.json", b.control())?;
-        self.payload_intent(&intent, operation, "init")?;
+        self.payload_intent(&dir, &intent, operation, "init", b.control())?;
         let fp = payload_hash(&intent)?;
         let begin: journal::Proof = native::control(&dir, "begin.json", b.control())?;
         if begin.writer != intent.writer_id {
@@ -333,7 +336,7 @@ impl<P: WritePolicy> Store<P> {
         let lane = self.existing_lane()?;
         let dir = native::directory(&lane.recovery, &hash(operation.as_bytes()))?;
         let intent: Payload = native::control(&dir, "import.json", b.control())?;
-        self.payload_intent(&intent, operation, "import")?;
+        self.payload_intent(&dir, &intent, operation, "import", b.control())?;
         let fp = payload_hash(&intent)?;
         let begin: journal::Proof = native::control(&dir, "begin.json", b.control())?;
         if begin.writer != intent.writer_id {
@@ -359,9 +362,10 @@ impl<P: WritePolicy> Store<P> {
                 &imported.version.digest,
                 "imported",
             )?;
-        if native::observe(&self.root, &imported.path, b.bytes, b.deadline)?
-            != Some(imported.version.clone())
-        {
+        let live_root_dev = native::identity(&self.root)?.0;
+        if !native::observe(&self.root, &imported.path, b.bytes, b.deadline)?.is_some_and(|v| {
+            crate::same_home_version(&imported.version, &v, intent.root.0, live_root_dev)
+        }) {
             return Err(Error::Conflict);
         }
         self.live(&c)?;
@@ -381,7 +385,7 @@ impl<P: WritePolicy> Store<P> {
         let lane = self.lane()?;
         let dir = native::directory(&lane.recovery, &hash(operation.as_bytes()))?;
         let intent: Payload = native::control(&dir, "init.json", bounds.control())?;
-        self.payload_intent(&intent, operation, "init")?;
+        self.payload_intent(&dir, &intent, operation, "init", bounds.control())?;
         let fingerprint = payload_hash(&intent)?;
         let proof: journal::Proof = native::control(&dir, "begin.json", bounds.control())?;
         if proof.writer != intent.writer_id {
@@ -574,8 +578,11 @@ impl<P: WritePolicy> Store<P> {
         let fp = payload_hash(&intent)?;
         let mut journal = journal::Journal::open(&lane.journal, &self.writer, b.control())?;
         let proof = journal.append(operation, &fp, None, "import_intent")?;
+        let root_identity = knowledge_history::DirectoryIdentity::observe_file(&self.root)
+            .map_err(|_| Error::Context)?;
         native::control_new(&dir, "import.json", &intent)?;
         native::control_new(&dir, "begin.json", &proof)?;
+        native::control_new(&dir, "root.json", &root_identity)?;
         let mut target = native::create_file(&dir, "new-0")?;
         let mut offset = 0u64;
         let mut buffer = [0u8; 8192];
@@ -636,12 +643,19 @@ impl<P: WritePolicy> Store<P> {
         Ok(ImportResult { path, version })
     }
     /// Validate native recovery binding without turning its metadata into current authority.
-    fn payload_intent(&self, i: &Payload, operation: &str, kind: &str) -> Result<(), Error> {
+    fn payload_intent(
+        &self,
+        dir: &File,
+        i: &Payload,
+        operation: &str,
+        kind: &str,
+        control_limit: u64,
+    ) -> Result<(), Error> {
+        self.check_operation_root(dir, i.root, control_limit, || Ok(()))?;
         if i.format_version != 1
             || i.operation_id != operation
             || i.kind != kind
             || i.library_id != self.library
-            || i.root != native::identity(&self.root)?
             || !component(&i.writer_id)
         {
             return Err(Error::Recovery);

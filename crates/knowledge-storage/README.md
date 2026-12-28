@@ -30,6 +30,7 @@ A truncated/malformed final record is preserved and reported; appending never si
 
 `journal/recovery/<operation-hash>/intent.json` is visible recovery evidence, not a second authored authority or permission store.
 Its explicit version-1 encoding binds the operation, writer, normalized intent digest, selected root/policy revision, exact Git base/destination and each selected path's expected native version/new digest.
+Sibling `root.json` records the bound home's lasting `{volume, inode, birth_ns}` identity outside `intent.json` so accepted-snapshot reads and interrupted mid-install recoveries survive remount device-number changes while keeping `intent.json` compatible with older strict version-1 readers.
 Confirmed integrations also retain the exact approved proposal tuple in the optional `confirmation` field.
 Use a reader that supports this field to recover a confirmed integration.
 `prepared.json` retains the actual Git owner's immutable preparation; `begin.json` and `saved.json` contain writer, offset, length and SHA-256 proofs of exact synchronized visible journal records.

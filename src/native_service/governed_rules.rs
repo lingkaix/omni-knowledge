@@ -76,8 +76,7 @@ fn run(
         if refresh {
             error
         } else {
-            collect_history_error(&error);
-            refused_error(wire::ErrorCode::Offline)
+            super::governed_query::classify_history_open_error(error)
         }
     })?;
     let snapshot = match &history {

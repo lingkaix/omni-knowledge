@@ -613,19 +613,24 @@ fn source_refs_require_conformance_exact_pins_and_raw_access() {
     expect(&after, &["pages/page-valid.md"], &[]);
 }
 
-/// Require the same typed unavailable-History refusal through CLI and stdio.
-fn expect_offline(f: &Fixture, history: &str, term: &str) {
+/// Require the same typed refusal code through CLI and stdio.
+fn expect_query_error(f: &Fixture, history: &str, term: &str, expected_code: &str) {
     let cli = f.search(history, term, &[]);
     let stdio = f.mcp(history, term, 30, false, false);
     assert!(!cli.status.success(), "{cli:?}");
     let payload: Value = serde_json::from_slice(&cli.stdout).unwrap();
     assert_eq!(payload["result"]["type"], "error", "{payload}");
     assert_eq!(
-        payload["result"]["error"]["code"], "offline",
+        payload["result"]["error"]["code"], expected_code,
         "{history}: {payload}"
     );
     assert_eq!(stdio["type"], "error", "{stdio}");
-    assert_eq!(stdio["error"]["code"], "offline", "{history}: {stdio}");
+    assert_eq!(stdio["error"]["code"], expected_code, "{history}: {stdio}");
+}
+
+/// Require the same typed unavailable-History refusal through CLI and stdio.
+fn expect_offline(f: &Fixture, history: &str, term: &str) {
+    expect_query_error(f, history, term, "offline");
 }
 
 /// A schema-only library remains searchable until publication establishes governed History.
@@ -673,7 +678,7 @@ fn unavailable_history_is_a_typed_query_failure() {
     expect(&f.cli("needlediamond", &[]), &["pages/admitted.md"], &[]);
     check("empty-history");
     fs::set_permissions(f.dir.path().join("history"), Permissions::from_mode(0o755)).unwrap();
-    check("history");
+    expect_query_error(&f, "history", "needlediamond", "denied");
 }
 
 /// Issue #7 scale (23 pages + 2,407 sources): bounded source scans return ranked hits and truthful partial coverage.

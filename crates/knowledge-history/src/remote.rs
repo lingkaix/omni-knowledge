@@ -21,7 +21,7 @@ pub struct RemoteConsent {
     /// Exact explicitly selected local endpoint.
     target: PathBuf,
     /// Native endpoint directory identity.
-    identity: Identity,
+    identity: DirectoryIdentity,
     /// Checked inert config version, not executable imported config.
     config: String,
     /// Single approved ordinary branch.

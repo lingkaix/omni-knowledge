@@ -475,15 +475,36 @@ pub(super) fn selected_context(library: &wire::Id, permit: &Permit) -> Result<St
 }
 /// The original authority refusal remains typed through native owning error contexts.
 #[derive(Debug)]
-pub(super) struct NativeRefusal(pub(super) wire::ErrorCode);
+pub(super) struct NativeRefusal {
+    /// Canonical wire refusal code for the failed native operation.
+    pub(super) code: wire::ErrorCode,
+    /// Optional fixed, input-free public diagnostic explaining the cause and next step.
+    pub(super) message: Option<&'static str>,
+}
 impl std::fmt::Display for NativeRefusal {
+    /// Format the refusal code and any fixed public diagnostic without reflecting user inputs.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "native source refused: {:?}", self.0)
+        match self.message {
+            Some(message) => write!(f, "native source refused: {:?}: {message}", self.code),
+            None => write!(f, "native source refused: {:?}", self.code),
+        }
     }
 }
 impl std::error::Error for NativeRefusal {}
+/// Construct a typed native refusal carrying only its wire error code.
 pub(super) fn refused_error(code: wire::ErrorCode) -> anyhow::Error {
-    NativeRefusal(code).into()
+    NativeRefusal {
+        code,
+        message: None,
+    }
+    .into()
+}
+/// Construct a typed native refusal carrying a wire error code and fixed public diagnostic.
+pub(super) fn refused_error_with_message(
+    code: wire::ErrorCode,
+    message: Option<&'static str>,
+) -> anyhow::Error {
+    NativeRefusal { code, message }.into()
 }
 
 /// Owner class for a shell read. `Unclassified` is not a code the shell may invent.

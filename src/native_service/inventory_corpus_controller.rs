@@ -3280,7 +3280,7 @@ impl NativeTupleQuery {
             .chain()
             .find_map(|cause| cause.downcast_ref::<crate::native_service::source::NativeRefusal>())
         {
-            return refusal.0;
+            return refusal.code;
         }
         if budget_context(error) {
             return wire::ErrorCode::BudgetExhausted;
@@ -3333,8 +3333,20 @@ impl NativeTupleQuery {
         }
         wire::ErrorCode::Internal
     }
-    /// Returns a fixed public byte/object/millisecond diagnostic without exposing the owning error chain.
+    /// Returns a fixed public byte/object/millisecond or History-binding diagnostic without exposing the owning error chain.
     pub(crate) fn data_budget_message(error: &anyhow::Error) -> Option<&'static str> {
+        if let Some(message) = error.chain().find_map(|cause| {
+            cause
+                .downcast_ref::<crate::native_service::source::NativeRefusal>()
+                .and_then(|refusal| refusal.message)
+                .or_else(|| {
+                    cause
+                        .downcast_ref::<crate::publication::LocalHistoryOpenError>()
+                        .map(|open_err| open_err.message())
+                })
+        }) {
+            return Some(message);
+        }
         error
             .downcast_ref::<QueryBudgetExhausted>()
             .and_then(|reason| reason.data_message())

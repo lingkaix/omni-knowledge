@@ -95,10 +95,12 @@ impl History {
             selected_directory(&state)?;
         }
         let binding_path = state.join("binding.json");
+        let actual_repo = identity(&repo)?;
+        let actual_home = identity(&home)?;
         let existing = if binding_path.exists() {
             let previous: Binding = load(&binding_path)?;
-            if previous.repo != identity(&repo)?
-                || previous.home != identity(&home)?
+            if verify_binding_pair(&previous.repo, &previous.home, &actual_repo, &actual_home)
+                .is_err()
                 || previous.name != owner.name
                 || previous.email != owner.email
                 || previous.mode != owner.mode
@@ -131,8 +133,8 @@ impl History {
         drop(scratch);
         let binding = Binding {
             version: 1,
-            repo: identity(&repo)?,
-            home: identity(&home)?,
+            repo: actual_repo,
+            home: actual_home,
             text_root: text_root.to_owned(),
             name: owner.name.clone(),
             email: owner.email.clone(),

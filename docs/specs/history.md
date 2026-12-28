@@ -52,6 +52,7 @@ Bind the working tree explicitly; do not put an absolute `.git` redirect file in
 Private indexes and proposal worktrees also live outside sync folders.
 History is durable state, separate from disposable derived cache.
 Moving or remapping a home requires explicit path/identity validation without turning a stored path into authorization.
+Directory bindings identify each bound root across reboots and remounts by lasting filesystem/subvolume volume identity, inode, and creation time where available rather than mount-assigned device numbers, while refusing replaced folders, copied repositories, and cross-filesystem moves with their specific cause and next step.
 Visible home bytes remain authoritative.
 
 If the home is already a user Git repository, offer use-existing or separate omni history.

@@ -874,6 +874,169 @@ fn group_sample(identity: ProcessIdentity) -> io::Result<Sample> {
     Ok(sample)
 }
 
+/// Failure while querying a directory descriptor's lasting filesystem volume identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VolumeIdError {
+    /// The filesystem does not expose a tested lasting volume or subvolume identity.
+    UnsupportedFilesystem,
+    /// Operating-system metadata query failed.
+    Io,
+}
+
+/// Convert a `(seconds, nanoseconds)` pair into signed nanoseconds since the Unix epoch when valid.
+fn stamp_ns(sec: impl TryInto<i64>, nsec: impl TryInto<u64>) -> Option<i128> {
+    let sec: i64 = sec.try_into().ok()?;
+    let nsec: u64 = nsec.try_into().ok()?;
+    if nsec >= 1_000_000_000 {
+        return None;
+    }
+    i128::from(sec)
+        .checked_mul(1_000_000_000)?
+        .checked_add(i128::from(nsec))
+}
+
+/// Observe the directory creation timestamp in signed nanoseconds when the filesystem reports one.
+pub(crate) fn directory_birth_ns(file: &File) -> Option<i128> {
+    #[cfg(target_os = "linux")]
+    {
+        let flags = rustix::fs::AtFlags::EMPTY_PATH
+            | rustix::fs::AtFlags::SYMLINK_NOFOLLOW
+            | rustix::fs::AtFlags::NO_AUTOMOUNT;
+        let sample = rustix::fs::statx(file, c"", flags, rustix::fs::StatxFlags::BTIME).ok()?;
+        if (sample.stx_mask & rustix::fs::StatxFlags::BTIME.bits()) == 0 {
+            return None;
+        }
+        stamp_ns(sample.stx_btime.tv_sec, u64::from(sample.stx_btime.tv_nsec))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let stat = rustix::fs::fstat(file).ok()?;
+        if stat.st_birthtime == 0 && stat.st_birthtime_nsec == 0 {
+            None
+        } else {
+            stamp_ns(stat.st_birthtime, stat.st_birthtime_nsec)
+        }
+    }
+}
+
+/// Return a canonical lasting filesystem or subvolume identifier for an open directory descriptor.
+pub(crate) fn lasting_volume_id(file: &File) -> Result<String, VolumeIdError> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        const EXT4_SUPER_MAGIC: u64 = 0x0000_ef53;
+        const BTRFS_SUPER_MAGIC: u64 = 0x9123_683e;
+        const TMPFS_MAGIC: u64 = 0x0102_1994;
+
+        // SAFETY: zero-initialized libc::statfs has no Rust invariants; fstatfs writes its native layout.
+        let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatfs(file.as_raw_fd(), &mut fs) } != 0 {
+            return Err(VolumeIdError::Io);
+        }
+        let magic = (fs.f_type as u64) & 0xffff_ffff;
+        if !matches!(magic, EXT4_SUPER_MAGIC | BTRFS_SUPER_MAGIC | TMPFS_MAGIC) {
+            return Err(VolumeIdError::UnsupportedFilesystem);
+        }
+        // SAFETY: libc::fsid_t is a two-word 64-bit POD value across all Linux ABIs.
+        let words: [u32; 2] = unsafe { std::mem::transmute::<libc::fsid_t, [u32; 2]>(fs.f_fsid) };
+        if words == [0, 0] {
+            return Err(VolumeIdError::UnsupportedFilesystem);
+        }
+        Ok(format!(
+            "linux-fsid:{magic:08x}:{:08x}{:08x}",
+            words[0], words[1]
+        ))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        const ATTR_BIT_MAP_COUNT: u16 = 5;
+        const ATTR_CMN_RETURNED_ATTRS: u32 = 0x8000_0000;
+        const ATTR_VOL_INFO: u32 = 0x8000_0000;
+        const ATTR_VOL_UUID: u32 = 0x0004_0000;
+
+        /// Returned attribute bitmaps populated by `fgetattrlist` when `ATTR_CMN_RETURNED_ATTRS` is set.
+        #[repr(C)]
+        #[derive(Copy, Clone, Default)]
+        struct AttributeSet {
+            commonattr: u32,
+            volattr: u32,
+            dirattr: u32,
+            fileattr: u32,
+            forkattr: u32,
+        }
+
+        /// Request bitmap structure passed to macOS `fgetattrlist`.
+        #[repr(C)]
+        struct AttrList {
+            bitmapcount: u16,
+            reserved: u16,
+            commonattr: u32,
+            volattr: u32,
+            dirattr: u32,
+            fileattr: u32,
+            forkattr: u32,
+        }
+
+        /// Output buffer layout for `ATTR_CMN_RETURNED_ATTRS` plus `ATTR_VOL_UUID`.
+        #[repr(C)]
+        #[derive(Copy, Clone, Default)]
+        struct VolUuidBuf {
+            length: u32,
+            returned: AttributeSet,
+            uuid: [u8; 16],
+        }
+
+        unsafe extern "C" {
+            /// Query filesystem volume attributes directly from an open descriptor on macOS.
+            fn fgetattrlist(
+                fd: libc::c_int,
+                attr_list: *const libc::c_void,
+                attr_buf: *mut libc::c_void,
+                attr_buf_size: libc::size_t,
+                options: libc::c_ulong,
+            ) -> libc::c_int;
+        }
+
+        let req = AttrList {
+            bitmapcount: ATTR_BIT_MAP_COUNT,
+            reserved: 0,
+            commonattr: ATTR_CMN_RETURNED_ATTRS,
+            volattr: ATTR_VOL_INFO | ATTR_VOL_UUID,
+            dirattr: 0,
+            fileattr: 0,
+            forkattr: 0,
+        };
+        let mut out = VolUuidBuf::default();
+        // SAFETY: req and out are valid stack-allocated repr(C) buffers sized to VolUuidBuf.
+        let rc = unsafe {
+            fgetattrlist(
+                file.as_raw_fd(),
+                (&raw const req).cast(),
+                (&raw mut out).cast(),
+                std::mem::size_of::<VolUuidBuf>(),
+                0,
+            )
+        };
+        if rc != 0 {
+            return Err(VolumeIdError::Io);
+        }
+        if (out.length as usize) < std::mem::size_of::<VolUuidBuf>()
+            || (out.returned.volattr & ATTR_VOL_UUID) == 0
+            || out.uuid == [0u8; 16]
+        {
+            return Err(VolumeIdError::UnsupportedFilesystem);
+        }
+        let mut text = String::with_capacity(42);
+        text.push_str("macos-vol:");
+        for byte in out.uuid {
+            use std::fmt::Write as _;
+            let _ = write!(text, "{byte:02x}");
+        }
+        Ok(text)
+    }
+}
+
 /// Linux can report a running task with its address space already released.
 /// Check that observation, a charged live task and incomplete or overflowing records.
 #[cfg(all(test, target_os = "linux"))]

@@ -108,7 +108,8 @@ impl History {
         call.check()?;
         self.validate()?;
         let actual = backend.root_identity().map_err(backend_error)?;
-        if actual != (self.binding.home.device, self.binding.home.inode) {
+        let live_home = DirectoryIdentity::observe_path(&self.home)?;
+        if actual != (live_home.device, live_home.inode) {
             return Err(Error::ContextMismatch);
         }
         Ok(())
