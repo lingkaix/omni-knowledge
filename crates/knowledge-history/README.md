@@ -267,4 +267,4 @@ Unknown native collection keeps its existing owning error and actual funded work
 
 ## Btrfs durable bindings
 
-When either root resides on Linux btrfs, `binding.json` uses schema version 2 and stores `fstatvfs().f_fsid` in place of `st_dev` for each btrfs root; non-btrfs pairs stay on version 1, and an unconverted version 1 btrfs binding refuses with `Error::LegacyBtrfsBinding` until converted offline with `scripts/convert-btrfs-binding.py`.
+When either root resides on Linux btrfs, `binding.json` uses schema version 2 and stores `fstatvfs().f_fsid` in place of `st_dev` for each btrfs root; non-btrfs pairs stay on version 1, and an older version 1 btrfs binding refuses with `Error::LegacyBtrfsBinding` without changing either folder.

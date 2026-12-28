@@ -26,7 +26,14 @@ pub struct VolumeIdentity {
 type VolumeHook = dyn Fn(&File) -> io::Result<VolumeIdentity> + Send + Sync;
 
 #[cfg(feature = "test-volume-observer")]
+type RawDeviceHook = dyn Fn(&std::fs::Metadata) -> u64 + Send + Sync;
+
+#[cfg(feature = "test-volume-observer")]
 static OBSERVER: std::sync::RwLock<Option<std::sync::Arc<VolumeHook>>> =
+    std::sync::RwLock::new(None);
+
+#[cfg(feature = "test-volume-observer")]
+static RAW_DEVICE_OBSERVER: std::sync::RwLock<Option<std::sync::Arc<RawDeviceHook>>> =
     std::sync::RwLock::new(None);
 
 /// Test-only guard that restores the real OS volume observer on drop.
@@ -44,6 +51,21 @@ impl Drop for TestObserverGuard {
     }
 }
 
+/// Test-only guard that restores the real OS raw device observer on drop.
+#[cfg(feature = "test-volume-observer")]
+pub struct TestRawDeviceGuard {
+    previous: Option<std::sync::Arc<RawDeviceHook>>,
+}
+
+#[cfg(feature = "test-volume-observer")]
+impl Drop for TestRawDeviceGuard {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = RAW_DEVICE_OBSERVER.write() {
+            *slot = self.previous.take();
+        }
+    }
+}
+
 /// Replace the volume observer for deterministic reboot/snapshot tests; never compiled in releases.
 #[cfg(feature = "test-volume-observer")]
 pub fn install_test_observer<F>(hook: F) -> TestObserverGuard
@@ -53,6 +75,32 @@ where
     let mut slot = OBSERVER.write().expect("test observer lock poisoned");
     let previous = slot.replace(std::sync::Arc::new(hook));
     TestObserverGuard { previous }
+}
+
+/// Replace the observed raw `st_dev` for deterministic reboot simulation tests; never compiled in releases.
+#[cfg(feature = "test-volume-observer")]
+pub fn install_test_raw_device_observer<F>(hook: F) -> TestRawDeviceGuard
+where
+    F: Fn(&std::fs::Metadata) -> u64 + Send + Sync + 'static,
+{
+    let mut slot = RAW_DEVICE_OBSERVER
+        .write()
+        .expect("test raw device observer lock poisoned");
+    let previous = slot.replace(std::sync::Arc::new(hook));
+    TestRawDeviceGuard { previous }
+}
+
+/// Observe live raw `st_dev` for within-command comparisons.
+pub fn raw_device(meta: &std::fs::Metadata) -> u64 {
+    #[cfg(feature = "test-volume-observer")]
+    if let Some(hook) = RAW_DEVICE_OBSERVER
+        .read()
+        .ok()
+        .and_then(|slot| slot.clone())
+    {
+        return hook(meta);
+    }
+    meta.dev()
 }
 
 /// Observe durable volume identity directly from an already-open descriptor.

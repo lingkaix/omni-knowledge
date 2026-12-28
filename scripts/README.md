@@ -119,10 +119,6 @@ The named crates adobe-cmap-parser, htmlescape, pdf-extract, and type1-encoding-
 Python is not required by the installed CLI.
 Cargo integration-test executables live under `target/debug/deps`, not beside the normal debug bins. CI installs the actual built helper bytes there before native tests, preserving the same sibling-lookup contract used by the unpacked product. Merely building a helper in `target/debug` is not evidence that a different caller can locate it.
 
-## Offline Btrfs Binding Conversion
-
-`python3 scripts/convert-btrfs-binding.py --repo <repo> --home <home>` performs the one-time offline supervised conversion of an existing version 1 btrfs History binding to version 2 (`fstatvfs().f_fsid`). It takes exclusive locks on `repo/omni-state/writer.lock` and `home/journal/.write.lock`, refuses while any History or Storage operation is unfinished, preserves every existing binding member, updates `intent.root[0]` on already-finished publication intents without altering `intent.fingerprint` or journal files, replaces files atomically, and is repeatable.
-
 ## Other Helpers
 
 `scripts/collect-licenses.py` uses development-time Python 3.9 or newer to collect target-specific locked dependency notices and exact MPL source archives.
