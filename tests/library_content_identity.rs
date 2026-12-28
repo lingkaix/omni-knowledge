@@ -770,9 +770,9 @@ fn version_1_published_and_unpublished_bindings_open_without_conversion() {
     assert_eq!(unpublished.head(), first_head);
 }
 
-/// A power cut after `installed` and Git ref advancement to `B` but before `saved.json` (with or without `saved_local` in `history.jsonl`) completes automatically before pair comparison.
+/// A power cut after `installed` and Git ref advancement to `B` but before `saved.json` (with or without `saved_local` in `history.jsonl`) never auto-writes on reads, refuses other operations naming the unfinished operation with `"repeat its confirmation"`, and completes cleanly when that exact confirmation is repeated.
 #[test]
-fn power_cut_after_git_ref_moved_before_saved_json_completes_before_pair_comparison() {
+fn power_cut_after_git_ref_moved_before_saved_json_requires_repeating_confirmation() {
     let base_fixture = Fixture::init();
     let base = base_fixture.bind();
     let p_a = base_fixture.draft(
@@ -799,15 +799,50 @@ fn power_cut_after_git_ref_moved_before_saved_json_completes_before_pair_compari
         .join(&op_b_hash)
         .join("saved.json");
     fs::remove_file(&saved_json_1).unwrap();
-    let search_1 = cut_with_line.call(&["search", "cutbtoken"]);
+    let stream_1 = cut_with_line.home.join("journal/history.jsonl");
+    let journal_before_1 = fs::read(&stream_1).unwrap();
+    let list_1 = cut_with_line.cli(&["list", "--pages"]).output().unwrap();
     assert!(
-        serde_json::to_string(&search_1)
-            .unwrap()
-            .contains("pages/second.md")
+        !list_1.status.success(),
+        "list must refuse an unfinished head rather than auto-completing it"
     );
+    assert_eq!(
+        fs::read(&stream_1).unwrap(),
+        journal_before_1,
+        "read must not write to history.jsonl"
+    );
+    assert!(!saved_json_1.exists(), "read must not recreate saved.json");
+
+    // Another operation refuses naming `op-cut-b` and `"repeat its confirmation"`.
+    let draft_file_1 = cut_with_line.scratch.path().join("cut-c-1.md");
+    fs::write(
+        &draft_file_1,
+        rule_page(cut_with_line.id, "Cut C1", "cutc1token"),
+    )
+    .unwrap();
+    let (_, msg_1) = cut_with_line.call_err(&[
+        "propose",
+        "cut-c-1",
+        RULE_A,
+        "--base",
+        &head_b,
+        "--operation-id",
+        "draft-cut-c-1",
+        "--file",
+        draft_file_1.to_str().unwrap(),
+    ]);
     assert!(
-        saved_json_1.is_file(),
-        "finish_interrupted_head must restore saved.json"
+        msg_1.contains("op-cut-b") && msg_1.contains("repeat its confirmation"),
+        "expected unfinished-head refusal naming op-cut-b and 'repeat its confirmation', got: {msg_1}"
+    );
+
+    // Repeating `op-cut-b`'s exact confirmation restores `saved.json` without duplicating `saved_local`.
+    assert_eq!(p_b.publish(&cut_with_line, "op-cut-b"), head_b);
+    assert!(saved_json_1.is_file());
+    assert_eq!(
+        fs::read(&stream_1).unwrap(),
+        journal_before_1,
+        "retrying op-cut-b when saved_local already exists must reuse it without appending a duplicate"
     );
 
     // Case 2: Neither `saved_local` nor `saved.json` was written yet after `refs/heads/omni-accepted` moved to `B`.
@@ -828,9 +863,44 @@ fn power_cut_after_git_ref_moved_before_saved_json_completes_before_pair_compari
     assert_eq!(last_parsed["outcome"], "saved_local");
     assert_eq!(last_parsed["operation_id"], "op-cut-b");
     let truncated = format!("{}\n", lines[..lines.len() - 1].join("\n"));
-    fs::write(&journal_path, truncated).unwrap();
+    fs::write(&journal_path, &truncated).unwrap();
+    let journal_before_2 = fs::read(&journal_path).unwrap();
 
-    // Drafting the next proposal over `head_b` finishes `op-cut-b`'s receipt first instead of falsely blaming `home` as older at `A`!
+    // Reads/lists refuse an unfinished head and write nothing.
+    let list_2 = cut_without_line.cli(&["list", "--pages"]).output().unwrap();
+    assert!(
+        !list_2.status.success(),
+        "list must refuse an unfinished head rather than auto-completing it"
+    );
+    assert_eq!(fs::read(&journal_path).unwrap(), journal_before_2);
+    assert!(!saved_json_2.exists());
+
+    // Another operation refuses naming `op-cut-b` and `"repeat its confirmation"`.
+    let draft_file_2 = cut_without_line.scratch.path().join("cut-c-2.md");
+    fs::write(
+        &draft_file_2,
+        rule_page(cut_without_line.id, "Cut C", "cutctoken"),
+    )
+    .unwrap();
+    let (_, msg_2) = cut_without_line.call_err(&[
+        "propose",
+        "cut-c",
+        RULE_A,
+        "--base",
+        &head_b,
+        "--operation-id",
+        "draft-cut-c",
+        "--file",
+        draft_file_2.to_str().unwrap(),
+    ]);
+    assert!(
+        msg_2.contains("op-cut-b") && msg_2.contains("repeat its confirmation"),
+        "expected unfinished-head refusal naming op-cut-b and 'repeat its confirmation', got: {msg_2}"
+    );
+
+    // Repeating `op-cut-b`'s exact confirmation completes `saved_local` and `saved.json`, unblocking `cut-c`.
+    assert_eq!(p_b.publish(&cut_without_line, "op-cut-b"), head_b);
+    assert!(saved_json_2.is_file());
     let p_c = cut_without_line.draft(
         "cut-c",
         RULE_A,
@@ -838,7 +908,6 @@ fn power_cut_after_git_ref_moved_before_saved_json_completes_before_pair_compari
         &rule_page(cut_without_line.id, "Cut C", "cutctoken"),
     );
     let head_c = p_c.publish(&cut_without_line, "op-cut-c");
-    assert!(saved_json_2.is_file());
     assert_eq!(cut_without_line.head(), head_c);
 }
 
@@ -1055,8 +1124,19 @@ fn one_sided_rollback_distinguishes_older_ancestry_from_different_without_ancest
     // Case 1: Rewind `refs/heads/omni-accepted` in-repo to `head_a` (commit `head_b` STILL exists in History, so ancestry IS proven).
     let in_repo_rewind = clone_fixture_to(&fx, None);
     in_repo_rewind.git(&["update-ref", ACCEPTED, &head_a]);
-    let (code_1, msg_1) = in_repo_rewind.call_err(&["search", "--canonical", "rollatoken"]);
-    assert_eq!(code_1.as_deref(), Some("recovery_required"));
+    let f1 = in_repo_rewind.scratch.path().join("r1.md");
+    fs::write(&f1, rule_page(fx.id, "Next 1", "next1token")).unwrap();
+    let (_, msg_1) = in_repo_rewind.call_err(&[
+        "propose",
+        "next-1",
+        RULE_A,
+        "--base",
+        &head_a,
+        "--operation-id",
+        "draft-next-1",
+        "--file",
+        f1.to_str().unwrap(),
+    ]);
     assert!(
         msg_1.contains(&lib_str)
             && msg_1.contains(&head_b)
@@ -1070,8 +1150,19 @@ fn one_sided_rollback_distinguishes_older_ancestry_from_different_without_ancest
     let backup_hist_only = clone_fixture_to(&fx, None);
     fs::remove_dir_all(&backup_hist_only.history).unwrap();
     copy_tree_preserving_modes(&history_backup_a, &backup_hist_only.history);
-    let (code_2, msg_2) = backup_hist_only.call_err(&["search", "--canonical", "rollatoken"]);
-    assert_eq!(code_2.as_deref(), Some("recovery_required"));
+    let f2 = backup_hist_only.scratch.path().join("r2.md");
+    fs::write(&f2, rule_page(fx.id, "Next 2", "next2token")).unwrap();
+    let (_, msg_2) = backup_hist_only.call_err(&[
+        "propose",
+        "next-2",
+        RULE_A,
+        "--base",
+        &head_a,
+        "--operation-id",
+        "draft-next-2",
+        "--file",
+        f2.to_str().unwrap(),
+    ]);
     assert!(
         msg_2.contains(&lib_str)
             && msg_2.contains(&head_b)
@@ -1085,8 +1176,19 @@ fn one_sided_rollback_distinguishes_older_ancestry_from_different_without_ancest
     let backup_home_only = clone_fixture_to(&fx, None);
     fs::remove_dir_all(&backup_home_only.home).unwrap();
     copy_tree_preserving_modes(&home_backup_a, &backup_home_only.home);
-    let (code_3, msg_3) = backup_home_only.call_err(&["search", "--canonical", "rollatoken"]);
-    assert_eq!(code_3.as_deref(), Some("recovery_required"));
+    let f3 = backup_home_only.scratch.path().join("r3.md");
+    fs::write(&f3, rule_page(fx.id, "Next 3", "next3token")).unwrap();
+    let (_, msg_3) = backup_home_only.call_err(&[
+        "propose",
+        "next-3",
+        RULE_A,
+        "--base",
+        &head_b,
+        "--operation-id",
+        "draft-next-3",
+        "--file",
+        f3.to_str().unwrap(),
+    ]);
     assert!(
         msg_3.contains(&lib_str)
             && msg_3.contains(&head_a)
@@ -1112,7 +1214,7 @@ fn foreign_history_refuses_on_open_and_before_history_bind_creates_state() {
 
     let lib2 = Fixture::init();
     let base2 = lib2.bind();
-    let _h2 = lib2
+    let h2 = lib2
         .draft(
             "l2-p1",
             RULE_A,
@@ -1131,8 +1233,19 @@ fn foreign_history_refuses_on_open_and_before_history_bind_creates_state() {
     assert!(
         msg_v2.contains(&lib1.id.to_string())
             && msg_v2.contains(&lib2.id.to_string())
-            && msg_v2.contains("foreign History repository"),
-        "expected foreign History diagnostic naming both library IDs, got: {msg_v2}"
+            && msg_v2.contains(&h2)
+            && msg_v2.contains("foreign History repository")
+            && msg_v2.contains("not read")
+            && !msg_v2.contains("no completed publication"),
+        "expected foreign History diagnostic naming both library IDs, head, and 'not read', got: {msg_v2}"
+    );
+
+    let (_, msg_proposals) = swapped.call_err(&["proposals"]);
+    assert!(
+        msg_proposals.contains(&h2)
+            && msg_proposals.contains("not read")
+            && !msg_proposals.contains("no completed publication"),
+        "foreign History proposals diagnostic must say 'not read', never 'no completed publication': {msg_proposals}"
     );
 
     // Even when `library_id` is stripped from `binding.json` (version-1 foreign History), commit manifest check catches it!
@@ -1145,8 +1258,24 @@ fn foreign_history_refuses_on_open_and_before_history_bind_creates_state() {
     assert!(
         msg_v1.contains(&lib1.id.to_string())
             && msg_v1.contains(&lib2.id.to_string())
-            && msg_v1.contains("foreign History repository"),
-        "version-1 foreign History must also refuse naming both IDs: {msg_v1}"
+            && msg_v1.contains("foreign History repository")
+            && msg_v1.contains("not read")
+            && !msg_v1.contains("no completed publication"),
+        "version-1 foreign History must also refuse naming both IDs and 'not read': {msg_v1}"
+    );
+
+    // A malformed non-UUID `library_id` in `binding.json` refuses with `recovery_required` and is never reflected into public output (Correction E).
+    let malformed = clone_fixture_to(&lib1, None);
+    let malformed_binding = malformed.repo.join("omni-state/binding.json");
+    let mut bad_val: Value =
+        serde_json::from_slice(&fs::read(&malformed_binding).unwrap()).unwrap();
+    bad_val["library_id"] = Value::String("synthetic-non-uuid-value".to_owned());
+    fs::write(&malformed_binding, serde_json::to_vec(&bad_val).unwrap()).unwrap();
+    let (code_bad, msg_bad) = malformed.call_err(&["search", "--canonical", "lib1token"]);
+    assert_eq!(code_bad.as_deref(), Some("recovery_required"));
+    assert!(
+        !msg_bad.contains("synthetic-non-uuid-value"),
+        "malformed non-UUID binding library_id must never be reflected: {msg_bad}"
     );
 
     // `omni history-bind` against an unbound bare repository whose `refs/heads/main` carries lib2's `omni-knowledge.json` refuses BEFORE prompting or creating `omni-state`!
@@ -1631,4 +1760,316 @@ fn offline_only_when_offline_and_not_found_or_denied_truthfully_classified() {
     fs::rename(&fx.repo, &parked).unwrap();
     let (code_offline, _) = fx.call_err(&["search", "--canonical", "offlinetoken"]);
     assert_eq!(code_offline.as_deref(), Some("offline"));
+}
+
+/// Opening library X's History against library Y's home refuses before any handle exists (covering both `Store::apply_confirmation` and direct `Store::apply(Destination::Accepted)`), and direct `Store::apply` on a mismatched same-library pair refuses under the writer lock.
+#[test]
+fn foreign_storage_apply_and_confirmation_refuse_at_open_before_writing() {
+    let x = Fixture::init();
+    let base = x.bind();
+    let p = x.draft(
+        "apple",
+        RULE_A,
+        &base,
+        &rule_page(x.id, "Apple", "appletoken"),
+    );
+    let y = Fixture::init();
+    let y_lib = y.id.to_string();
+
+    // Both v2 (with `library_id`) and v1 (without `library_id`, checked via head commit manifest) refuse at `History::open_configured`.
+    for strip_library_id in [false, true] {
+        let x_case = clone_fixture_to(&x, None);
+        if strip_library_id {
+            let bp = x_case.repo.join("omni-state/binding.json");
+            let mut val: Value = serde_json::from_slice(&fs::read(&bp).unwrap()).unwrap();
+            val.as_object_mut().unwrap().remove("library_id");
+            fs::write(&bp, serde_json::to_vec(&val).unwrap()).unwrap();
+        }
+        with_test_scope(&y_lib, |scope| {
+            let opened =
+                History::open_configured(&x_case.repo, &y.home, "pages", None, scope.claim);
+            assert!(
+                matches!(opened, Err(knowledge_history::Error::ContextMismatch)),
+                "History::open_configured must refuse X/Y pair before any handle exists (strip={strip_library_id})"
+            );
+            // If a handle were ever returned, neither `apply_confirmation` nor `apply(Accepted)` may write to Y or advance X.
+            if let Ok(h) = opened {
+                let store = Store::open(
+                    &y.home,
+                    &y_lib,
+                    "history",
+                    StaticPolicy(WriteContext {
+                        library_id: y_lib.clone(),
+                        revision: 0,
+                        text_root: "pages".into(),
+                        writable: true,
+                        raw_original_writes: false,
+                        outside_scope: vec![],
+                    }),
+                )
+                .unwrap();
+                let conf = Confirmation {
+                    proposal_id: p.id.clone(),
+                    base: Oid::parse(&p.base).unwrap(),
+                    candidate: Oid::parse(&p.candidate).unwrap(),
+                    diff_digest: p.digest.clone(),
+                };
+                assert!(
+                    store
+                        .apply_confirmation(&h, "op-apple", &conf, scope)
+                        .is_err()
+                );
+                assert!(
+                    store
+                        .apply(
+                            &h,
+                            &knowledge_history::Request {
+                                operation_id: "direct-add".into(),
+                                base: Some(Oid::parse(&base).unwrap()),
+                                destination: knowledge_history::Destination::Accepted,
+                                changes: vec![knowledge_history::Change {
+                                    path: RULE_A.into(),
+                                    text: Some(rule_page(y.id, "Direct", "directtoken")),
+                                }],
+                            },
+                            &[knowledge_storage::Expected {
+                                path: RULE_A.into(),
+                                version: None,
+                            }],
+                            scope,
+                        )
+                        .is_err()
+                );
+            }
+        });
+        assert!(!y.home.join(RULE_A).exists() && x_case.head() == base);
+    }
+
+    // Direct `Store::apply(Destination::Accepted)` on the SAME library whose History was rewound refuses under the writer lock before writing.
+    let same = clone_fixture_to(&x, None);
+    let _head_a = p.publish(&same, "op-same-a");
+    same.git(&["update-ref", ACCEPTED, &base]);
+    let x_lib = same.id.to_string();
+    with_test_scope(&x_lib, |scope| {
+        let h =
+            History::open_configured(&same.repo, &same.home, "pages", None, scope.claim).unwrap();
+        let store = Store::open(
+            &same.home,
+            &x_lib,
+            "history",
+            StaticPolicy(WriteContext {
+                library_id: x_lib.clone(),
+                revision: 0,
+                text_root: "pages".into(),
+                writable: true,
+                raw_original_writes: false,
+                outside_scope: vec![],
+            }),
+        )
+        .unwrap();
+        let err = store
+            .apply(
+                &h,
+                &knowledge_history::Request {
+                    operation_id: "direct-rewound".into(),
+                    base: Some(Oid::parse(&base).unwrap()),
+                    destination: knowledge_history::Destination::Accepted,
+                    changes: vec![knowledge_history::Change {
+                        path: RULE_B.into(),
+                        text: Some(rule_page(same.id, "Rewound", "rewoundtoken")),
+                    }],
+                },
+                &[knowledge_storage::Expected {
+                    path: RULE_B.into(),
+                    version: None,
+                }],
+                scope,
+            )
+            .err()
+            .expect("direct Store::apply(Accepted) must refuse mismatched pair");
+        assert_eq!(err, StorageError::Recovery);
+    });
+    assert!(!same.home.join(RULE_B).exists() && same.head() == base);
+}
+
+/// A read or list never appends a stale receipt after a newer publication or recreates a missing historical `saved.json` (Correction A / Probe 2).
+#[test]
+fn read_does_not_append_stale_receipt_or_recreate_missing_saved_json() {
+    let f = Fixture::init();
+    let base = f.bind();
+    let a = f
+        .draft(
+            "apple",
+            RULE_A,
+            &base,
+            &rule_page(f.id, "Apple", "appletoken"),
+        )
+        .publish(&f, "op-apple");
+    f.draft(
+        "banana",
+        RULE_B,
+        &a,
+        &rule_page(f.id, "Banana", "bananatoken"),
+    )
+    .publish(&f, "op-banana");
+    f.git(&["update-ref", ACCEPTED, &a]);
+    let proof = f
+        .home
+        .join("journal/recovery")
+        .join(sha(b"op-apple"))
+        .join("saved.json");
+    fs::remove_file(&proof).unwrap();
+    let stream = f.home.join("journal/history.jsonl");
+    let before = fs::read(&stream).unwrap();
+    let _ = f.cli(&["list", "--pages"]).output().unwrap();
+    let _ = f.cli(&["proposals"]).output().unwrap();
+    assert_eq!(
+        fs::read(&stream).unwrap(),
+        before,
+        "reads must not append to history.jsonl"
+    );
+    assert!(
+        !proof.exists(),
+        "reads must not recreate missing saved.json"
+    );
+}
+
+/// A non-empty journal without `journal/recovery` refuses publication instead of being treated as never published (Correction D / Probe 6).
+#[test]
+fn missing_recovery_directory_with_nonempty_journal_refuses_publish() {
+    let f = Fixture::init();
+    let base = f.bind();
+    let p_b = f.draft(
+        "banana",
+        RULE_B,
+        &base,
+        &rule_page(f.id, "Banana", "bananatoken"),
+    );
+    f.draft(
+        "apple",
+        RULE_A,
+        &base,
+        &rule_page(f.id, "Apple", "appletoken"),
+    )
+    .publish(&f, "op-apple");
+    f.git(&["update-ref", ACCEPTED, &base]);
+    fs::rename(
+        f.home.join("journal/recovery"),
+        f.scratch.path().join("missing-recovery"),
+    )
+    .unwrap();
+    let res = terminal(&p_b.command(&f, "op-banana"), f.scratch.path(), None);
+    assert_ne!(res.status, 0);
+    assert!(!f.home.join(RULE_B).exists() && f.head() == base);
+}
+
+/// Sample Linux `/proc/<pid>/io` `rchar` while `omni proposals` runs.
+#[cfg(target_os = "linux")]
+fn sampled_proposals_rchar(f: &Fixture) -> u64 {
+    let driver = r#"import subprocess, sys, time
+p = subprocess.Popen(sys.argv[1:], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+peak = 0
+while p.poll() is None:
+    try:
+        with open('/proc/%d/io' % p.pid) as s:
+            peak = max(peak, int(next(line.split()[1] for line in s if line.startswith('rchar:'))))
+    except (OSError, StopIteration):
+        pass
+    time.sleep(0.0005)
+print(peak)
+sys.exit(p.wait())"#;
+    let cli = f.cli(&["proposals"]);
+    let out = f
+        .command("python3")
+        .args(["-B", "-c", driver])
+        .arg(cli.get_program())
+        .args(cli.get_args())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "rchar probe failed: {:?}",
+        out.status.code()
+    );
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+/// Proposal listing does not scan a 24 MiB journal, and Storage's reverse `saved_local` scan enforces the call byte budget without scanning unboundedly (Correction G).
+#[cfg(target_os = "linux")]
+#[test]
+fn proposals_and_reverse_journal_scan_stay_bounded_on_large_journal() {
+    use std::io::Write;
+    use std::os::unix::fs::FileExt;
+    let f = Fixture::init();
+    let base = f.bind();
+    f.draft(
+        "apple",
+        RULE_A,
+        &base,
+        &rule_page(f.id, "Apple", "appletoken"),
+    )
+    .publish(&f, "op-apple");
+    let path = f.home.join("journal/history.jsonl");
+    let before = sampled_proposals_rchar(&f);
+    let text = fs::read_to_string(&path).unwrap();
+    let mut record: Value =
+        serde_json::from_str(text.lines().find(|l| l.contains("\"installing\"")).unwrap()).unwrap();
+    let mut j = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    let mut seq = text.lines().count();
+    for i in 0..6144 {
+        seq += 1;
+        record["sequence"] = json!(seq.to_string());
+        record["observation_id"] = json!(Uuid::new_v4().to_string());
+        record["operation_id"] = json!(format!("probe-{i}"));
+        let mut bytes = serde_json::to_vec(&record).unwrap();
+        assert!(bytes.len() < 4096);
+        bytes.resize(4095, b' ');
+        bytes.push(b'\n');
+        j.write_all(&bytes).unwrap();
+    }
+    j.sync_all().unwrap();
+    drop(j);
+    let after = sampled_proposals_rchar(&f);
+    assert!(
+        after.saturating_sub(before) < 8 * 1024 * 1024,
+        "proposals must not scan 24 MiB journal (before={before}, after={after})"
+    );
+    // Corrupt one byte at the midpoint (> 8 MiB from each end); `proposals` still succeeds.
+    let pos = text.len() as u64 + 3072 * 4096;
+    let mid = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    mid.write_all_at(b"!", pos).unwrap();
+    mid.sync_all().unwrap();
+    let out = f.cli(&["proposals"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "proposals must ignore interior journal bytes beyond tail"
+    );
+
+    // Storage's reverse scan stops within its 4 MiB byte budget instead of scanning all 24 MiB when no `saved_local` is in the tail.
+    let lib = f.id.to_string();
+    with_test_scope(&lib, |scope| {
+        let h = History::open_configured(&f.repo, &f.home, "pages", None, scope.claim).unwrap();
+        let store = Store::open(
+            &f.home,
+            &lib,
+            "history",
+            StaticPolicy(WriteContext {
+                library_id: lib.clone(),
+                revision: 0,
+                text_root: "pages".into(),
+                writable: true,
+                raw_original_writes: false,
+                outside_scope: vec![],
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            store.verify_pair(&h, None, scope),
+            Err(StorageError::Budget)
+        );
+    });
 }

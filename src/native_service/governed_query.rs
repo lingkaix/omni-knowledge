@@ -420,7 +420,7 @@ pub(crate) fn execute(
         .map_err(classify_history_open_error)?
         .ok_or_else(|| refused_error(wire::ErrorCode::Offline))?;
     let projection = project(kb, &permit, request, library, &job, &history)
-        .map_err(classify_history_snapshot_error)?;
+        .inspect_err(collect_history_error)?;
     let group = rank(
         kb,
         &permit,
@@ -448,26 +448,29 @@ pub(crate) fn execute(
 
 /// Classify a `LocalHistory::open` failure into its truthful wire refusal code and diagnostic.
 pub(crate) fn classify_history_open_error(error: anyhow::Error) -> anyhow::Error {
-    if let Some(mapped) = classify_open_cause(&error) {
-        return mapped;
-    }
-    let code = if let Some(h) = error
+    collect_history_error(&error);
+    if let Some(open) = error
         .chain()
-        .find_map(|c| c.downcast_ref::<knowledge_history::Error>())
+        .find_map(|c| c.downcast_ref::<crate::publication::LocalHistoryOpenError>())
     {
+        let code = match open {
+            crate::publication::LocalHistoryOpenError::NotPrivate => wire::ErrorCode::Denied,
+            crate::publication::LocalHistoryOpenError::Unbound => wire::ErrorCode::NotFound,
+            crate::publication::LocalHistoryOpenError::Pair(_) => wire::ErrorCode::RecoveryRequired,
+        };
+        return super::source::refused_error_with_message(code, open.to_string());
+    }
+    use knowledge_history::Error as H;
+    let code = if let Some(h) = error.chain().find_map(|c| c.downcast_ref::<H>()) {
         match h {
-            knowledge_history::Error::Denied => wire::ErrorCode::Denied,
-            knowledge_history::Error::Busy => wire::ErrorCode::Busy,
-            knowledge_history::Error::Capacity | knowledge_history::Error::Deadline => {
-                wire::ErrorCode::BudgetExhausted
-            }
-            knowledge_history::Error::Cancelled => wire::ErrorCode::Cancelled,
-            knowledge_history::Error::SigningRequired => wire::ErrorCode::SigningRequired,
-            knowledge_history::Error::Conflict => wire::ErrorCode::Conflict,
-            knowledge_history::Error::OperationMismatch => wire::ErrorCode::OperationMismatch,
-            knowledge_history::Error::Io | knowledge_history::Error::Unsettled(_) => {
-                wire::ErrorCode::Internal
-            }
+            H::Denied => wire::ErrorCode::Denied,
+            H::Busy => wire::ErrorCode::Busy,
+            H::Capacity | H::Deadline => wire::ErrorCode::BudgetExhausted,
+            H::Cancelled => wire::ErrorCode::Cancelled,
+            H::SigningRequired => wire::ErrorCode::SigningRequired,
+            H::Conflict => wire::ErrorCode::Conflict,
+            H::OperationMismatch => wire::ErrorCode::OperationMismatch,
+            H::Io | H::Unsettled(_) => wire::ErrorCode::Internal,
             _ => wire::ErrorCode::RecoveryRequired,
         }
     } else if let Some(io_err) = error
@@ -487,35 +490,12 @@ pub(crate) fn classify_history_open_error(error: anyhow::Error) -> anyhow::Error
     super::source::refused_error(code)
 }
 
-/// Map pair-verification failures surfaced during `accepted_snapshot` to `RecoveryRequired` while preserving other typed errors.
-pub(crate) fn classify_history_snapshot_error(error: anyhow::Error) -> anyhow::Error {
-    classify_open_cause(&error).unwrap_or(error)
-}
-
-/// Collect any unsettled History child and translate `LocalHistoryOpenError` into a typed wire refusal.
-fn classify_open_cause(error: &anyhow::Error) -> Option<anyhow::Error> {
-    collect_history_error(error);
-    let open_err = error
-        .chain()
-        .find_map(|c| c.downcast_ref::<crate::publication::LocalHistoryOpenError>())?;
-    let code = match open_err {
-        crate::publication::LocalHistoryOpenError::NotPrivate => wire::ErrorCode::Denied,
-        crate::publication::LocalHistoryOpenError::Unbound => wire::ErrorCode::NotFound,
-        crate::publication::LocalHistoryOpenError::Pair(_) => wire::ErrorCode::RecoveryRequired,
-    };
-    Some(super::source::refused_error_with_message(
-        code,
-        open_err.to_string(),
-    ))
-}
-
 /// Detect genuine OS network or stale-mount errors; local permission and pair mismatches are never Offline.
 fn is_offline_io_error(error: &std::io::Error) -> bool {
-    let Some(raw) = error.raw_os_error() else {
+    use rustix::io::Errno;
+    let Some(e) = error.raw_os_error().map(Errno::from_raw_os_error) else {
         return false;
     };
-    use rustix::io::Errno;
-    let e = Errno::from_raw_os_error(raw);
     #[cfg(target_os = "linux")]
     if e == Errno::NONET {
         return true;
@@ -792,15 +772,12 @@ fn project(
 ) -> Result<Projection> {
     let mut spend = InputSpend::default();
     let scope = job.scope();
-    let snapshot = history
-        .accepted_snapshot(&scope)
-        .map_err(classify_history_snapshot_error)?
-        .ok_or_else(|| {
-            super::source::refused_error_with_message(
-                wire::ErrorCode::NotFound,
-                "no published History revision is available yet; publish a proposal first",
-            )
-        })?;
+    let snapshot = history.accepted_snapshot(&scope)?.ok_or_else(|| {
+        super::source::refused_error_with_message(
+            wire::ErrorCode::NotFound,
+            "no published History revision is available yet; publish a proposal first",
+        )
+    })?;
     let revision = wire::Id::new(snapshot.revision().as_str())?;
     let now = time::OffsetDateTime::now_utc();
     let view = refresh_pages(
@@ -1364,15 +1341,12 @@ pub(crate) fn write_notebook(
         let history = LocalHistory::open(kb, &job.claim)
             .map_err(classify_history_open_error)?
             .ok_or_else(|| refused_error(wire::ErrorCode::Offline))?;
-        let current = history
-            .accepted_snapshot(&scope)
-            .map_err(classify_history_snapshot_error)?
-            .ok_or_else(|| {
-                super::source::refused_error_with_message(
-                    wire::ErrorCode::NotFound,
-                    "no published History revision is available yet; publish a proposal first",
-                )
-            })?;
+        let current = history.accepted_snapshot(&scope)?.ok_or_else(|| {
+            super::source::refused_error_with_message(
+                wire::ErrorCode::NotFound,
+                "no published History revision is available yet; publish a proposal first",
+            )
+        })?;
         let current_revision = current.revision().clone();
         let now = time::OffsetDateTime::now_utc();
         let mut spend = InputSpend::default();

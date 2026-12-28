@@ -74,13 +74,9 @@ struct Record {
 }
 /// Summary of one synchronized `saved_local` operation record in a writer's journal stream.
 pub(crate) struct SavedOperationRecord {
-    /// Operation identifier recorded on the `saved_local` line.
     pub(crate) operation_id: String,
-    /// Normalized operation intent digest.
     pub(crate) intent_digest: String,
-    /// Published Git commit OID spelling, when non-empty.
     pub(crate) candidate: Option<String>,
-    /// Exact byte extent and SHA-256 proof of this JSONL line.
     pub(crate) proof: Proof,
 }
 
@@ -764,40 +760,39 @@ impl Journal {
         Ok(())
     }
 
-    /// Scan this writer's stream sequentially and return its most recent `saved_local` operation record.
-    pub(crate) fn latest_saved_operation(&mut self) -> Result<Option<SavedOperationRecord>, Error> {
-        let total = self.last_sequence()?;
-        if total == 0 {
+    /// Scan this writer's stream backwards within `max_bytes` and live stop checks to return its most recent `saved_local` record.
+    pub(crate) fn latest_saved_operation(
+        &mut self,
+        max_bytes: u64,
+        check: impl Fn() -> Result<(), Error>,
+    ) -> Result<Option<SavedOperationRecord>, Error> {
+        check()?;
+        self.replay = None;
+        let len = self.file.metadata().map_err(|_| Error::Io)?.len();
+        if len == 0 {
             return Ok(None);
         }
-        let end = self.file.metadata().map_err(|_| Error::Io)?.len();
-        self.file.seek(SeekFrom::Start(0)).map_err(|_| Error::Io)?;
-        let mut reader =
-            BufReader::with_capacity(8192, self.file.try_clone().map_err(|_| Error::Io)?);
-        let (mut line, mut offset, mut expected, mut latest) = (Vec::new(), 0u64, 1u64, None);
-        while offset < end {
-            line.clear();
-            let read = (&mut reader)
-                .take(self.max.checked_add(1).ok_or(Error::Budget)?)
-                .read_until(b'\n', &mut line)
-                .map_err(|_| Error::Io)?;
-            if read > self.max as usize {
-                return Err(Error::Budget);
-            }
-            if read == 0 || line.last() != Some(&b'\n') {
-                return Err(Error::Recovery);
-            }
-            let r: Record = serde_json::from_slice(&line).map_err(|_| Error::Recovery)?;
-            // Prevent skipping or reordering writer records when locating the last completed publication.
-            if r.format_version != 1
-                || r.writer_id != self.writer
-                || r.sequence.parse::<u64>().ok() != Some(expected)
-                || expected.to_string() != r.sequence
-            {
-                return Err(Error::Recovery);
-            }
-            if r.outcome == "saved_local" {
-                latest = Some(SavedOperationRecord {
+        let (mut pos, mut rem, mut carry, mut prev_seq) = (len, max_bytes, Vec::new(), None::<u64>);
+        let mut inspect =
+            |line: &[u8], offset: u64| -> Result<Option<SavedOperationRecord>, Error> {
+                if line.len() as u64 > self.max {
+                    return Err(Error::Budget);
+                }
+                let r: Record = serde_json::from_slice(line).map_err(|_| Error::Recovery)?;
+                let seq = r.sequence.parse::<u64>().map_err(|_| Error::Recovery)?;
+                if r.format_version != 1
+                    || r.writer_id != self.writer
+                    || seq == 0
+                    || seq.to_string() != r.sequence
+                    || prev_seq.is_some_and(|next| next.checked_sub(1) != Some(seq))
+                {
+                    return Err(Error::Recovery);
+                }
+                prev_seq = Some(seq);
+                if r.outcome != "saved_local" {
+                    return Ok(None);
+                }
+                Ok(Some(SavedOperationRecord {
                     operation_id: r.operation_id.ok_or(Error::Recovery)?,
                     intent_digest: r.intent_digest,
                     candidate: r.candidate,
@@ -805,15 +800,49 @@ impl Journal {
                         writer: self.writer.clone(),
                         offset,
                         length: line.len() as u64,
-                        digest: format!("{:x}", Sha256::digest(&line)),
+                        digest: format!("{:x}", Sha256::digest(line)),
                     },
-                });
+                }))
+            };
+        while pos > 0 {
+            check()?;
+            let take = pos.min(65_536).min(rem);
+            if take == 0 {
+                return Err(Error::Budget);
             }
-            offset = offset.checked_add(line.len() as u64).ok_or(Error::Budget)?;
-            expected = expected.checked_add(1).ok_or(Error::Budget)?;
+            let start_pos = pos - take;
+            self.file
+                .seek(SeekFrom::Start(start_pos))
+                .map_err(|_| Error::Io)?;
+            let mut buf = vec![0u8; usize::try_from(take).map_err(|_| Error::Budget)?];
+            self.file
+                .read_exact(&mut buf)
+                .map_err(|_| Error::Recovery)?;
+            rem -= take;
+            if pos == len && buf.last() != Some(&b'\n') {
+                return Err(Error::Recovery);
+            }
+            buf.extend_from_slice(&carry);
+            carry.clear();
+            let mut end = buf.len();
+            while let Some(nl) = buf[..end - 1].iter().rposition(|b| *b == b'\n') {
+                if let Some(saved) = inspect(&buf[nl + 1..end], start_pos + nl as u64 + 1)? {
+                    return Ok(Some(saved));
+                }
+                end = nl + 1;
+            }
+            if start_pos == 0 {
+                return inspect(&buf[..end], 0)?.map_or_else(
+                    || (prev_seq == Some(1)).then_some(None).ok_or(Error::Recovery),
+                    |s| Ok(Some(s)),
+                );
+            }
+            if end as u64 > self.max {
+                return Err(Error::Budget);
+            }
+            carry = buf[..end].to_vec();
+            pos = start_pos;
         }
-        (expected - 1 == total)
-            .then_some(latest)
-            .ok_or(Error::Recovery)
+        Err(Error::Recovery)
     }
 }

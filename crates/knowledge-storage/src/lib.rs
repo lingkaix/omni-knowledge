@@ -195,6 +195,40 @@ pub struct Inspection {
     /// Actual independently inspected Git state.
     pub git: Option<GitState>,
 }
+/// Outcome of reading this writer's latest `saved_local` record and its final `saved.json` proof.
+enum LatestSaved {
+    /// No `saved_local` record exists in this writer's journal stream.
+    None,
+    /// The latest `saved_local` record has a verified `saved.json` proof.
+    Complete(String, Option<knowledge_history::Oid>),
+    /// The latest `saved_local` record verified its intent/begin/prepared proofs, while `saved.json` is absent.
+    MissingProof(String, Option<knowledge_history::Oid>),
+}
+
+/// Result of comparing a library folder's last completed publication with History's accepted state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PairCheck {
+    /// Both folders agree on the accepted state, or `current_operation` is retrying the unfinished accepted head.
+    Matched,
+    /// History's accepted head is an unfinished local publication that must be finished by repeating its confirmation.
+    UnfinishedHead {
+        /// Unfinished operation identifier recorded in this folder and at History's accepted head.
+        operation_id: String,
+        /// Last completed publication recorded in this folder, if any.
+        home_state: Option<knowledge_history::Oid>,
+        /// Current accepted head commit in History.
+        history_state: knowledge_history::Oid,
+    },
+    /// Library folder and History repository are at different published states.
+    Mismatch {
+        /// Last completed publication recorded in this folder, if any.
+        home_state: Option<knowledge_history::Oid>,
+        /// Current accepted head commit in History, if any.
+        history_state: Option<knowledge_history::Oid>,
+        /// Proven Git ancestry in History (`Some(true)` = home older, `Some(false)` = History older, `None` = different).
+        home_is_older: Option<bool>,
+    },
+}
 /// One bound home; local cooperating writers serialize but external edits still require witnesses.
 pub struct Store<P: WritePolicy> {
     /// Selected absolute path, revalidated rather than falling back to an ancestor.
@@ -716,7 +750,11 @@ impl<P: WritePolicy> Store<P> {
             entries,
         };
         self.admit_intent(&intent, &c, &work)?;
-        let lane = self.checked_lane(&c, &work)?;
+        let lane = if intent.proposal {
+            self.checked_lane(&c, &work)?
+        } else {
+            self.accepted_lane(history, &request.operation_id, &c, scope, &work)?
+        };
         let op = hash(request.operation_id.as_bytes());
         match native::directory(&lane.recovery, &op) {
             Ok(dir) => {
@@ -770,7 +808,7 @@ impl<P: WritePolicy> Store<P> {
             Err(knowledge_history::Error::Conflict) => return Err(Error::Conflict),
             Err(error) => return Err(Error::History(error)),
         }
-        let lane = self.checked_lane(&context, &work)?;
+        let lane = self.accepted_lane(history, operation, &context, scope, &work)?;
         let op = hash(operation.as_bytes());
         let phase = match native::directory(&lane.recovery, &op) {
             Ok(dir) => {
@@ -1301,26 +1339,23 @@ impl<P: WritePolicy> Store<P> {
         self.admit_intent(&intent, c, work)?;
         self.begin(lane, &dir, &intent, work)?;
         let prepared = self.verify_prepared(history, &dir, &intent, scope, work, c, false)?;
-        if !intent.proposal && (!Self::installed(&dir, work)? || !self.matches(&intent, work)?) {
-            return Err(Error::Conflict);
-        }
-        if intent.confirmation.is_some() {
-            let installed_marker = Self::installed(&dir, work)?;
-            for (n, entry) in intent.entries.iter().enumerate() {
-                if self
-                    .install_entry(&dir, n, entry, installed_marker, false, work)?
-                    .state
-                    != InstallState::Installed
-                {
-                    return Err(Error::Conflict);
+        if !intent.proposal {
+            if !Self::installed(&dir, work)? || !self.matches(&intent, work)? {
+                return Err(Error::Conflict);
+            }
+            if intent.confirmation.is_some() {
+                for (n, entry) in intent.entries.iter().enumerate() {
+                    if self.install_entry(&dir, n, entry, true, false, work)?.state
+                        != InstallState::Installed
+                    {
+                        return Err(Error::Conflict);
+                    }
                 }
             }
         }
         self.admit_intent(&intent, c, work)?;
         let git = history.publish(operation, scope.claim)?;
         self.admit_intent(&intent, c, work)?;
-        let mut journal =
-            journal::Journal::open(&lane.journal, &self.writer, work.control_limit())?;
         if !matches!(git, GitState::Published(_) | GitState::Unchanged(_)) {
             return Ok(Inspection {
                 newly_prepared: false,
@@ -1330,6 +1365,8 @@ impl<P: WritePolicy> Store<P> {
                 git: Some(git),
             });
         }
+        let mut journal =
+            journal::Journal::open(&lane.journal, &self.writer, work.control_limit())?;
         if intent.proposal {
             self.admit_intent(&intent, c, work)?;
             journal.append_checked(
@@ -1353,7 +1390,36 @@ impl<P: WritePolicy> Store<P> {
         if !self.matches(&intent, work)? || history.head(scope.claim)? != prepared.candidate {
             return Err(Error::Indeterminate);
         }
-        self.write_saved_receipt(lane, &dir, &intent, &prepared, c, work, true)?;
+        let candidate = prepared.candidate.as_ref().map(|o| o.as_str());
+        let proof = match journal
+            .latest_saved_operation(work.bytes, || work.check())?
+            .filter(|rec| {
+                rec.operation_id == intent.operation_id
+                    && rec.intent_digest == intent.fingerprint
+                    && rec.candidate.as_deref() == candidate
+            }) {
+            Some(existing) => existing.proof,
+            None => {
+                self.admit_intent(&intent, c, work)?;
+                journal.append_checked(
+                    &intent.operation_id,
+                    &intent.fingerprint,
+                    candidate,
+                    "saved_local",
+                    || {
+                        self.live(c)?;
+                        work.check()
+                    },
+                )?
+            }
+        };
+        if native::regular(&dir, "saved.json")?.is_none() {
+            self.admit_intent(&intent, c, work)?;
+            native::control_new_checked(&dir, "saved.json", &proof, || {
+                self.live(c)?;
+                work.check()
+            })?;
+        }
         Ok(Inspection {
             newly_prepared: false,
             phase: Phase::SavedLocal,
@@ -1680,126 +1746,250 @@ impl<P: WritePolicy> Store<P> {
         Ok(())
     }
 
-    /// Record `saved_local` (reusing any already-appended proof for this operation) and persist `saved.json`.
-    #[allow(clippy::too_many_arguments)]
-    fn write_saved_receipt(
+    /// Return `true` when this writer's journal stream is non-empty, refusing if its recovery directory is absent.
+    fn ensure_recovery_for_nonempty_journal(&self) -> Result<bool, Error> {
+        let dir = match native::directory(&self.root, "journal") {
+            Ok(dir) => dir,
+            Err(Error::Missing) => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        let Some(stream) = native::regular(&dir, &format!("{}.jsonl", self.writer))? else {
+            return Ok(false);
+        };
+        if stream.metadata().map_err(|_| Error::Io)?.len() == 0 {
+            return Ok(false);
+        }
+        native::directory(&dir, "recovery").map_err(|err| {
+            if err == Error::Missing {
+                Error::Recovery
+            } else {
+                err
+            }
+        })?;
+        Ok(true)
+    }
+
+    /// Load and verify an accepted operation's `intent.json`, `begin.json`, and `prepared.json` inside `lane`.
+    fn load_accepted_op(
         &self,
         lane: &Lane,
-        dir: &File,
-        intent: &Intent,
-        prepared: &Prepared,
-        context: &WriteContext,
+        op: &str,
         work: &Work<'_>,
-        require_live_match: bool,
-    ) -> Result<(), Error> {
-        if native::regular(dir, "saved.json")?.is_some() {
-            return Ok(());
+    ) -> Result<(File, Intent, Prepared), Error> {
+        let dir = native::directory(&lane.recovery, &hash(op.as_bytes()))?;
+        let intent: Intent = work.control(&dir, "intent.json")?;
+        self.intent(&intent, op)?;
+        if intent.proposal {
+            return Err(Error::Recovery);
         }
-        let candidate = prepared.candidate.as_ref().map(|o| o.as_str());
+        self.begin(lane, &dir, &intent, work)?;
+        let prepared: Prepared = work.control(&dir, "prepared.json")?;
+        Ok((dir, intent, prepared))
+    }
+
+    /// Return the latest verified `saved_local` accepted publication under an already-held lane lock.
+    fn last_completed_publication_in_lane(
+        &self,
+        lane: &Lane,
+        work: &Work<'_>,
+    ) -> Result<LatestSaved, Error> {
+        let Some(stream) = native::regular(&lane.journal, &format!("{}.jsonl", self.writer))?
+        else {
+            return Ok(LatestSaved::None);
+        };
+        if stream.metadata().map_err(|_| Error::Io)?.len() == 0 {
+            return Ok(LatestSaved::None);
+        }
         let mut journal =
-            journal::Journal::open(&lane.journal, &self.writer, work.control_limit())?;
-        let existing = journal.latest_saved_operation()?.and_then(|rec| {
-            (rec.operation_id == intent.operation_id
-                && rec.intent_digest == intent.fingerprint
-                && rec.candidate.as_deref() == candidate)
-                .then_some(rec.proof)
-        });
-        let proof = match existing {
-            Some(proof) => proof,
-            None => {
-                if !require_live_match && !self.matches(intent, work)? {
-                    return Ok(());
+            journal::Journal::read(&lane.journal, &self.writer, work.control_limit())?;
+        let Some(saved) = journal.latest_saved_operation(work.bytes, || work.check())? else {
+            return Ok(LatestSaved::None);
+        };
+        let (dir, intent, prepared) = self
+            .load_accepted_op(lane, &saved.operation_id, work)
+            .map_err(|e| {
+                if e == Error::Missing {
+                    Error::Recovery
+                } else {
+                    e
                 }
-                self.admit_intent(intent, context, work)?;
-                journal.append_checked(
-                    &intent.operation_id,
-                    &intent.fingerprint,
-                    candidate,
-                    "saved_local",
-                    || {
-                        self.live(context)?;
-                        work.check()
-                    },
-                )?
+            })?;
+        if intent.fingerprint != saved.intent_digest
+            || prepared.candidate.as_ref().map(|o| o.as_str()) != saved.candidate.as_deref()
+        {
+            return Err(Error::Recovery);
+        }
+        if native::regular(&dir, "saved.json")?.is_none() {
+            return Ok(LatestSaved::MissingProof(
+                saved.operation_id,
+                prepared.candidate,
+            ));
+        }
+        if !self.saved_proof(lane, &dir, &intent, &prepared, work)? {
+            return Err(Error::Recovery);
+        }
+        work.check()?;
+        Ok(LatestSaved::Complete(
+            saved.operation_id,
+            prepared.candidate,
+        ))
+    }
+
+    /// Return `true` when `head_op` is an unfinished local accepted publication matching `head_oid`.
+    fn unfinished_head_operation(
+        &self,
+        lane: &Lane,
+        head_oid: &knowledge_history::Oid,
+        head_op: &str,
+        work: &Work<'_>,
+    ) -> Result<bool, Error> {
+        let (dir, _intent, prepared) = match self.load_accepted_op(lane, head_op, work) {
+            Ok(loaded) => loaded,
+            Err(Error::Missing) => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        Ok(native::regular(&dir, "saved.json")?.is_none()
+            && prepared.candidate.as_ref() == Some(head_oid))
+    }
+
+    /// Compare this folder's last completed publication with History's accepted head under an existing lock (or empty home).
+    fn check_pair_in_lane(
+        &self,
+        history: &History,
+        lane: Option<&Lane>,
+        current_operation: Option<&str>,
+        scope: &Scope<'_>,
+        work: &Work<'_>,
+    ) -> Result<PairCheck, Error> {
+        history.check_home(&self.path)?;
+        if history
+            .bound_library_id()
+            .is_some_and(|b| b != self.library)
+        {
+            return Err(Error::Context);
+        }
+        let latest = match lane {
+            Some(lane) => self.last_completed_publication_in_lane(lane, work)?,
+            None => LatestSaved::None,
+        };
+        let history_head = history.head(scope.claim)?;
+        let (home_state, expected_head, home_op) = match latest {
+            LatestSaved::Complete(op, oid) => (oid.clone(), oid, Some(op)),
+            LatestSaved::None => (None, history.adopted_baseline().flatten().cloned(), None),
+            LatestSaved::MissingProof(op, oid) => {
+                if let (Some(l), Some(head_oid)) = (lane, history_head.as_ref())
+                    && oid.as_ref() == Some(head_oid)
+                    && history
+                        .version(head_oid, scope.claim)?
+                        .attribution
+                        .operation_id
+                        .as_deref()
+                        == Some(op.as_str())
+                    && self.unfinished_head_operation(l, head_oid, &op, work)?
+                {
+                    return Ok(if current_operation == Some(op.as_str()) {
+                        PairCheck::Matched
+                    } else {
+                        PairCheck::UnfinishedHead {
+                            operation_id: op,
+                            home_state: None,
+                            history_state: head_oid.clone(),
+                        }
+                    });
+                }
+                return Err(Error::Recovery);
             }
         };
-        self.admit_intent(intent, context, work)?;
-        native::control_new_checked(dir, "saved.json", &proof, || {
-            self.live(context)?;
-            work.check()
+        if expected_head == history_head {
+            if let (Some(op), Some(oid)) = (home_op.as_deref(), history_head.as_ref())
+                && history
+                    .version(oid, scope.claim)?
+                    .attribution
+                    .operation_id
+                    .as_deref()
+                    != Some(op)
+            {
+                return Ok(PairCheck::Mismatch {
+                    home_state,
+                    history_state: history_head,
+                    home_is_older: None,
+                });
+            }
+            return Ok(PairCheck::Matched);
+        }
+        if let (Some(lane), Some(head_oid)) = (lane, history_head.as_ref())
+            && history.adopted_baseline().flatten() != Some(head_oid)
+            && let Some(head_op) = history
+                .version(head_oid, scope.claim)?
+                .attribution
+                .operation_id
+            && self.unfinished_head_operation(lane, head_oid, &head_op, work)?
+        {
+            return Ok(if current_operation == Some(head_op.as_str()) {
+                PairCheck::Matched
+            } else {
+                PairCheck::UnfinishedHead {
+                    operation_id: head_op,
+                    home_state,
+                    history_state: head_oid.clone(),
+                }
+            });
+        }
+        let home_is_older = match (expected_head.as_ref(), history_head.as_ref()) {
+            (Some(a), Some(b)) if history.is_ancestor(a, b, scope.claim)? => Some(true),
+            (Some(a), Some(b)) if history.is_ancestor(b, a, scope.claim)? => Some(false),
+            _ => None,
+        };
+        Ok(PairCheck::Mismatch {
+            home_state,
+            history_state: history_head,
+            home_is_older,
         })
     }
 
-    /// Complete the trailing `saved_local` / `saved.json` receipt when a power cut interrupted this folder's already-installed head operation after Git ref advancement.
-    pub fn finish_interrupted_head(
+    /// Common locked entry point for accepted writes (`prepare(Accepted)` and `apply_confirmation`) enforcing pair agreement before any change.
+    fn accepted_lane(
         &self,
         history: &History,
+        operation: &str,
+        c: &WriteContext,
         scope: &Scope<'_>,
-    ) -> Result<(), Error> {
-        let work = self.work(scope)?;
-        work.check()?;
-        let context = self.context()?;
-        if !context.writable {
-            return Ok(());
+        work: &Work<'_>,
+    ) -> Result<Lane, Error> {
+        self.ensure_recovery_for_nonempty_journal()?;
+        let lane = self.checked_lane(c, work)?;
+        match self.check_pair_in_lane(history, Some(&lane), Some(operation), scope, work)? {
+            PairCheck::Matched => Ok(lane),
+            PairCheck::UnfinishedHead { .. } | PairCheck::Mismatch { .. } => Err(Error::Recovery),
         }
-        history.check_home(&self.path)?;
-        let Some(head_oid) = history.head(scope.claim)? else {
-            return Ok(());
-        };
-        // An adopted user baseline commit was not created by Omni and never owns a local publication receipt.
-        if history.adopted_baseline().flatten() == Some(&head_oid) {
-            return Ok(());
-        }
-        match native::directory(&self.root, "journal")
-            .and_then(|journal| native::directory(&journal, "recovery"))
-        {
-            Ok(_) => {}
-            Err(Error::Missing) => return Ok(()),
-            Err(err) => return Err(err),
-        }
-        let Some(operation) = history
-            .version(&head_oid, scope.claim)?
-            .attribution
-            .operation_id
-        else {
-            return Ok(());
-        };
-        let op_hash = hash(operation.as_bytes());
-        // Inspect under a shared lock first so normal concurrent readers never contend for the exclusive writer lock.
-        let read_lane = match self.lock_existing_lane(FileExt::try_lock_shared) {
-            Ok(lane) => lane,
-            Err(Error::Missing) => return Ok(()),
-            Err(err) => return Err(err),
-        };
-        let read_dir = match native::directory(&read_lane.recovery, &op_hash) {
-            Ok(dir) => dir,
-            Err(Error::Missing) => return Ok(()),
-            Err(err) => return Err(err),
-        };
-        if native::regular(&read_dir, "saved.json")?.is_some() {
-            return Ok(());
-        }
-        drop((read_dir, read_lane));
-        let lane = self.existing_lane()?;
-        let dir = native::directory(&lane.recovery, &op_hash)?;
-        if native::regular(&dir, "saved.json")?.is_some() {
-            return Ok(());
-        }
-        let intent: Intent = work.control(&dir, "intent.json")?;
-        self.intent(&intent, &operation)?;
-        if intent.proposal || !Self::installed(&dir, &work)? {
-            return Ok(());
-        }
-        self.begin(&lane, &dir, &intent, &work)?;
-        let prepared =
-            self.verify_prepared(history, &dir, &intent, scope, &work, &context, false)?;
-        if prepared.candidate.as_ref() != Some(&head_oid) {
-            return Err(Error::Recovery);
-        }
-        self.write_saved_receipt(&lane, &dir, &intent, &prepared, &context, &work, false)
     }
 
-    /// Return the latest verified completed accepted publication recorded in this folder's `history` journal stream.
+    /// Acquire a shared lock on an existing lane when present, refusing if a non-empty journal lacks recovery.
+    fn existing_pair_lane(&self) -> Result<Option<Lane>, Error> {
+        let has_journal = self.ensure_recovery_for_nonempty_journal()?;
+        match self.lock_existing_lane(FileExt::try_lock_shared) {
+            Ok(lane) => Ok(Some(lane)),
+            Err(Error::Missing) if !has_journal => Ok(None),
+            Err(Error::Missing) => Err(Error::Recovery),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Verify read-only whether this library folder and History agree on the last completed publication.
+    pub fn verify_pair(
+        &self,
+        history: &History,
+        current_operation: Option<&str>,
+        scope: &Scope<'_>,
+    ) -> Result<PairCheck, Error> {
+        let work = self.work(scope)?;
+        work.check()?;
+        let _context = self.context()?;
+        let lane = self.existing_pair_lane()?;
+        self.check_pair_in_lane(history, lane.as_ref(), current_operation, scope, &work)
+    }
+
+    /// Return the latest verified completed accepted publication recorded in this folder's writer stream.
     pub fn last_completed_publication(
         &self,
         scope: &Scope<'_>,
@@ -1807,46 +1997,15 @@ impl<P: WritePolicy> Store<P> {
         let work = self.work(scope)?;
         work.check()?;
         let _context = self.context()?;
-        let stream_name = format!("{}.jsonl", self.writer);
-        let journal_dir = match native::directory(&self.root, "journal") {
-            Ok(dir) => dir,
-            Err(Error::Missing) => return Ok(None),
-            Err(err) => return Err(err),
-        };
-        let Some(stream_file) = native::regular(&journal_dir, &stream_name)? else {
+        let Some(lane) = self.existing_pair_lane()? else {
             return Ok(None);
         };
-        if stream_file.metadata().map_err(|_| Error::Io)?.len() == 0 {
-            return Ok(None);
+        match self.last_completed_publication_in_lane(&lane, &work)? {
+            LatestSaved::None => Ok(None),
+            LatestSaved::Complete(op, oid) | LatestSaved::MissingProof(op, oid) => {
+                Ok(Some((op, oid)))
+            }
         }
-        drop((stream_file, journal_dir));
-        let lane = match self.lock_existing_lane(FileExt::try_lock_shared) {
-            Ok(lane) => lane,
-            Err(Error::Missing) => return Ok(None),
-            Err(err) => return Err(err),
-        };
-        let mut journal =
-            journal::Journal::read(&lane.journal, &self.writer, work.control_limit())?;
-        let Some(saved) = journal.latest_saved_operation()? else {
-            return Ok(None);
-        };
-        let dir = native::directory(&lane.recovery, &hash(saved.operation_id.as_bytes()))
-            .map_err(|_| Error::Recovery)?;
-        let intent: Intent = work.control(&dir, "intent.json")?;
-        self.intent(&intent, &saved.operation_id)?;
-        // Prevent treating a proposal receipt or mismatched recovery record as a completed accepted publication.
-        if intent.proposal || intent.fingerprint != saved.intent_digest {
-            return Err(Error::Recovery);
-        }
-        self.begin(&lane, &dir, &intent, &work)?;
-        let prepared: Prepared = work.control(&dir, "prepared.json")?;
-        if prepared.candidate.as_ref().map(|oid| oid.as_str()) != saved.candidate.as_deref()
-            || !self.saved_proof(&lane, &dir, &intent, &prepared, &work)?
-        {
-            return Err(Error::Recovery);
-        }
-        work.check()?;
-        Ok(Some((saved.operation_id, prepared.candidate)))
     }
     /// Re-admit every retained path before effects; immutable intent never grants current access.
     fn admit_intent(

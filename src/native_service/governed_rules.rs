@@ -86,14 +86,7 @@ fn run(
         return Err(refused_error(wire::ErrorCode::Offline));
     };
     let history = &history;
-    let Some(snapshot) = history.accepted_snapshot(&scope).map_err(|error| {
-        if refresh {
-            error
-        } else {
-            super::governed_query::classify_history_snapshot_error(error)
-        }
-    })?
-    else {
+    let Some(snapshot) = history.accepted_snapshot(&scope)? else {
         if refresh {
             return Ok(());
         }

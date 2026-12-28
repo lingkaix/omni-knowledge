@@ -666,7 +666,21 @@ impl History {
         let live_home = identity(&home)?;
         selected_directory(&repo.join("omni-state"))?;
         let binding: Binding = load(&repo.join("omni-state/binding.json"))?;
-        // Refuse mismatched schema, text root, curator attribution, or signing policy before any Git read or write.
+        // Refuse malformed library IDs or mismatched library/text-root/curator/signing context before any Git handle exists.
+        let home_lib = read_home_library_id(&home)?;
+        if let Some(bound_id) = binding.library_id.as_deref() {
+            if bound_id.is_empty() || bound_id.len() > 128 {
+                return Err(Error::Recovery);
+            }
+            if home_lib.as_deref() != Some(bound_id) {
+                if !is_valid_library_id(bound_id)
+                    && home_lib.as_deref().is_some_and(is_valid_library_id)
+                {
+                    return Err(Error::Recovery);
+                }
+                return Err(Error::ContextMismatch);
+            }
+        }
         if binding.version != 1
             || binding.text_root != text_root
             || binding.name != owner.name
@@ -688,6 +702,21 @@ impl History {
             quiet: Default::default(),
         };
         history.validate()?;
+        // For version-1 bindings without `library_id`, still refuse a foreign accepted commit before returning a handle.
+        if history.binding.library_id.is_none()
+            && let Some(home_lib) = home_lib
+            && let Some(head_oid) = history.head(claim)?
+            && let Some(raw) = history.read_optional_text_bounded(
+                &head_oid,
+                "omni-knowledge.json",
+                64 * 1024,
+                claim,
+            )?
+            && decode_manifest_library_id(raw.as_bytes())
+                .is_some_and(|commit_lib| commit_lib != home_lib)
+        {
+            return Err(Error::ContextMismatch);
+        }
         Ok(history)
     }
 
@@ -734,19 +763,41 @@ impl History {
         self.reference(ACCEPTED, scratch.path(), &call)
     }
 
-    /// Return whether this handle carries non-human agent attribution (`owner.agent.is_some()`).
-    pub fn has_agent(&self) -> bool {
-        self.owner.agent.is_some()
-    }
-
-    /// Reopen this configured repository without agent attribution to finish an already-installed curator head receipt.
-    pub fn reopen_curator(&self, claim: &Claim) -> Result<Self, Error> {
-        Self::open_configured(&self.repo, &self.home, &self.binding.text_root, None, claim)
-    }
-
-    /// Return the optional library ID recorded when this repository was bound.
+    /// Return the optional validated library ID recorded when this repository was bound.
     pub fn bound_library_id(&self) -> Option<&str> {
         self.binding.library_id.as_deref()
+    }
+
+    /// Inspect an incompatible bound repository's validated foreign `library_id` and accepted head for diagnostics.
+    pub fn inspect_foreign_library(
+        repo: &Path,
+        claim: &Claim,
+    ) -> Option<(Option<String>, Option<Oid>)> {
+        let call = Call::new(claim).ok()?;
+        let repo = selected_directory(repo).ok()?;
+        let binding: Binding = load(
+            &selected_directory(&repo.join("omni-state"))
+                .ok()?
+                .join("binding.json"),
+        )
+        .ok()?;
+        let (runtime, scratch) = (
+            native::Runtime::default(),
+            native::Scratch::new(&std::env::temp_dir(), &call).ok()?,
+        );
+        let head = adopt::actual_ref(&repo, ACCEPTED, scratch.path(), &runtime, &call).ok()?;
+        let id = binding
+            .library_id
+            .filter(|id| is_valid_library_id(id))
+            .or_else(|| {
+                head.as_ref()
+                    .and_then(|o| {
+                        adopt::read_marker_blob(&repo, o, scratch.path(), &runtime, &call).ok()?
+                    })
+                    .and_then(|b| decode_manifest_library_id(&b))
+                    .filter(|id| is_valid_library_id(id))
+            });
+        Some((id, head))
     }
 
     /// Return `Some(initial)` when this repository was adopted from an existing Git baseline, or `None` when created empty.
@@ -2265,6 +2316,37 @@ fn bounded_read(path: &Path, limit: usize) -> Result<Vec<u8>, Error> {
         return Err(Error::Capacity);
     }
     Ok(bytes)
+}
+/// Return whether `value` is a canonical 36-character UUID spelling.
+pub fn is_valid_library_id(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+}
+/// Decode `library_id` from bounded `omni-knowledge.json` bytes when valid.
+fn decode_manifest_library_id(bytes: &[u8]) -> Option<String> {
+    let lim = knowledge_core::manifest::ManifestLimits {
+        max_bytes: 64 * 1024,
+    };
+    let doc = knowledge_core::manifest::ManifestDocument::decode(bytes, lim).ok()?;
+    Some(doc.metadata()?.library_id.clone())
+}
+/// Read `library_id` from `home/omni-knowledge.json` when present and v2.
+fn read_home_library_id(home: &Path) -> Result<Option<String>, Error> {
+    let marker = home.join("omni-knowledge.json");
+    match fs::symlink_metadata(&marker) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+        Ok(_) => Ok(decode_manifest_library_id(&bounded_read(
+            &marker,
+            64 * 1024,
+        )?)),
+    }
 }
 /// Decode owned bounded recovery state, rejecting unsupported or malformed facts.
 fn load<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, Error> {

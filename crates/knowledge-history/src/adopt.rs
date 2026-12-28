@@ -29,7 +29,7 @@ impl History {
         home: &Path,
         text_root: &str,
         claim: &Claim,
-    ) -> Result<(Option<Oid>, Option<Vec<u8>>), Error> {
+    ) -> Result<(Option<Oid>, Option<String>), Error> {
         let (repo, _home, call, runtime, _digest, initial) =
             Self::inspect_existing(selection, home, text_root, claim)?;
         let scratch = native::Scratch::new(&std::env::temp_dir(), &call)?;
@@ -38,33 +38,15 @@ impl History {
         {
             return Err(Error::Conflict);
         }
-        let Some(oid) = &initial else {
-            return Ok((None, None));
-        };
-        let tree = run(
-            &repo,
-            scratch.path(),
-            &["ls-tree", "-z", oid.as_str(), "--", "omni-knowledge.json"],
-            b"",
-            None,
-            &call,
-            (None, &runtime),
-        )?;
-        let marker = if tree.starts_with(b"100644 blob ") || tree.starts_with(b"100755 blob ") {
-            let spec = format!("{}:omni-knowledge.json", oid.as_str());
-            Some(run(
-                &repo,
-                scratch.path(),
-                &["cat-file", "blob", &spec],
-                b"",
-                None,
-                &call,
-                (None, &runtime),
-            )?)
-        } else {
-            None
-        };
-        Ok((initial, marker))
+        let marker_lib = initial
+            .as_ref()
+            .and_then(|oid| {
+                read_marker_blob(&repo, oid, scratch.path(), &runtime, &call).transpose()
+            })
+            .transpose()?
+            .and_then(|bytes| decode_manifest_library_id(&bytes))
+            .filter(|id| is_valid_library_id(id));
+        Ok((initial, marker_lib))
     }
 
     /// Validate the selected bare Git repository, inert configuration, SHA-1 format, and baseline reference before effects.
@@ -145,24 +127,33 @@ impl History {
         owner: OwnerContext,
         claim: &Claim,
     ) -> Result<Self, Error> {
-        Self::use_existing_for_library(selection, home, text_root, None, owner, claim)
+        Self::use_existing_for_library(selection, home, text_root, None, None, owner, claim)
     }
 
-    /// Adopt or re-select an existing bare Git database while recording or verifying an optional manifest `library_id`.
+    /// Adopt or re-select an existing bare Git database while recording or verifying an optional manifest `library_id` and expected baseline.
     pub fn use_existing_for_library(
         selection: ExistingRepository<'_>,
         home: &Path,
         text_root: &str,
         library_id: Option<&str>,
+        expected_initial: Option<Option<&Oid>>,
         owner: OwnerContext,
         claim: &Claim,
     ) -> Result<Self, Error> {
         if owner.agent.is_some() {
             return Err(Error::ContextMismatch);
         }
+        if library_id.is_some_and(|id| !is_valid_library_id(id)) {
+            return Err(Error::Invalid);
+        }
         validate_owner(&owner)?;
         let (repo, home, call, runtime, digest, initial) =
             Self::inspect_existing(selection, home, text_root, claim)?;
+        if let Some(expected) = expected_initial
+            && initial.as_ref() != expected
+        {
+            return Err(Error::Conflict);
+        }
         let scratch = native::Scratch::new(&std::env::temp_dir(), &call)?;
         let state = repo.join("omni-state");
         if fs::symlink_metadata(&state).is_ok() {
@@ -336,8 +327,39 @@ impl History {
     }
 }
 
+/// Read `omni-knowledge.json` blob bytes from `commit` in a bare repository when present.
+pub(super) fn read_marker_blob(
+    repo: &Path,
+    commit: &Oid,
+    scratch: &Path,
+    runtime: &native::Runtime,
+    call: &Call,
+) -> Result<Option<Vec<u8>>, Error> {
+    let args = [
+        "ls-tree",
+        "-z",
+        commit.as_str(),
+        "--",
+        "omni-knowledge.json",
+    ];
+    let tree = run(repo, scratch, &args, b"", None, call, (None, runtime))?;
+    if !(tree.starts_with(b"100644 blob ") || tree.starts_with(b"100755 blob ")) {
+        return Ok(None);
+    }
+    let spec = format!("{}:omni-knowledge.json", commit.as_str());
+    Ok(Some(run(
+        repo,
+        scratch,
+        &["cat-file", "blob", &spec],
+        b"",
+        None,
+        call,
+        (None, runtime),
+    )?))
+}
+
 /// Read exactly a qualified selected ref, without copying user branch names or moving their HEAD.
-fn actual_ref(
+pub(super) fn actual_ref(
     repo: &Path,
     name: &str,
     scratch: &Path,
