@@ -252,9 +252,16 @@ impl LocalReadPolicy for CapturePolicy {
     }
 }
 
+struct CaptureBindings {
+    import_store: Store<CapturePolicy>,
+    tracking_store: Store<CapturePolicy>,
+    mount: LocalMount<CapturePolicy>,
+}
+
 impl ApprovedCapture<'_> {
     /// Binds Storage and M1 to clones of the original selected directory for one native approval.
-    fn open(&self) -> Result<(Store<CapturePolicy>, LocalMount<CapturePolicy>), ErrorCode> {
+    /// Import receipts use `"capture-import"` so recovery proofs never pin `"native"`.
+    fn open(&self) -> Result<CaptureBindings, ErrorCode> {
         let id = &self.request.library_id;
         let policy = self
             .permit
@@ -293,7 +300,15 @@ impl ApprovedCapture<'_> {
                 })
             })?;
         let root = || self.root.try_clone().map_err(|_| ErrorCode::Changed);
-        let store = Store::from_selected_directory(
+        let import_store = Store::from_selected_directory(
+            self.display_root,
+            root()?,
+            id.as_str(),
+            "capture-import",
+            policy.clone(),
+        )
+        .map_err(storage_error)?;
+        let tracking_store = Store::from_selected_directory(
             self.display_root,
             root()?,
             id.as_str(),
@@ -309,7 +324,11 @@ impl ApprovedCapture<'_> {
             policy,
         )
         .map_err(|_| ErrorCode::Changed)?;
-        Ok((store, mount))
+        Ok(CaptureBindings {
+            import_store,
+            tracking_store,
+            mount,
+        })
     }
 
     /// Installs the exclusive raw file and completes its M1 pointer before issuing a receipt.
@@ -332,15 +351,19 @@ impl ApprovedCapture<'_> {
     fn install_with(self, preflight: &Preflight<'_>) -> Result<Value, ErrorCode> {
         let id = &self.request.library_id;
         self.permit.check_path(id, &self.relative)?;
-        let (store, mount) = self.open()?;
+        let CaptureBindings {
+            import_store,
+            tracking_store,
+            mount,
+        } = self.open()?;
         let scratch = crate::admitted::tempdir().map_err(|_| ErrorCode::Busy)?;
         let bytes = self.request.content.as_bytes();
         let source = staging_file(scratch.path(), bytes)?;
-        let imported = store
+        let imported = import_store
             .import_copy(&self.stage_id, &source, self.relative.as_str(), preflight)
             .map_err(|_| ErrorCode::Indeterminate)?;
         let finish = || -> Result<Value, ErrorCode> {
-            let scan = store
+            let scan = tracking_store
                 .reconcile_local(
                     &mount,
                     ReconcileOptions {
@@ -354,7 +377,7 @@ impl ApprovedCapture<'_> {
                 return Err(ErrorCode::Indeterminate);
             }
             let scan = scan.last_complete.ok_or(ErrorCode::Indeterminate)?;
-            let observed = observation(&store, &mount, &scan, &imported.path, preflight)?;
+            let observed = observation(&tracking_store, &mount, &scan, &imported.path, preflight)?;
             let source_id = Uuid::parse_str(&observed.source_id)
                 .map_err(|_| ErrorCode::Indeterminate)?
                 .to_string();
@@ -372,7 +395,7 @@ impl ApprovedCapture<'_> {
                 .map_err(|_| ErrorCode::Changed)?;
             if confirmed.digest.as_str() != imported.version.digest
                 || confirmed.snapshot != observed.stat
-                || store
+                || import_store
                     .inspect_import(&self.stage_id, preflight)
                     .map_err(storage_error)?
                     .version
@@ -394,15 +417,15 @@ impl ApprovedCapture<'_> {
             let yaml = serde_yaml::to_string(&data).map_err(|_| ErrorCode::Internal)?;
             let pointer = staging_file(scratch.path(), format!("---\n{yaml}---\n").as_bytes())?;
             let pointer_operation = format!("{}-pointer", self.stage_id);
-            let installed_pointer = store
+            let installed_pointer = import_store
                 .import_copy(&pointer_operation, &pointer, &pointer_path, preflight)
                 .map_err(storage_error)?;
-            if store
+            if import_store
                 .inspect_import(&self.stage_id, preflight)
                 .map_err(storage_error)?
                 .version
                 != imported.version
-                || store
+                || import_store
                     .inspect_import(&pointer_operation, preflight)
                     .map_err(storage_error)?
                     .version
@@ -439,6 +462,8 @@ fn observation(
     let deadline = Instant::now() + Duration::from_millis(preflight.budget.max_millis);
     let mut offset = 0;
     let mut remaining = preflight.budget.max_bytes;
+    let mut latest = None;
+    let mut reached_checkpoint = false;
     while Instant::now() < deadline && remaining != 0 {
         let page = store
             .replay_tracking_readonly(
@@ -457,12 +482,24 @@ fn observation(
         if page.issue.is_some() {
             return Err(ErrorCode::Indeterminate);
         }
-        if let Some(row) = page
-            .observations
-            .into_iter()
-            .find(|row| row.scan == scan && row.stat.path.as_str() == path)
-        {
-            return Ok(row);
+        let checkpoint_cut = page
+            .checkpoints
+            .iter()
+            .zip(page.checkpoint_offsets().iter())
+            .find(|(cp, _)| cp.scan == scan && cp.complete)
+            .map(|(_, &off)| off);
+        let obs_offsets = page.observation_offsets().to_vec();
+        for (row, row_offset) in page.observations.into_iter().zip(obs_offsets) {
+            if checkpoint_cut.is_some_and(|cut| row_offset >= cut) {
+                break;
+            }
+            if row.stat.path.as_str() == path {
+                latest = (row.change != knowledge_storage::ChangeKind::Deleted).then_some(row);
+            }
+        }
+        if checkpoint_cut.is_some() {
+            reached_checkpoint = true;
+            break;
         }
         if page.complete || page.next_offset <= offset {
             break;
@@ -470,7 +507,11 @@ fn observation(
         remaining = remaining.saturating_sub(page.read_bytes);
         offset = page.next_offset;
     }
-    Err(ErrorCode::Indeterminate)
+    if reached_checkpoint {
+        latest.ok_or(ErrorCode::Indeterminate)
+    } else {
+        Err(ErrorCode::Indeterminate)
+    }
 }
 
 /// Projects Storage failures without exposing paths or saved input.
@@ -479,7 +520,7 @@ fn storage_error(error: knowledge_storage::Error) -> ErrorCode {
     match error {
         Error::Conflict => ErrorCode::Conflict,
         Error::Context => ErrorCode::NotExposed,
-        Error::Budget => ErrorCode::BudgetExhausted,
+        Error::Budget | Error::JournalTooLarge { .. } => ErrorCode::BudgetExhausted,
         Error::Busy | Error::Waiting(_) => ErrorCode::Busy,
         _ => ErrorCode::Indeterminate,
     }

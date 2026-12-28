@@ -109,6 +109,210 @@ fn availability_name(a: knowledge_core::backend::Availability) -> &'static str {
         },
     }
 }
+/// Validated line classification for streaming journal compaction.
+pub(crate) enum ParsedLine {
+    /// One validated source observation.
+    Observation(Box<crate::tracking::Observation>),
+    /// One validated complete or partial checkpoint.
+    Checkpoint(crate::tracking::Checkpoint),
+    /// One validated post-inventory native event cursor.
+    EventCursor(crate::tracking::EventCursor),
+    /// Unreferenced reconciliation header (`reconcile_started` or `reconcile_unavailable`).
+    ReconcileHeader,
+    /// Non-reconcile operation receipt (e.g. `init_intent`, `import_intent`, `saved_local`).
+    OperationReceipt,
+}
+/// Tracking record payload to serialize into a compacted journal line.
+pub(crate) enum CompactPayload<'a> {
+    /// Source observation.
+    Observation(&'a crate::tracking::Observation),
+    /// Complete scan checkpoint.
+    Checkpoint(&'a crate::tracking::Checkpoint),
+    /// Post-inventory event cursor.
+    EventCursor(&'a crate::tracking::EventCursor),
+}
+/// Validate one complete newline-terminated journal record at its exact expected sequence.
+pub(crate) fn parse_and_validate_line(
+    writer: &str,
+    expected_seq: u64,
+    bytes: &[u8],
+) -> Result<ParsedLine, Error> {
+    if bytes.last() != Some(&b'\n') {
+        return Err(Error::Recovery);
+    }
+    let record: Record = serde_json::from_slice(bytes).map_err(|_| Error::Recovery)?;
+    if record.format_version != 1 || record.writer_id != writer {
+        return Err(Error::Recovery);
+    }
+    let sequence = record
+        .sequence
+        .parse::<u64>()
+        .map_err(|_| Error::Recovery)?;
+    if sequence == 0 || sequence != expected_seq || sequence.to_string() != record.sequence {
+        return Err(Error::Recovery);
+    }
+    if usize::from(record.observation.is_some())
+        + usize::from(record.checkpoint.is_some())
+        + usize::from(record.event_cursor.is_some())
+        > 1
+    {
+        return Err(Error::Recovery);
+    }
+    if let Some(o) = record.observation {
+        if o.format_version != 1
+            || record.source_id.as_deref() != Some(&o.source_id)
+            || record.new_path.as_deref() != Some(o.stat.path.as_str())
+            || record.operation_id.as_deref() != Some(&o.scan)
+            || record.outcome != "observed"
+        {
+            return Err(Error::Recovery);
+        }
+        let digest = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&o).map_err(|_| Error::Budget)?)
+        );
+        if record.intent_digest != digest {
+            return Err(Error::Recovery);
+        }
+        Ok(ParsedLine::Observation(Box::new(o)))
+    } else if let Some(c) = record.checkpoint {
+        let digest = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&c).map_err(|_| Error::Budget)?)
+        );
+        if c.format_version != 1
+            || record.intent_digest != digest
+            || record.operation_id.as_deref() != Some(&c.scan)
+            || record.outcome
+                != if c.complete {
+                    "reconcile_complete"
+                } else {
+                    "reconcile_partial"
+                }
+        {
+            return Err(Error::Recovery);
+        }
+        Ok(ParsedLine::Checkpoint(c))
+    } else if let Some(c) = record.event_cursor {
+        let digest = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&c).map_err(|_| Error::Budget)?)
+        );
+        if record.intent_digest != digest
+            || record.operation_id.as_deref() != Some(&c.scan)
+            || record.outcome != "native_cursor"
+            || c.event_id == 0
+            || c.volume == [0; 16]
+        {
+            return Err(Error::Recovery);
+        }
+        Ok(ParsedLine::EventCursor(c))
+    } else if matches!(
+        record.outcome.as_str(),
+        "reconcile_started" | "reconcile_unavailable"
+    ) {
+        Ok(ParsedLine::ReconcileHeader)
+    } else {
+        Ok(ParsedLine::OperationReceipt)
+    }
+}
+/// Encode one canonical v1 tracking record line (including trailing newline) matching `Journal::append_with`.
+pub(crate) fn encode_compact_line(
+    writer: &str,
+    seq: u64,
+    observed_at: &str,
+    payload: CompactPayload<'_>,
+) -> Result<Vec<u8>, Error> {
+    let (operation, intent_digest, phase, observation, checkpoint, event_cursor) = match payload {
+        CompactPayload::Observation(o) => (
+            o.scan.as_str(),
+            format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(o).map_err(|_| Error::Budget)?)
+            ),
+            "observed",
+            Some(o),
+            None,
+            None,
+        ),
+        CompactPayload::Checkpoint(c) => (
+            c.scan.as_str(),
+            format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(c).map_err(|_| Error::Budget)?)
+            ),
+            if c.complete {
+                "reconcile_complete"
+            } else {
+                "reconcile_partial"
+            },
+            None,
+            Some(c),
+            None,
+        ),
+        CompactPayload::EventCursor(c) => (
+            c.scan.as_str(),
+            format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(c).map_err(|_| Error::Budget)?)
+            ),
+            "native_cursor",
+            None,
+            None,
+            Some(c),
+        ),
+    };
+    let record = Record {
+        format_version: 1,
+        writer_id: writer.to_owned(),
+        sequence: seq.to_string(),
+        observation_id: format!(
+            "{:x}",
+            Sha256::digest(format!("{}:{}:{seq}", writer.len(), writer).as_bytes())
+        ),
+        operation_id: Some(operation.to_owned()),
+        source_id: observation.map(|o| o.source_id.clone()),
+        old_digest: None,
+        new_digest: observation
+            .and_then(|o| o.version.as_ref().map(|v| v.digest.as_str().to_owned())),
+        old_path: None,
+        new_path: observation.map(|o| o.stat.path.as_str().to_owned()),
+        availability: observation
+            .map(|o| availability_name(o.availability))
+            .unwrap_or("available")
+            .into(),
+        evidence_kind: "local_operation".into(),
+        observed_at: observed_at.to_owned(),
+        intent_digest,
+        candidate: None,
+        outcome: phase.to_owned(),
+        observation: observation.cloned(),
+        checkpoint: checkpoint.cloned(),
+        event_cursor: event_cursor.cloned(),
+    };
+    let mut bytes = serde_json::to_vec(&record).map_err(|_| Error::Io)?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+/// Validate the final line of an arbitrary regular journal file (such as a kept `.orig-*B` backup).
+pub(crate) fn validate_file_tail(
+    file: &mut File,
+    writer: &str,
+    max_line: u64,
+) -> Result<u64, Error> {
+    let mut stream = Journal {
+        file: file.try_clone().map_err(|_| Error::Io)?,
+        writer: writer.to_owned(),
+        max: max_line,
+        replay: None,
+        replay_next: 0,
+        replay_sequence: None,
+        read_remaining: u64::MAX,
+        read_total: 0,
+    };
+    stream.last_sequence()
+}
+
 /// Held writer stream; the caller already owns the native single-writer lock.
 pub(crate) struct Journal {
     /// File opened append-only for writes without following a link.

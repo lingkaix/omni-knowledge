@@ -330,7 +330,10 @@ impl<P: LocalReadPolicy> LocalMount<P> {
             return Err(BackendError::BudgetExhausted);
         }
         if observed.kind != native::NodeKind::File
-            || snapshot_from(self, &expected.path, &observed) != *expected
+            || !same_snapshot_across_reboots(
+                &snapshot_from(self, &expected.path, &observed),
+                expected,
+            )
             || !native::same_sample(file, &observed).map_err(map_native)?
         {
             return Err(BackendError::Unavailable(Unavailable::Changed));
@@ -1297,6 +1300,25 @@ fn retains_file_id(observed: &native::Observed) -> bool {
 fn try_reserve(used: u64, charge: u64, ceiling: u64) -> Option<u64> {
     let next = used.checked_add(charge)?;
     (next <= ceiling).then_some(next)
+}
+
+fn same_snapshot_across_reboots(live: &StatSnapshot, expected: &StatSnapshot) -> bool {
+    live.backend == expected.backend
+        && live.path == expected.path
+        && live.size_bytes == expected.size_bytes
+        && live.modified_ns == expected.modified_ns
+        && live.changed_ns == expected.changed_ns
+        && match (&live.file_id, &expected.file_id) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.backend == b.backend
+                    && a.file_id == b.file_id
+                    && a.volume_id.is_some() == b.volume_id.is_some()
+                    && a.generation == b.generation
+                    && a.birth_ns == b.birth_ns
+            }
+            _ => false,
+        }
 }
 
 fn same_content(snapshot: &StatSnapshot, observed: &native::Observed) -> bool {

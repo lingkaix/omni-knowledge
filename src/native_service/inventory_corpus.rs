@@ -1150,19 +1150,9 @@ impl NativeCorpusDraft {
         page: &NativeInventoryPage,
         progress: &mut impl FnMut(NativeCorpusProgress),
     ) -> Result<()> {
-        for row in &page.page.replay.observations {
+        for row in page.inventory_rows() {
             self.check()?;
-            let inventory = &page.page.inventory;
-            if row.scan != inventory.scan
-                || row.root != inventory.root
-                || row.stat.backend != inventory.mount.context()
-            {
-                continue;
-            }
             let path = row.stat.path.as_str();
-            if inventory.path_excluded(path) {
-                continue;
-            }
             let wire::Command::Refresh { library_id, .. } =
                 self.job.permit.admitted_command().map_err(refused_error)?
             else {

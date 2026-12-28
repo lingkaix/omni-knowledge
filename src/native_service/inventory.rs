@@ -98,6 +98,7 @@ struct InventoryOwner {
     policy: InventoryPolicy,
     scan: String,
     root: (u64, u64),
+    winning_offsets: std::collections::HashSet<u64>,
     check_budget: Budget,
     input_bytes: u64,
     input_objects: u64,
@@ -194,6 +195,25 @@ impl NativeInventoryPage {
     pub fn observations(&self) -> impl Iterator<Item = NativeObservedSource> {
         Self::current_rows(self.page.clone(), false)
     }
+    /// All winning folded observations on this page for the snapshot (live, unavailable, and
+    /// unrevived tombstones), excluding excluded paths.
+    pub(in crate::native_service) fn inventory_rows(&self) -> impl Iterator<Item = &Observation> {
+        self.page
+            .replay
+            .observations
+            .iter()
+            .zip(self.page.replay.observation_offsets().iter())
+            .filter_map(|(observation, offset)| {
+                (self.page.inventory.winning_offsets.contains(offset)
+                    && observation.root.1 == self.page.inventory.root.1
+                    && observation.stat.backend == self.page.inventory.mount.context()
+                    && !self
+                        .page
+                        .inventory
+                        .path_excluded(observation.stat.path.as_str()))
+                .then_some(observation)
+            })
+    }
     /// Recover this ONE actual holding without global release/reserve, only after every row/source
     /// dependent is gone. Refusal returns the owning page unchanged. No credit refund/pool exists.
     pub fn into_funding(self) -> std::result::Result<Holding, Self> {
@@ -216,8 +236,9 @@ impl NativeInventoryPage {
     ) -> impl Iterator<Item = NativeObservedSource> {
         (0..page.replay.observations.len()).filter_map(move |row| {
             let observation = &page.replay.observations[row];
-            (observation.scan == page.inventory.scan
-                && observation.root == page.inventory.root
+            let offset = page.replay.observation_offsets()[row];
+            (page.inventory.winning_offsets.contains(&offset)
+                && observation.root.1 == page.inventory.root.1
                 && observation.stat.backend == page.inventory.mount.context()
                 && !page.inventory.path_excluded(observation.stat.path.as_str())
                 && observation.change != ChangeKind::Deleted
@@ -471,82 +492,8 @@ impl NativeLibraryService {
         let (store, mount, policy) =
             self.inventory_bindings(owner, permit, text_root, &context_funding, false)?;
         let root = mount.root_identity()?;
-        let deadline = Instant::now()
-            .checked_add(Duration::from_millis(requested.max_millis))
-            .context("read inventory deadline")?;
-        let mut offset = 0u64;
-        let mut found = false;
-        loop {
-            permit.check().map_err(refused_error)?;
-            // Each page may use the full requested ceiling. Historical observations are how the
-            // checkpoint is found; they are not files this query reads, so they do not shrink it.
-            let remaining = Budget {
-                max_files: requested.max_files,
-                max_bytes: requested.max_bytes,
-                max_millis: deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_millis()
-                    .min(u128::from(requested.max_millis)) as u64,
-                max_memory_bytes: requested.max_memory_bytes,
-            };
-            anyhow::ensure!(
-                remaining.max_files > 0 && remaining.max_bytes > 0,
-                knowledge_storage::Error::Budget
-            );
-            anyhow::ensure!(remaining.max_millis > 0, job::QueryBudgetExhausted::Millis);
-            let replay = store.replay_tracking_readonly(
-                &mount,
-                offset,
-                &Preflight {
-                    holding: preflight.holding,
-                    budget: remaining,
-                },
-            )?;
-            #[cfg(test)]
-            TEST_QUERY_INPUT_OBJECTS.set(
-                TEST_QUERY_INPUT_OBJECTS.get()
-                    + (replay.observations.len()
-                        + replay.checkpoints.len()
-                        + replay.event_cursors.len()) as u64,
-            );
-            anyhow::ensure!(Instant::now() < deadline, job::QueryBudgetExhausted::Millis);
-            if replay.issue == Some(knowledge_storage::Error::Budget) {
-                bail!(if Instant::now() >= deadline {
-                    job::QueryBudgetExhausted::Millis
-                } else if replay.read_bytes >= remaining.max_bytes {
-                    job::QueryBudgetExhausted::Bytes
-                } else {
-                    job::QueryBudgetExhausted::Other
-                });
-            }
-            anyhow::ensure!(
-                replay.issue.is_none(),
-                "query inventory evidence requires recovery"
-            );
-            for checkpoint in &replay.checkpoints {
-                if checkpoint.scan == scan {
-                    anyhow::ensure!(
-                        checkpoint.complete
-                            && checkpoint.root == root
-                            && checkpoint.backend == mount.context(),
-                        "incomplete/foreign snapshot checkpoint"
-                    );
-                    found = true;
-                }
-            }
-            if replay.complete {
-                break;
-            }
-            anyhow::ensure!(
-                replay.next_offset > offset,
-                "query inventory replay did not advance"
-            );
-            offset = replay.next_offset;
-        }
-        anyhow::ensure!(
-            found,
-            "selected query snapshot has no actual complete M1 checkpoint"
-        );
+        let winning_offsets =
+            resolve_winning_offsets(&store, &mount, permit, root, scan, preflight, true)?;
         permit.check().map_err(refused_error)?;
         Ok(NativeInventory {
             owner: Arc::new(InventoryOwner {
@@ -555,6 +502,7 @@ impl NativeLibraryService {
                 policy,
                 scan: scan.to_owned(),
                 root,
+                winning_offsets,
                 input_bytes: 0,
                 input_objects: 0,
                 excluded: 0,
@@ -658,6 +606,8 @@ impl NativeLibraryService {
             .last_complete
             .clone()
             .context("native inventory lacks durable checkpoint")?;
+        let winning_offsets =
+            resolve_winning_offsets(&store, &mount, &permit, root, &scan, preflight, false)?;
         let check_budget = Budget {
             max_files: 1,
             max_bytes: 128 * 1024,
@@ -672,6 +622,7 @@ impl NativeLibraryService {
                     policy,
                     scan,
                     root,
+                    winning_offsets,
                     input_bytes: 0,
                     input_objects: 0,
                     excluded: reconciled.excluded,
@@ -716,4 +667,153 @@ impl NativeLibraryService {
         let path = wire::RelativePath::new(observed.observation().stat.path.as_str())?;
         NativeSource::open(&self.library, &path, permit, verification)?.bind_observed(observed)
     }
+}
+
+/// Fold visible tracking observations up to the exact complete checkpoint `scan` and return the
+/// winning writer-local byte offsets (live sources and unrevived tombstones, evacuating prior paths
+/// on `Renamed`).
+fn resolve_winning_offsets(
+    store: &Store<InventoryPolicy>,
+    mount: &LocalMount<InventoryPolicy>,
+    permit: &Permit,
+    root: (u64, u64),
+    scan: &str,
+    preflight: &Preflight<'_>,
+    count_query_objects: bool,
+) -> Result<std::collections::HashSet<u64>> {
+    use std::collections::{HashMap, HashSet};
+    let requested = preflight.budget;
+    let deadline = Instant::now()
+        .checked_add(Duration::from_millis(requested.max_millis))
+        .context("read inventory deadline")?;
+    let backend = mount.context();
+    let mut offset = 0u64;
+    let mut checkpoint_offset = None::<u64>;
+    let mut by_source: HashMap<String, (u64, String, bool)> = HashMap::new();
+    let mut path_owner: HashMap<String, String> = HashMap::new();
+    loop {
+        permit.check().map_err(refused_error)?;
+        // Each page may use the full requested ceiling. Historical observations are how the
+        // checkpoint is found; they are not files this query reads, so they do not shrink it.
+        let remaining = Budget {
+            max_files: requested.max_files,
+            max_bytes: requested.max_bytes,
+            max_millis: deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(u128::from(requested.max_millis)) as u64,
+            max_memory_bytes: requested.max_memory_bytes,
+        };
+        anyhow::ensure!(
+            remaining.max_files > 0 && remaining.max_bytes > 0,
+            knowledge_storage::Error::Budget
+        );
+        anyhow::ensure!(remaining.max_millis > 0, job::QueryBudgetExhausted::Millis);
+        let replay = store.replay_tracking_readonly(
+            mount,
+            offset,
+            &Preflight {
+                holding: preflight.holding,
+                budget: remaining,
+            },
+        )?;
+        #[cfg(test)]
+        if count_query_objects {
+            TEST_QUERY_INPUT_OBJECTS.set(
+                TEST_QUERY_INPUT_OBJECTS.get()
+                    + (replay.observations.len()
+                        + replay.checkpoints.len()
+                        + replay.event_cursors.len()) as u64,
+            );
+        }
+        #[cfg(not(test))]
+        let _ = count_query_objects;
+        anyhow::ensure!(Instant::now() < deadline, job::QueryBudgetExhausted::Millis);
+        if replay.issue == Some(knowledge_storage::Error::Budget) {
+            bail!(if Instant::now() >= deadline {
+                job::QueryBudgetExhausted::Millis
+            } else if replay.read_bytes >= remaining.max_bytes {
+                job::QueryBudgetExhausted::Bytes
+            } else {
+                job::QueryBudgetExhausted::Other
+            });
+        }
+        anyhow::ensure!(
+            replay.issue.is_none(),
+            "query inventory evidence requires recovery"
+        );
+        for (checkpoint, &cp_offset) in replay
+            .checkpoints
+            .iter()
+            .zip(replay.checkpoint_offsets().iter())
+        {
+            if checkpoint.scan == scan {
+                anyhow::ensure!(
+                    checkpoint.complete
+                        && checkpoint.root.1 == root.1
+                        && checkpoint.backend == backend,
+                    "incomplete/foreign snapshot checkpoint"
+                );
+                checkpoint_offset = Some(cp_offset);
+            }
+        }
+        for (obs, &obs_offset) in replay
+            .observations
+            .iter()
+            .zip(replay.observation_offsets().iter())
+        {
+            if checkpoint_offset.is_some_and(|cut| obs_offset >= cut) {
+                break;
+            }
+            if obs.root.1 != root.1 || obs.stat.backend != backend {
+                continue;
+            }
+            let path = obs.stat.path.as_str();
+            if let Some((_, old_path, _)) = by_source.get(&obs.source_id)
+                && old_path != path
+                && path_owner.get(old_path).map(String::as_str) == Some(obs.source_id.as_str())
+            {
+                path_owner.remove(old_path);
+            }
+            if obs.change == ChangeKind::Deleted {
+                let overwritten_by_live = path_owner.get(path).is_some_and(|owner| {
+                    owner != &obs.source_id
+                        && by_source.get(owner).is_some_and(|(_, _, deleted)| !deleted)
+                });
+                if overwritten_by_live {
+                    by_source.remove(&obs.source_id);
+                } else {
+                    if let Some(prev) = path_owner.insert(path.to_owned(), obs.source_id.clone())
+                        && prev != obs.source_id
+                    {
+                        by_source.remove(&prev);
+                    }
+                    by_source.insert(obs.source_id.clone(), (obs_offset, path.to_owned(), true));
+                }
+            } else {
+                if let Some(prev) = path_owner.insert(path.to_owned(), obs.source_id.clone())
+                    && prev != obs.source_id
+                {
+                    by_source.remove(&prev);
+                }
+                by_source.insert(obs.source_id.clone(), (obs_offset, path.to_owned(), false));
+            }
+        }
+        if checkpoint_offset.is_some() || replay.complete {
+            break;
+        }
+        anyhow::ensure!(
+            replay.next_offset > offset,
+            "query inventory replay did not advance"
+        );
+        offset = replay.next_offset;
+    }
+    anyhow::ensure!(
+        checkpoint_offset.is_some(),
+        "selected query snapshot has no actual complete M1 checkpoint"
+    );
+    Ok(by_source
+        .into_values()
+        .map(|(obs_offset, _, _)| obs_offset)
+        .collect::<HashSet<u64>>())
 }

@@ -561,6 +561,7 @@ fn read_capped(file: &File, limit: u64) -> Result<Vec<u8>> {
 fn latest_complete_checkpoint(journal: &File) -> Result<Option<(String, String)>> {
     use std::io::{BufRead, BufReader};
     let mut names = Vec::new();
+    let mut total_bytes = 0u64;
     for entry in rustix::fs::Dir::read_from(journal)? {
         let entry = entry?;
         let raw = entry.file_name().to_bytes();
@@ -569,6 +570,12 @@ fn latest_complete_checkpoint(journal: &File) -> Result<Option<(String, String)>
         }
         let text = String::from_utf8_lossy(raw);
         if text.ends_with(".jsonl") && !text.contains('/') {
+            if let Some(file) = named(journal, &text)? {
+                total_bytes = total_bytes.saturating_add(file.metadata()?.len());
+                if total_bytes > knowledge_storage::MAX_JOURNAL_REPLAY_BYTES {
+                    return Ok(None);
+                }
+            }
             names.push(text.into_owned());
         }
     }

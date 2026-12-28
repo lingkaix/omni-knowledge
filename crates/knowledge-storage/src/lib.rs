@@ -4,10 +4,12 @@
 #![deny(missing_docs)]
 mod auxiliary;
 mod bootstrap;
+mod compact;
 mod migration;
 mod snapshot;
 mod tracking;
 pub use auxiliary::{JsonSize, start_resources};
+pub use compact::{CompactionRefusal, CompactionReport, UndoReport};
 pub use migration::{MigrationInventory, MigrationItem, MigrationKind};
 pub use snapshot::AcceptedSnapshot;
 pub use tracking::{
@@ -35,6 +37,55 @@ use std::{
     time::Instant,
 };
 
+/// Maximum total bytes across `journal/*.jsonl` replayed during normal inventory reconciliation.
+/// Larger journals must be compacted explicitly with `omni journal-compact --apply`.
+pub const MAX_JOURNAL_REPLAY_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Inspect total bytes across `journal/*.jsonl` without following symlinks and enforce the replay cap.
+pub fn check_journal_replay_limit(root: &Path) -> Result<u64, Error> {
+    let root_fd = native::bind(root)?;
+    let journal = match native::directory(&root_fd, "journal") {
+        Ok(dir) => dir,
+        Err(Error::Missing) => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    journal_replay_bytes(&journal)
+}
+
+/// Sum regular `*.jsonl` file sizes under an already-bound `journal/` directory and enforce the cap.
+pub(crate) fn journal_replay_bytes(journal: &File) -> Result<u64, Error> {
+    let fd = rustix::fs::openat(
+        journal,
+        ".",
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|_| Error::Io)?;
+    let mut total = 0u64;
+    for entry in rustix::fs::Dir::read_from(fd).map_err(|_| Error::Io)? {
+        let entry = entry.map_err(|_| Error::Io)?;
+        let name = entry.file_name().to_str().map_err(|_| Error::Recovery)?;
+        if !name.ends_with(".jsonl") {
+            continue;
+        }
+        let Some(file) = native::regular(journal, name)? else {
+            continue;
+        };
+        let len = file.metadata().map_err(|_| Error::Io)?.len();
+        total = total.checked_add(len).ok_or(Error::JournalTooLarge {
+            bytes: u64::MAX,
+            limit: MAX_JOURNAL_REPLAY_BYTES,
+        })?;
+    }
+    if total > MAX_JOURNAL_REPLAY_BYTES {
+        return Err(Error::JournalTooLarge {
+            bytes: total,
+            limit: MAX_JOURNAL_REPLAY_BYTES,
+        });
+    }
+    Ok(total)
+}
+
 /// Errors never disclose rejected content, native paths or Git stderr.
 /// A retained native History error can own unsettled resources and is deliberately not Copy.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,6 +104,15 @@ pub enum Error {
     Unsupported,
     /// Finite admitted work/scratch/deadline does not fit.
     Budget,
+    /// Visible `journal/*.jsonl` streams exceed the 64 MiB normal replay limit.
+    JournalTooLarge {
+        /// Exact total byte length across `journal/*.jsonl`.
+        bytes: u64,
+        /// Configured replay limit in bytes (`MAX_JOURNAL_REPLAY_BYTES`).
+        limit: u64,
+    },
+    /// Explicit journal compaction or undo was refused for a fixed safety reason.
+    CompactionRefused(CompactionRefusal),
     /// The exact running claim has a stop request; no settlement or rollback is implied.
     Stopped(knowledge_core::jobs::Cancellation),
     /// The execution claim/key/generation is no longer live.
@@ -77,6 +137,11 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::History(error) => write!(f, "storage History({error})"),
+            Self::JournalTooLarge { bytes, limit } => write!(
+                f,
+                "journal exceeds the 64 MiB ({limit} bytes) replay limit ({bytes} bytes); run `omni journal-compact` to preview and `omni journal-compact --apply` to compact"
+            ),
+            Self::CompactionRefused(reason) => write!(f, "{reason}"),
             _ => write!(f, "storage {self:?}"),
         }
     }

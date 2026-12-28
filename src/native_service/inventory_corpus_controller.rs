@@ -3288,7 +3288,10 @@ impl NativeTupleQuery {
         if error.chain().any(|cause| {
             matches!(
                 cause.downcast_ref::<knowledge_storage::Error>(),
-                Some(knowledge_storage::Error::Budget)
+                Some(
+                    knowledge_storage::Error::Budget
+                        | knowledge_storage::Error::JournalTooLarge { .. }
+                )
             )
         }) {
             return wire::ErrorCode::BudgetExhausted;

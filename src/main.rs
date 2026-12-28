@@ -60,6 +60,18 @@ enum Operation {
         #[arg(long)]
         recursive: bool,
     },
+    /// Preview, apply, or undo explicit source-tracking journal compaction.
+    JournalCompact {
+        /// Atomically replace the journal with the compacted stream, keeping the sized original.
+        #[arg(long, conflicts_with = "undo")]
+        apply: bool,
+        /// Atomically restore the kept sized original journal backup.
+        #[arg(long, conflicts_with = "apply")]
+        undo: bool,
+        /// Journal writer stream name to compact.
+        #[arg(long, default_value = "native")]
+        writer: String,
+    },
     /// Check one authored Markdown file against the local OpenKit OKF profile.
     Validate {
         /// Library-relative path under pages/.
@@ -454,6 +466,19 @@ fn run(arguments: &Arguments) -> Result<()> {
                 reports.push(serde_json::json!({"root":library.root,"report":report}));
             }
             print(&reports, arguments.json)
+        }
+        Operation::JournalCompact {
+            apply,
+            undo,
+            writer,
+        } => {
+            if *undo {
+                let report = kb.undo_compact_journal(writer)?;
+                print(&report, arguments.json)
+            } else {
+                let report = kb.compact_journal(writer, *apply)?;
+                print(&report, arguments.json)
+            }
         }
         Operation::Rules {
             applies_to,

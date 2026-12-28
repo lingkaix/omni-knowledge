@@ -505,6 +505,20 @@ pub(crate) fn displace(
     parent.sync_all().map_err(|_| Error::Indeterminate)?;
     recovery.sync_all().map_err(|_| Error::Indeterminate)
 }
+/// Atomically exchange two entries in the same directory so neither name is ever absent.
+pub(crate) fn exchange(dir: &File, first: &str, second: &str) -> Result<(), Error> {
+    #[cfg(target_os = "linux")]
+    let flags = RenameFlags::EXCHANGE;
+    #[cfg(target_os = "macos")]
+    let flags = RenameFlags::SWAP;
+    rustix::fs::renameat_with(dir, first, dir, second, flags).map_err(|_| Error::Io)?;
+    dir.sync_all().map_err(|_| Error::Indeterminate)
+}
+/// Remove a regular file inside a private directory and synchronize the directory.
+pub(crate) fn unlink_file(dir: &File, name: &str) -> Result<(), Error> {
+    rustix::fs::unlinkat(dir, name, AtFlags::empty()).map_err(|_| Error::Io)?;
+    dir.sync_all().map_err(|_| Error::Indeterminate)
+}
 /// Copy only this operation's candidate to an independent, synchronized inode in recovery.
 /// The caller pre-admits both copies and the bounded buffer; failed copies stay visible for recovery.
 /// Return the copy's native version only after checking the complete source and captured digest.

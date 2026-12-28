@@ -2411,6 +2411,7 @@ impl KnowledgeBase {
         let relative = format!("raw/{destination_name}");
         self.owned_path(&relative, false)?;
         let _lock = self.writer_lock()?;
+        knowledge_storage::check_journal_replay_limit(&self.root)?;
         self.prepare_annotation_directory()?;
         let length = fs::metadata(source)
             .context("import source must be a regular file")?
@@ -2584,6 +2585,20 @@ impl KnowledgeBase {
         );
         self.resolve(relative)?;
         self.read_metadata(relative)
+    }
+
+    /// Preview or apply explicit source-tracking journal compaction for one writer stream.
+    pub fn compact_journal(
+        &self,
+        writer: &str,
+        apply: bool,
+    ) -> Result<knowledge_storage::CompactionReport> {
+        storage::compact_journal(self, writer, apply)
+    }
+
+    /// Atomically restore the kept original journal backup produced by `journal-compact --apply`.
+    pub fn undo_compact_journal(&self, writer: &str) -> Result<knowledge_storage::UndoReport> {
+        storage::undo_compact_journal(self, writer)
     }
 
     /// Reconciles all owned files and atomically publishes a complete searchable generation.

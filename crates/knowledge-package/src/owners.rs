@@ -248,7 +248,9 @@ impl<'a, P: WritePolicy> StorageOwner<'a, P> {
     fn storage_error(&mut self, error: knowledge_storage::Error) -> Result<ApplyOutcome, Error> {
         match error {
             knowledge_storage::Error::Conflict => Ok(ApplyOutcome::Conflict),
-            knowledge_storage::Error::Budget => Err(Error::Quota),
+            knowledge_storage::Error::Budget | knowledge_storage::Error::JournalTooLarge { .. } => {
+                Err(Error::Quota)
+            }
             knowledge_storage::Error::Waiting(_) => Err(Error::Waiting),
             knowledge_storage::Error::Admission(error) => Err(admission_error(error)),
             knowledge_storage::Error::Invalid

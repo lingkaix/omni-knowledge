@@ -444,6 +444,65 @@ impl Drop for JsonResources {
         let _ = self.0.finish();
     }
 }
+/// Preview or apply explicit source-tracking journal compaction for one writer stream.
+pub fn compact_journal(
+    kb: &KnowledgeBase,
+    writer: &str,
+    apply: bool,
+) -> Result<knowledge_storage::CompactionReport> {
+    let library_id = kb
+        .config
+        .library_id
+        .as_deref()
+        .context("library lacks library_id; run `omni index` to initialize identity first")?;
+    let before: serde_json::Value = read_json(&kb.root.join(CONFIG_FILE))?;
+    let _lock = if apply { Some(kb.writer_lock()?) } else { None };
+    let store = knowledge_storage::Store::open(
+        &kb.root,
+        library_id,
+        writer,
+        LegacyMetadataOwner {
+            root: kb.root.clone(),
+            before,
+            after: None,
+            library: library_id.to_owned(),
+            source: None,
+        },
+    )?;
+    if apply {
+        Ok(store.apply_compaction()?)
+    } else {
+        Ok(store.preview_compaction()?)
+    }
+}
+
+/// Atomically restore the kept original journal backup produced by `omni journal-compact --apply`.
+pub fn undo_compact_journal(
+    kb: &KnowledgeBase,
+    writer: &str,
+) -> Result<knowledge_storage::UndoReport> {
+    let library_id = kb
+        .config
+        .library_id
+        .as_deref()
+        .context("library lacks library_id; run `omni index` to initialize identity first")?;
+    let before: serde_json::Value = read_json(&kb.root.join(CONFIG_FILE))?;
+    let _lock = kb.writer_lock()?;
+    let store = knowledge_storage::Store::open(
+        &kb.root,
+        library_id,
+        writer,
+        LegacyMetadataOwner {
+            root: kb.root.clone(),
+            before,
+            after: None,
+            library: library_id.to_owned(),
+            source: None,
+        },
+    )?;
+    Ok(store.undo_compaction()?)
+}
+
 /// Install a new import annotation through the existing bootstrap no-clobber writer.
 /// A pointer collision preserves its authored body; this does not turn import into a text edit.
 pub(crate) fn import_pointer(

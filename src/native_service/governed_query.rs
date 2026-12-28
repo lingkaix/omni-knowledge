@@ -1167,7 +1167,9 @@ fn pinned_revision_convention(
     let manifest = snapshot
         .manifest_bounded(limit)
         .map_err(|error| match error {
-            knowledge_storage::Error::Budget => refused_error(wire::ErrorCode::BudgetExhausted),
+            knowledge_storage::Error::Budget | knowledge_storage::Error::JournalTooLarge { .. } => {
+                refused_error(wire::ErrorCode::BudgetExhausted)
+            }
             error => anyhow::Error::from(error),
         })?
         .ok_or_else(|| {

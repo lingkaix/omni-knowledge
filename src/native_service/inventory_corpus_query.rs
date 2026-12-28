@@ -788,8 +788,13 @@ impl NativeTupleQuery {
                 .downcast_ref::<QueryBudgetExhausted>()
                 .copied()
                 .or_else(|| {
-                    (cause.downcast_ref::<knowledge_storage::Error>()
-                        == Some(&knowledge_storage::Error::Budget))
+                    matches!(
+                        cause.downcast_ref::<knowledge_storage::Error>(),
+                        Some(
+                            knowledge_storage::Error::Budget
+                                | knowledge_storage::Error::JournalTooLarge { .. }
+                        )
+                    )
                     .then_some(QueryBudgetExhausted::Other)
                 });
             let loan = match retained {

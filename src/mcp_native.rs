@@ -783,6 +783,7 @@ pub fn index_cli(
     library: &KnowledgeBase,
     options: &crate::IndexOptions,
 ) -> Result<crate::IndexReport> {
+    knowledge_storage::check_journal_replay_limit(&library.root)?;
     if options.embeddings {
         run_governed(library, GovernedOperation::Refresh, &mut io::sink())?;
         return library.index(options);

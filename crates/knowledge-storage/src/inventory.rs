@@ -9,6 +9,9 @@ pub(super) struct Inventory {
     current: usize,
     /// Actual visible evidence directory, not a projection-supplied pathname.
     journal_dir: File,
+    /// Reusable complete scan ID when the current writer's stream already ends at a matching
+    /// complete checkpoint with no trailing observations for `(root.1, backend)`.
+    pub(super) reusable_complete_scan: Option<String>,
 }
 impl Inventory {
     /// Rebuild visible writer evidence with a complete metadata and replay work bound.
@@ -17,9 +20,11 @@ impl Inventory {
         root: (u64, u64),
         backend: &BackendIdentity,
         writer: &str,
+        read_scope: &str,
         dir: &File,
         b: &Bounds,
     ) -> Result<Self, Error> {
+        journal_replay_bytes(dir)?;
         let fd = rustix::fs::openat(
             dir,
             ".",
@@ -33,6 +38,7 @@ impl Inventory {
         let mut bytes = 0u64;
         let mut metadata = 0u64;
         let mut current = None;
+        let mut reusable_complete_scan = None;
         for entry in rustix::fs::Dir::read_from(fd).map_err(|_| Error::Io)? {
             b.check()?;
             let entry = entry.map_err(|_| Error::Io)?;
@@ -71,20 +77,42 @@ impl Inventory {
                     break;
                 };
                 bytes = bytes.checked_add(next - cursor).ok_or(Error::Budget)?;
+                if bytes > MAX_JOURNAL_REPLAY_BYTES {
+                    return Err(Error::JournalTooLarge {
+                        bytes,
+                        limit: MAX_JOURNAL_REPLAY_BYTES,
+                    });
+                }
                 if bytes > b.bytes {
                     return Err(Error::Budget);
                 }
-                if let Some(journal::ReplayItem::Source(observation, proof)) = item
-                    && observation.root == root
-                    && observation.stat.backend == *backend
-                {
-                    projection.save(
-                        &Cached {
-                            observation: *observation,
-                            proof,
-                        },
-                        b,
-                    )?;
+                match item {
+                    Some(journal::ReplayItem::Source(observation, proof))
+                        if observation.root.1 == root.1 && observation.stat.backend == *backend =>
+                    {
+                        if peer == writer {
+                            reusable_complete_scan = None;
+                        }
+                        projection.save(
+                            &Cached {
+                                observation: *observation,
+                                proof,
+                            },
+                            b,
+                        )?;
+                    }
+                    Some(journal::ReplayItem::Checkpoint(checkpoint))
+                        if peer == writer
+                            && checkpoint.root.1 == root.1
+                            && checkpoint.backend == *backend =>
+                    {
+                        if checkpoint.complete && checkpoint.read_scope == read_scope {
+                            reusable_complete_scan = Some(checkpoint.scan);
+                        } else {
+                            reusable_complete_scan = None;
+                        }
+                    }
+                    _ => {}
                 }
                 cursor = next;
             }
@@ -97,6 +125,7 @@ impl Inventory {
             projections,
             current: current.ok_or(Error::Recovery)?,
             journal_dir: dir.try_clone().map_err(|_| Error::Io)?,
+            reusable_complete_scan,
         })
     }
     /// Combine path evidence using actual qualified identity, never a cross-writer timestamp.
@@ -160,6 +189,20 @@ impl Inventory {
             }
         }
         Ok(found)
+    }
+    /// Check whether any writer stream already records this source ID at a different path
+    /// (for example after a `Renamed` observation in this or an earlier scan).
+    pub(super) fn moved_from_path(&self, old: &Observation, b: &Bounds) -> Result<bool, Error> {
+        for projection in &self.projections {
+            b.check()?;
+            if let Some(candidate) = projection.identity(&old.stat, b, &self.journal_dir)?
+                && candidate.observation.source_id == old.source_id
+                && candidate.observation.stat.path != old.stat.path
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
     /// Write only the current writer's disposable frames after its visible append is synchronized.
     pub(super) fn save(&self, value: &Cached, b: &Bounds) -> Result<(), Error> {

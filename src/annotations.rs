@@ -31,6 +31,9 @@ fn holding(memory_bytes: u64, temporary_bytes: u64) -> Result<Holding> {
     }
 }
 
+/// Stated maximum corpus entries reconciled during `omni add`.
+pub(crate) const IMPORT_MAX_FILES: u64 = 16_384;
+
 /// Observe the imported file in the actual M1 journal; path hashes never become source UUIDs.
 fn source(kb: &KnowledgeBase, path: &str, observed_bytes: u64) -> Result<NativeSource> {
     let allowance = observed_bytes.max(64 * 1024 * 1024);
@@ -53,8 +56,8 @@ fn source(kb: &KnowledgeBase, path: &str, observed_bytes: u64) -> Result<NativeS
     let command = wire::decode_request(&serde_json::to_vec(&serde_json::json!({
         "wire_version":1, "request_id":"import-annotations", "command":{
             "op":"refresh", "library_id":service.library_id(), "mount_ids":[],
-            "verification":"full_hash", "embeddings":false, "operation_id":"import-annotations",
-            "budget":{"max_files":1000,"max_bytes":allowance.to_string(),"max_millis":120000,"max_memory_bytes":"536870912"}
+            "verification":"stat_first", "embeddings":false, "operation_id":"import-annotations",
+            "budget":{"max_files":IMPORT_MAX_FILES,"max_bytes":allowance.to_string(),"max_millis":120000,"max_memory_bytes":"536870912"}
         }
     }))?)?.command;
     let permit = service
@@ -71,7 +74,7 @@ fn source(kb: &KnowledgeBase, path: &str, observed_bytes: u64) -> Result<NativeS
             &Preflight {
                 holding: &scratch,
                 budget: Budget {
-                    max_files: 1000,
+                    max_files: IMPORT_MAX_FILES,
                     max_bytes: 64 * 1024 * 1024,
                     max_millis: 120000,
                     max_memory_bytes: 4 * 1024 * 1024,
@@ -80,7 +83,7 @@ fn source(kb: &KnowledgeBase, path: &str, observed_bytes: u64) -> Result<NativeS
         )
     })();
     scratch.finish()?;
-    let (inventory, report) = result?;
+    let (inventory, report) = result.map_err(format_import_reconcile_error)?;
     drop(report);
     let mut offset = 0;
     loop {
@@ -176,4 +179,35 @@ pub(crate) fn imported(
     })();
     credit.finish()?;
     result
+}
+
+fn format_import_reconcile_error(error: anyhow::Error) -> anyhow::Error {
+    if error
+        .downcast_ref::<crate::native_service::IncompleteInventory>()
+        .is_some()
+    {
+        anyhow::anyhow!(
+            "import corpus exceeds the {IMPORT_MAX_FILES}-entry bound; add \"index_exclude\" patterns in omni-knowledge.json or split bulk archives into a nested `omni init` library"
+        )
+    } else {
+        error
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn import_bound_is_16384_and_incomplete_inventory_names_remediation() {
+        assert_eq!(IMPORT_MAX_FILES, 16_384);
+        let msg = format_import_reconcile_error(anyhow::Error::new(
+            crate::native_service::IncompleteInventory,
+        ))
+        .to_string();
+        assert!(msg.contains("16384"), "{msg}");
+        assert!(msg.contains("\"index_exclude\""), "{msg}");
+        assert!(msg.contains("omni-knowledge.json"), "{msg}");
+        assert!(msg.contains("omni init"), "{msg}");
+    }
 }

@@ -136,6 +136,20 @@ pub struct Replay {
     pub complete: bool,
     /// Malformed/truncated/contradictory bytes remain visible for explicit recovery.
     pub issue: Option<Error>,
+    /// Exact writer-local byte offset of each item in `observations`, in matching order.
+    observation_offsets: Vec<u64>,
+    /// Exact writer-local byte offset of each item in `checkpoints`, in matching order.
+    checkpoint_offsets: Vec<u64>,
+}
+impl Replay {
+    /// Exact writer-local byte offsets parallel to `self.observations`.
+    pub fn observation_offsets(&self) -> &[u64] {
+        &self.observation_offsets
+    }
+    /// Exact writer-local byte offsets parallel to `self.checkpoints`.
+    pub fn checkpoint_offsets(&self) -> &[u64] {
+        &self.checkpoint_offsets
+    }
 }
 /// Explicit current reconciliation controls; no timer/daemon or manifest-derived read grant.
 pub struct ReconcileOptions {
@@ -230,7 +244,9 @@ impl Projection {
             return Ok(None);
         };
         let cached: Cached = native::control(&dir, &name, b.control())?;
-        if cached.observation.root != self.root || cached.observation.stat.backend != self.backend {
+        if cached.observation.root.1 != self.root.1
+            || cached.observation.stat.backend != self.backend
+        {
             return Err(Error::Recovery);
         }
         Ok(Some(cached))
@@ -296,6 +312,8 @@ impl Projection {
     }
 }
 /// Hash only reuse-protected qualified file identity, never inode/mtime/content alone.
+/// Recorded OS `volume_id` (`st_dev`) is excluded so a changed device number across reboots
+/// preserves asset identity without altering the on-disk record shape.
 fn identity_key(stat: &StatSnapshot) -> Result<Option<String>, Error> {
     let Some(id) = &stat.file_id else {
         return Ok(None);
@@ -306,11 +324,30 @@ fn identity_key(stat: &StatSnapshot) -> Result<Option<String>, Error> {
     Ok(Some(format!(
         "i-{}",
         hash(
-            serde_json::to_string(id)
+            serde_json::to_string(&(&id.backend, &id.file_id, &id.generation, &id.birth_ns))
                 .map_err(|_| Error::Invalid)?
                 .as_bytes()
         )
     )))
+}
+/// Compare two stat snapshots while ignoring transient OS device numbers in `file_id.volume_id`.
+pub(crate) fn same_stat_ignoring_volume(a: &StatSnapshot, b: &StatSnapshot) -> bool {
+    a.backend == b.backend
+        && a.path == b.path
+        && a.size_bytes == b.size_bytes
+        && a.modified_ns == b.modified_ns
+        && a.changed_ns == b.changed_ns
+        && match (&a.file_id, &b.file_id) {
+            (None, None) => true,
+            (Some(x), Some(y)) => {
+                x.backend == y.backend
+                    && x.file_id == y.file_id
+                    && x.volume_id.is_some() == y.volume_id.is_some()
+                    && x.generation == y.generation
+                    && x.birth_ns == y.birth_ns
+            }
+            _ => false,
+        }
 }
 /// Enumerate immutable metadata frame names under deadline, without an unbounded list allocation.
 fn latest_name(dir: &File, b: &Bounds) -> Result<Option<String>, Error> {
@@ -493,7 +530,9 @@ impl<P: WritePolicy> Store<P> {
         let mut journal =
             journal::Journal::read_bounded(&lane.journal, &self.writer, b.control(), b.bytes)?;
         let mut observations = Vec::new();
+        let mut observation_offsets = Vec::new();
         let mut checkpoints = Vec::new();
+        let mut checkpoint_offsets = Vec::new();
         let mut event_cursors = Vec::new();
         let mut cursor = offset;
         let mut consumed = 0u64;
@@ -505,6 +544,7 @@ impl<P: WritePolicy> Store<P> {
         {
             b.check()?;
             check()?;
+            let record_offset = cursor;
             match journal.next_tracking(cursor, b.control().min(b.memory / 64)) {
                 Ok(Some((next, item))) => {
                     consumed = consumed.checked_add(next - cursor).ok_or(Error::Budget)?;
@@ -514,6 +554,7 @@ impl<P: WritePolicy> Store<P> {
                             return Err(Error::Recovery);
                         }
                         checkpoints.push(checkpoint.clone());
+                        checkpoint_offsets.push(record_offset);
                     }
                     if let Some(journal::ReplayItem::EventCursor(cursor)) = &item {
                         if cursor.backend.library_id != self.library {
@@ -525,7 +566,8 @@ impl<P: WritePolicy> Store<P> {
                         if observation.stat.backend.library_id != self.library {
                             return Err(Error::Recovery);
                         }
-                        observations.push(*observation)
+                        observations.push(*observation);
+                        observation_offsets.push(record_offset);
                     }
                 }
                 Ok(None) => {
@@ -552,6 +594,8 @@ impl<P: WritePolicy> Store<P> {
             read_bytes: journal.read_bytes(),
             complete,
             issue,
+            observation_offsets,
+            checkpoint_offsets,
         })
     }
     /// Stream complete/partial metadata, verify selected actual bytes and append durable identity observations.
@@ -582,9 +626,10 @@ impl<P: WritePolicy> Store<P> {
         {
             return Err(Error::Context);
         }
-        let inventory = Inventory::rebuild(root, &backend, &self.writer, &lane.journal, &b)?;
+        let inventory =
+            Inventory::rebuild(root, &backend, &self.writer, &read_scope, &lane.journal, &b)?;
         let scan = uuid::Uuid::new_v4().to_string();
-        journal.append(&scan, &hash(scan.as_bytes()), None, "reconcile_started")?;
+        let mut wrote_any = false;
         let mut result = Reconciled {
             observed: 0,
             verified: 0,
@@ -619,6 +664,10 @@ impl<P: WritePolicy> Store<P> {
                     v.observation.change != ChangeKind::Deleted
                         && identity_key(&v.observation.stat).ok().flatten().is_some()
                         && identity_key(&v.observation.stat).ok() == identity_key(&stat).ok()
+                        && identity.as_ref().is_none_or(|id_obs| {
+                            id_obs.observation.change != ChangeKind::Deleted
+                                && id_obs.observation.stat.path == stat.path
+                        })
                 });
                 let moved = identity.as_ref().filter(|v| {
                     !v.observation.identity_ambiguous
@@ -633,6 +682,16 @@ impl<P: WritePolicy> Store<P> {
                             })
                 });
                 let prior = matched.or(moved);
+                let identity_ambiguous = identity
+                    .as_ref()
+                    .is_some_and(|v| v.observation.identity_ambiguous)
+                    || mount.link_count(&stat.path, budget, preflight.holding).ok() != Some(1);
+                let stat_unchanged_for_writer = matched.is_some_and(|m| {
+                    m.proof.writer == self.writer
+                        && same_stat_ignoring_volume(&m.observation.stat, &stat)
+                        && m.observation.availability == entry.stat.availability
+                        && m.observation.identity_ambiguous == identity_ambiguous
+                });
                 let source_id = prior
                     .map(|p| p.observation.source_id.clone())
                     .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -677,9 +736,29 @@ impl<P: WritePolicy> Store<P> {
                         }
                     }
                 } else {
-                    result.pending += 1;
+                    if !stat_unchanged_for_writer
+                        || matched
+                            .is_none_or(|m| m.observation.verification != Verification::Verified)
+                    {
+                        result.pending += 1;
+                    }
                     None
                 };
+                let unchanged = stat_unchanged_for_writer
+                    && if options.verify_bytes {
+                        verification == Verification::Verified
+                            && matched.is_some_and(|m| {
+                                m.observation.verification == Verification::Verified
+                                    && m.observation.version.as_ref().map(|v| &v.digest)
+                                        == version.as_ref().map(|v| &v.digest)
+                            })
+                    } else {
+                        true
+                    };
+                if unchanged {
+                    result.observed += 1;
+                    return Ok(());
+                }
                 if prior.is_some_and(|p| {
                     p.observation.version.as_ref().map(|v| &v.digest)
                         != version.as_ref().map(|v| &v.digest)
@@ -693,10 +772,7 @@ impl<P: WritePolicy> Store<P> {
                     root,
                     scan: scan.clone(),
                     source_id,
-                    identity_ambiguous: identity
-                        .as_ref()
-                        .is_some_and(|v| v.observation.identity_ambiguous)
-                        || mount.link_count(&stat.path, budget, preflight.holding).ok() != Some(1),
+                    identity_ambiguous,
                     stat,
                     version,
                     verification,
@@ -705,6 +781,7 @@ impl<P: WritePolicy> Store<P> {
                 };
                 let proof = journal.append_tracking(&scan, &observation)?;
                 inventory.save(&Cached { observation, proof }, &b)?;
+                wrote_any = true;
                 result.observed += 1;
                 Ok(())
             })();
@@ -764,14 +841,7 @@ impl<P: WritePolicy> Store<P> {
                     {
                         continue;
                     }
-                    if inventory
-                        .identity(&old.observation.stat, &b)?
-                        .is_some_and(|v| {
-                            v.observation.scan == scan
-                                && v.observation.source_id == old.observation.source_id
-                                && v.observation.stat.path != old.observation.stat.path
-                        })
-                    {
+                    if inventory.moved_from_path(&old.observation, &b)? {
                         continue;
                     }
                     let current = match mount.stat(&old.observation.stat.path, budget) {
@@ -781,6 +851,7 @@ impl<P: WritePolicy> Store<P> {
                     };
                     if current.availability == Availability::Unavailable(Unavailable::Deleted) {
                         let mut observation = old.observation;
+                        observation.root = root;
                         observation.scan = scan.clone();
                         observation.version = None;
                         observation.verification = Verification::Pending;
@@ -788,6 +859,7 @@ impl<P: WritePolicy> Store<P> {
                         observation.availability = Availability::Unavailable(Unavailable::Deleted);
                         let proof = journal.append_tracking(&scan, &observation)?;
                         inventory.save(&Cached { observation, proof }, &b)?;
+                        wrote_any = true;
                     }
                 }
             }
@@ -801,19 +873,23 @@ impl<P: WritePolicy> Store<P> {
                     Unavailable::Changed,
                 )));
             }
-            journal.append_checkpoint(&Checkpoint {
-                format_version: 1,
-                root,
-                backend: mount.context(),
-                scan: scan.clone(),
-                read_scope: read_scope.clone(),
-                complete: true,
-                observed_at: time::OffsetDateTime::now_utc()
-                    .format(&time::format_description::well_known::Rfc3339)
-                    .map_err(|_| Error::Io)?,
-                schedule: options.schedule,
-            })?;
-            result.last_complete = Some(scan);
+            if !wrote_any && let Some(existing_scan) = inventory.reusable_complete_scan {
+                result.last_complete = Some(existing_scan);
+            } else {
+                journal.append_checkpoint(&Checkpoint {
+                    format_version: 1,
+                    root,
+                    backend: mount.context(),
+                    scan: scan.clone(),
+                    read_scope: read_scope.clone(),
+                    complete: true,
+                    observed_at: time::OffsetDateTime::now_utc()
+                        .format(&time::format_description::well_known::Rfc3339)
+                        .map_err(|_| Error::Io)?,
+                    schedule: options.schedule,
+                })?;
+                result.last_complete = Some(scan);
+            }
         } else {
             journal.append_checkpoint(&Checkpoint {
                 format_version: 1,
