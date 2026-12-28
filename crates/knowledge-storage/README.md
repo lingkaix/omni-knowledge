@@ -42,10 +42,9 @@ A successful save requires actual matching home bytes, actual Git publication an
 Prepare records visible intent before effects, stages exact candidates exclusively and prepares the immutable Git operation.
 Install checks expected full SHA-256 plus native identity/stat, rechecks live claim and current policy immediately before displacement, moves the selected old entry into a no-clobber recovery name, rechecks the displaced bytes and installs the candidate exclusively.
 The installer synchronizes an independent `copy-new-N-<id>` and records its native version in `install-N.json` before the exclusive move.
-Retry reuses a recorded copy only when its identity and bytes match.
-An incomplete attempt without a published copy record stays visible while retry makes a fresh copy from intact `new-N` evidence.
-Confirmed mid-install recovery requires the recorded inode to prove an already installed replacement or addition.
-The complete legacy `installed` marker remains valid with matching current bytes.
+Retry reuses a recorded copy when its verified bytes match, accepts an equal-content result already at the destination, treats a return to base bytes after recorded installation as a human edit (`Error::Conflict`), and checks cross-command recovery by verified byte length and SHA-256 rather than stored OS filesystem numbers while keeping live `(device, inode)` checks within a single running command.
+`Store::last_completed_publication` and `Store::finish_interrupted_head` read and finish the `history` writer's verified `saved_local` receipt so content-based pair verification completes a power-cut head publication before comparing the library folder against History.
+The complete `installed` marker remains valid with matching current bytes.
 Publication re-admits every intent path against current exclusions, selected text root and raw-write policy before Git/native effects, including proposals.
 A competing destination is never overwritten, and no automatic rollback can overwrite a later writer.
 An interrupted/conflicting operation retains original, competing and candidate versions with typed recovery facts.

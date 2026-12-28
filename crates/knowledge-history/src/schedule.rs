@@ -39,7 +39,10 @@ impl ScheduleConsent {
     /// Keep remote and schedule intentions on the same actual native selection, not merely matching IDs.
     fn remote(&self, consent: &RemoteConsent) -> Result<(), Error> {
         if !std::sync::Arc::ptr_eq(&self.owner.selected, &consent.owner.selected)
-            || self.endpoint.as_deref() != Some(&consent.fingerprint())
+            || !self
+                .endpoint
+                .as_deref()
+                .is_some_and(|ep| consent.matches_endpoint(ep))
         {
             return Err(Error::Denied);
         }
@@ -139,9 +142,15 @@ impl History {
     ) -> Result<(HistorySchedule, ScheduleConsent), Error> {
         let call = work.call(self, &consent.owner)?;
         consent.check(self, allow_push, &call)?;
+        let existing_legacy = self
+            .schedule_status(id, &consent.owner)
+            .ok()
+            .filter(|s| s.enabled || s.descriptor.is_some())
+            .and_then(|s| s.endpoint)
+            .filter(|ep| consent.matches_endpoint(ep));
         self.configure_schedule(
             id,
-            Some(consent.fingerprint()),
+            Some(existing_legacy.unwrap_or_else(|| consent.fingerprint())),
             (interval_minutes, allow_push),
             work.key.recipe,
             &consent.owner,
@@ -195,7 +204,7 @@ impl History {
         schedule.check(self, id, &self.schedule_status(id, &schedule.owner)?)?;
         self.submit_schedule(
             id,
-            Some(&consent.fingerprint()),
+            schedule.endpoint.as_deref(),
             schedule,
             queue,
             submission,
@@ -225,7 +234,7 @@ impl History {
         let call = work.call(self, &schedule.owner)?;
         let state = self.schedule_status(id, &schedule.owner)?;
         schedule.check(self, id, &state)?;
-        self.check_scheduled_work(&state, Some(&consent.fingerprint()), work)?;
+        self.check_scheduled_work(&state, schedule.endpoint.as_deref(), work)?;
         let pull = self.pull_remote_call(&state.operation_id, consent, &call)?;
         call.check()?;
         let push = if state.allow_push && pull.relation == RemoteRelation::LocalAhead {

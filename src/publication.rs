@@ -63,11 +63,105 @@ impl WritePolicy for LocalHistoryPolicy {
 pub struct LocalHistory {
     history: History,
     store: Store<LocalHistoryPolicy>,
+    /// Selected manifest library UUID bound to both owners at open.
+    library_id: String,
     /// Exact text root from the manifest bound to both owners at open.
     text_root: String,
     /// Exact OKF convention selected by the admitted manifest at open.
     convention: okf::Convention,
 }
+
+/// Proven relationship between the library folder and the History repository when their states differ.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PairRelation {
+    /// The History repository records or contains a different manifest `library_id`.
+    ForeignHistory(Option<String>),
+    /// Git ancestry in History proves the library folder's state is an ancestor of History's accepted state.
+    LibraryOlder,
+    /// Git ancestry in History proves History's accepted state is an ancestor of the library folder's state.
+    HistoryOlder,
+    /// Neither state is proven to be an ancestor of the other in History.
+    Different,
+}
+
+/// Truthful pair-mismatch report naming the library ID, both states, which side is older or foreign, and what to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairMismatch {
+    /// Selected library folder's manifest UUID.
+    pub library_id: String,
+    /// Last completed publication recorded in the library folder (`None` when never published).
+    pub home_state: Option<Oid>,
+    /// Current accepted revision in the History repository (`None` when empty).
+    pub history_state: Option<Oid>,
+    /// Proven relationship between the two states.
+    pub relation: PairRelation,
+}
+
+impl std::fmt::Display for PairMismatch {
+    /// Format the library ID, both published states, which side is older/foreign/different, and the operator action.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let home = self
+            .home_state
+            .as_ref()
+            .map_or("none (no completed publication)", Oid::as_str);
+        let hist = self.history_state.as_ref().map_or("none", Oid::as_str);
+        let lib = &self.library_id;
+        let state = format!(
+            "(library folder last completed publication: {home}; History accepted state: {hist})"
+        );
+        match &self.relation {
+            PairRelation::ForeignHistory(other) => {
+                let bound = other
+                    .as_deref()
+                    .map_or(String::new(), |id| format!(" bound to library {id}"));
+                write!(
+                    f,
+                    "library {lib} does not match foreign History repository{bound} {state}; point OMNI_HISTORY_ROOT to the matching History repository for library {lib}"
+                )
+            }
+            PairRelation::LibraryOlder => write!(
+                f,
+                "library {lib} folder is at an older published state than History {state}; restore the matching library folder backup at {hist} or restore both folders from the same backup"
+            ),
+            PairRelation::HistoryOlder => write!(
+                f,
+                "History repository for library {lib} is at an older published state than the library folder {state}; restore the matching History repository backup at {home} or restore both folders from the same backup"
+            ),
+            PairRelation::Different => write!(
+                f,
+                "library {lib} folder and History repository are at different published states {state}; select the matching folder pair or restore both folders from the same backup"
+            ),
+        }
+    }
+}
+
+/// Typed classification for local History selection and pair-verification failures.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocalHistoryOpenError {
+    /// The History directory or parent has non-private permissions or belongs to another OS user.
+    NotPrivate,
+    /// The History directory exists without `omni-state/binding.json`.
+    Unbound,
+    /// The library folder and History repository states or library IDs do not match.
+    Pair(PairMismatch),
+}
+
+impl std::fmt::Display for LocalHistoryOpenError {
+    /// Format a redacted public diagnostic naming the cause and next step.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotPrivate => f.write_str(
+                "local History directory must be private (mode 0700) and owned by the current user; fix permissions with chmod 700 or set OMNI_HISTORY_ROOT to a private directory",
+            ),
+            Self::Unbound => f.write_str(
+                "local History repository is not bound; mount the bound History directory or run omni history-bind",
+            ),
+            Self::Pair(mismatch) => mismatch.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for LocalHistoryOpenError {}
 
 /// Accepted commit metadata safe for a local reader shell. Human author and committer
 /// names and emails stay inside the History owner and are never part of this projection.
@@ -125,7 +219,17 @@ impl LocalHistory {
         match kb.root.join("journal/history.jsonl").symlink_metadata() {
             Ok(_) => Ok(true),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                Ok(repository(kb, library)?.is_some())
+                match repository(kb, library) {
+                    Ok(repo) => Ok(repo.is_some()),
+                    // Treat an existing non-private History directory as governed so queries surface a typed Denied refusal.
+                    Err(err)
+                        if err.downcast_ref::<LocalHistoryOpenError>()
+                            == Some(&LocalHistoryOpenError::NotPrivate) =>
+                    {
+                        Ok(true)
+                    }
+                    Err(err) => Err(err),
+                }
             }
             Err(error) => Err(error.into()),
         }
@@ -167,6 +271,7 @@ impl LocalHistory {
         &'a self,
         scope: &'a Scope<'a>,
     ) -> Result<Option<AcceptedSnapshot<'a, LocalHistoryPolicy>>> {
+        self.verify_pair(scope)?;
         Ok(self.store.accepted_snapshot(&self.history, scope)?)
     }
 
@@ -186,6 +291,84 @@ impl LocalHistory {
         Ok(self.history.head(scope.claim)?.as_ref() == Some(revision))
     }
 
+    /// Finish any power-cut head operation first, then verify the library folder's last completed publication matches History's accepted state.
+    pub(crate) fn verify_pair(&self, scope: &Scope<'_>) -> Result<()> {
+        if self.history.has_agent() {
+            let curator = self.history.reopen_curator(scope.claim)?;
+            self.store.finish_interrupted_head(&curator, scope)?;
+        } else {
+            self.store.finish_interrupted_head(&self.history, scope)?;
+        }
+        let home_pub = self.store.last_completed_publication(scope)?;
+        let history_head = self.history.head(scope.claim)?;
+        let foreign = self
+            .history
+            .bound_library_id()
+            .filter(|id| *id != self.library_id)
+            .map(str::to_owned)
+            .or_else(|| {
+                history_head
+                    .as_ref()
+                    .and_then(|oid| manifest_library_at(&self.history, oid, scope.claim))
+                    .filter(|id| id != &self.library_id)
+            });
+        // Prevent using a History repository whose binding or accepted commit manifest belongs to another library.
+        if let Some(other) = foreign {
+            return Err(LocalHistoryOpenError::Pair(PairMismatch {
+                library_id: self.library_id.clone(),
+                home_state: home_pub.and_then(|(_, oid)| oid),
+                history_state: history_head,
+                relation: PairRelation::ForeignHistory(Some(other)),
+            })
+            .into());
+        }
+        let (home_state, expected_head, check_op) = match home_pub {
+            Some((op, oid)) => (oid.clone(), oid, Some(op)),
+            None => (
+                None,
+                self.history.adopted_baseline().flatten().cloned(),
+                None,
+            ),
+        };
+        if expected_head == history_head {
+            if let (Some(op), Some(oid)) = (check_op.as_deref(), history_head.as_ref())
+                && self
+                    .history
+                    .version(oid, scope.claim)?
+                    .attribution
+                    .operation_id
+                    .as_deref()
+                    != Some(op)
+            {
+                return Err(LocalHistoryOpenError::Pair(PairMismatch {
+                    library_id: self.library_id.clone(),
+                    home_state,
+                    history_state: history_head,
+                    relation: PairRelation::Different,
+                })
+                .into());
+            }
+            return Ok(());
+        }
+        // Report "older" only when History Git ancestry proves one state is an ancestor of the other.
+        let relation = match (expected_head.as_ref(), history_head.as_ref()) {
+            (Some(a), Some(b)) if self.history.is_ancestor(a, b, scope.claim)? => {
+                PairRelation::LibraryOlder
+            }
+            (Some(a), Some(b)) if self.history.is_ancestor(b, a, scope.claim)? => {
+                PairRelation::HistoryOlder
+            }
+            _ => PairRelation::Different,
+        };
+        Err(LocalHistoryOpenError::Pair(PairMismatch {
+            library_id: self.library_id.clone(),
+            home_state,
+            history_state: history_head,
+            relation,
+        })
+        .into())
+    }
+
     /// Compose the same configured Git owner with the held native Storage root.
     fn from_selected(
         kb: &KnowledgeBase,
@@ -195,17 +378,27 @@ impl LocalHistory {
         claim: &Claim,
     ) -> Result<Self> {
         if !repo.join("omni-state/binding.json").try_exists()? {
-            bail!("local History repository is not bound; run omni history-bind");
+            return Err(LocalHistoryOpenError::Unbound.into());
         }
         let text_root = policy.context.text_root.clone();
         let convention = policy.convention;
         let history = History::open_configured(repo, &kb.root, &text_root, agent, claim)?;
-        let root = policy.root.try_clone()?;
         let library = policy.context.library_id.clone();
+        if let Some(bound_lib) = history.bound_library_id().filter(|id| *id != library) {
+            return Err(LocalHistoryOpenError::Pair(PairMismatch {
+                library_id: library,
+                home_state: None,
+                history_state: history.head(claim).ok().flatten(),
+                relation: PairRelation::ForeignHistory(Some(bound_lib.to_owned())),
+            })
+            .into());
+        }
+        let root = policy.root.try_clone()?;
         let store = Store::from_selected_directory(&kb.root, root, &library, "history", policy)?;
         Ok(Self {
             history,
             store,
+            library_id: library,
             text_root,
             convention,
         })
@@ -253,6 +446,7 @@ impl LocalHistory {
     /// Draft a single text replacement over the exact current accepted base.
     /// Validation uses the candidate bytes and immutable schema and link targets from that base.
     fn draft(&self, draft: Draft<'_>, scope: &Scope<'_>) -> Result<knowledge_history::Prepared> {
+        self.verify_pair(scope)?;
         self.store.check_path(draft.path, scope)?;
         if self.history.head(scope.claim)?.as_ref() != Some(&draft.base) {
             return Err(Error::Conflict.into());
@@ -362,6 +556,7 @@ impl LocalHistory {
         draft: TextDraft<'_>,
         scope: &Scope<'_>,
     ) -> Result<knowledge_history::Prepared> {
+        self.verify_pair(scope)?;
         self.store.check_path(draft.path, scope)?;
         if self.history.head(scope.claim)?.as_ref() != Some(draft.base) {
             return Err(Error::Conflict.into());
@@ -504,6 +699,7 @@ impl LocalHistory {
         confirmation: &Confirmation,
         scope: &Scope<'_>,
     ) -> Result<Comparison> {
+        self.verify_pair(scope)?;
         let comparison =
             match self
                 .history
@@ -555,6 +751,8 @@ impl LocalHistory {
         confirmation: &Confirmation,
         scope: &Scope<'_>,
     ) -> Result<knowledge_storage::Inspection> {
+        // Re-verify the pair after terminal approval so a state change between display and confirmation refuses before writing.
+        self.verify_pair(scope)?;
         Ok(self
             .store
             .apply_confirmation(&self.history, operation, confirmation, scope)?)
@@ -653,6 +851,53 @@ pub fn run_cli(kb: &KnowledgeBase, command: Command<'_>, output: &mut impl Write
                 !repo.join("omni-state").exists(),
                 "local History is already bound"
             );
+            let preflight_selection = ExistingRepository {
+                git_dir: repo,
+                baseline,
+                placement: GitPlacement::LocalUnsynced,
+            };
+            // Validate repository configuration, SHA-1 format, baseline manifest, and absence of prior app state before prompting or creating files.
+            let (initial_before, marker_bytes) = History::preflight_existing(
+                preflight_selection,
+                &kb.root,
+                &policy.context.text_root,
+                scope.claim,
+            )?;
+            if let Some(other) = marker_bytes
+                .as_deref()
+                .and_then(decode_manifest_library)
+                .filter(|id| id != &policy.context.library_id)
+            {
+                return Err(LocalHistoryOpenError::Pair(PairMismatch {
+                    library_id: policy.context.library_id.clone(),
+                    home_state: None,
+                    history_state: initial_before,
+                    relation: PairRelation::ForeignHistory(Some(other)),
+                })
+                .into());
+            }
+            let preflight_store = Store::from_selected_directory(
+                &kb.root,
+                policy.root.try_clone()?,
+                &policy.context.library_id,
+                "history",
+                LocalHistoryPolicy {
+                    root: policy.root.try_clone()?,
+                    marker: policy.marker.clone(),
+                    context: policy.context.clone(),
+                    convention: policy.convention,
+                },
+            )?;
+            // Prevent binding an empty/fresh History repository to a library folder that already published to another History.
+            if let Some((_, home_oid)) = preflight_store.last_completed_publication(scope)? {
+                return Err(LocalHistoryOpenError::Pair(PairMismatch {
+                    library_id: policy.context.library_id.clone(),
+                    home_state: home_oid,
+                    history_state: initial_before,
+                    relation: PairRelation::Different,
+                })
+                .into());
+            }
             let original_repo = fs::symlink_metadata(repo)?;
             approve(
                 terminal.as_mut().context("owner terminal required")?,
@@ -686,14 +931,21 @@ pub fn run_cli(kb: &KnowledgeBase, command: Command<'_>, output: &mut impl Write
                     && private_directory(repo)?,
                 "selected History repository changed"
             );
-            let history = History::use_existing(
-                ExistingRepository {
-                    git_dir: repo,
-                    baseline,
-                    placement: GitPlacement::LocalUnsynced,
-                },
+            // Prevent binding a baseline branch that moved between displaying the prompt and receiving approval.
+            let (initial_after, _) = History::preflight_existing(
+                preflight_selection,
                 &kb.root,
                 &policy.context.text_root,
+                scope.claim,
+            )?;
+            if initial_after != initial_before {
+                return Err(Error::Conflict.into());
+            }
+            let history = History::use_existing_for_library(
+                preflight_selection,
+                &kb.root,
+                &policy.context.text_root,
+                Some(&policy.context.library_id),
                 OwnerContext {
                     name: name.to_owned(),
                     email: email.to_owned(),
@@ -718,6 +970,7 @@ pub fn run_cli(kb: &KnowledgeBase, command: Command<'_>, output: &mut impl Write
             Command::Bind { .. } => unreachable!(),
             Command::Propose(draft) => write_json(output, &local.draft(draft, scope)?),
             Command::Proposals { after, limit } => {
+                local.verify_pair(scope)?;
                 let page = match local.history.head(scope.claim)? {
                     Some(accepted) => {
                         local
@@ -732,6 +985,7 @@ pub fn run_cli(kb: &KnowledgeBase, command: Command<'_>, output: &mut impl Write
                 write_json(output, &page)
             }
             Command::Diff(proposal) => {
+                local.verify_pair(scope)?;
                 let diff = local.history.proposal_diff(proposal, scope.claim)?;
                 local.check_paths(&diff.comparison.affected_paths, scope)?;
                 write_json(
@@ -776,12 +1030,7 @@ pub fn run_cli(kb: &KnowledgeBase, command: Command<'_>, output: &mut impl Write
                         Ok(())
                     },
                 )?;
-                match local.store.apply_confirmation(
-                    &local.history,
-                    operation,
-                    &confirmation,
-                    scope,
-                ) {
+                match local.apply_confirmed(operation, &confirmation, scope) {
                     Ok(result) => match result.phase {
                         Phase::SavedLocal => {
                             return write_json(
@@ -796,8 +1045,8 @@ pub fn run_cli(kb: &KnowledgeBase, command: Command<'_>, output: &mut impl Write
                         Phase::Conflict => {}
                         _ => return Err(Error::Indeterminate.into()),
                     },
-                    Err(Error::Conflict) => {}
-                    Err(error) => return Err(error.into()),
+                    Err(error) if error.downcast_ref::<Error>() == Some(&Error::Conflict) => {}
+                    Err(error) => return Err(error),
                 }
                 Err(classify_confirmation_conflict(
                     &local,
@@ -1110,6 +1359,27 @@ fn repository(kb: &KnowledgeBase, library: &str) -> Result<Option<PathBuf>> {
     Ok(Some(repo))
 }
 
+/// Decode `library_id` from bounded `omni-knowledge.json` bytes when valid.
+fn decode_manifest_library(bytes: &[u8]) -> Option<String> {
+    ManifestDocument::decode(
+        bytes,
+        ManifestLimits {
+            max_bytes: MARKER_LIMIT,
+        },
+    )
+    .ok()?
+    .metadata()
+    .map(|meta| meta.library_id.clone())
+}
+
+/// Extract the `library_id` from `omni-knowledge.json` committed inside `revision`, when present and valid.
+fn manifest_library_at(history: &History, revision: &Oid, claim: &Claim) -> Option<String> {
+    let raw = history
+        .read_optional_text_bounded(revision, MARKER, MARKER_LIMIT as u64, claim)
+        .ok()??;
+    decode_manifest_library(raw.as_bytes())
+}
+
 /// Require an owned private directory before loading or configuring native History.
 fn private_directory(path: &Path) -> Result<bool> {
     let metadata = match fs::symlink_metadata(path) {
@@ -1117,11 +1387,12 @@ fn private_directory(path: &Path) -> Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error.into()),
     };
-    ensure!(
-        metadata.is_dir()
-            && metadata.uid() == rustix::process::geteuid().as_raw()
-            && metadata.mode() & 0o077 == 0,
-        "local History directory must be private and owner-held"
-    );
+    // Prevent opening a shared or world-readable History directory as a private curator store.
+    if !metadata.is_dir()
+        || metadata.uid() != rustix::process::geteuid().as_raw()
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err(LocalHistoryOpenError::NotPrivate.into());
+    }
     Ok(true)
 }

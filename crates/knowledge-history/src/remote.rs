@@ -228,8 +228,21 @@ impl RemoteConsent {
         }
         Ok(())
     }
-    /// Bind durable recipes to the selected endpoint/ref/effects without storing credentials or paths.
+    /// Bind durable recipes to the selected endpoint/ref/effects without storing credentials, raw paths, or mount device numbers.
     pub(crate) fn fingerprint(&self) -> String {
+        digest(
+            format!(
+                "path:{}:{}:{}:{:?}",
+                digest(self.target.as_os_str().as_encoded_bytes()),
+                self.config,
+                self.reference,
+                self.effects
+            )
+            .as_bytes(),
+        )
+    }
+    /// Reproduce the parent-version endpoint fingerprint so retained `a868203` operations continue while the mount is unchanged.
+    pub(crate) fn legacy_v1_fingerprint(&self) -> String {
         digest(
             format!(
                 "{:?}:{}:{}:{:?}",
@@ -237,6 +250,28 @@ impl RemoteConsent {
             )
             .as_bytes(),
         )
+    }
+    /// Accept either the remount-safe endpoint fingerprint or a retained version-1 fingerprint on the same mount.
+    pub(crate) fn matches_endpoint(&self, stored: &str) -> bool {
+        stored == self.fingerprint() || stored == self.legacy_v1_fingerprint()
+    }
+    /// Accept either the remount-safe push fingerprint or a retained version-1 push fingerprint on the same mount.
+    pub(crate) fn matches_push(
+        &self,
+        stored: &str,
+        candidate: &Oid,
+        expected: Option<&Oid>,
+    ) -> Result<bool, Error> {
+        for ep in [self.fingerprint(), self.legacy_v1_fingerprint()] {
+            if stored
+                == digest(
+                    &serde_json::to_vec(&(ep, candidate, expected)).map_err(|_| Error::Invalid)?,
+                )
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
     /// Build only the already approved file transport, with bounded packs and disabled remote executable hooks.
     fn command(&self, repo: &Path, scratch: &Path, program: &str) -> Command {
@@ -328,7 +363,7 @@ impl History {
         let scratch = self.scratch(call)?;
         if path.exists() {
             let retained = self.read_pull(operation_id)?;
-            if retained.fingerprint != fingerprint {
+            if !consent.matches_endpoint(&retained.fingerprint) {
                 return Err(Error::OperationMismatch);
             }
             self.publish_pull(&retained.result, scratch.path(), call)?;
@@ -479,7 +514,7 @@ impl History {
         let scratch = self.scratch(call)?;
         if path.exists() {
             let intent: PushIntent = load(&path)?;
-            if intent.fingerprint != fingerprint
+            if !consent.matches_push(&intent.fingerprint, candidate, expected)?
                 || &intent.candidate != candidate
                 || intent.expected.as_ref() != expected
             {
@@ -647,7 +682,7 @@ impl History {
         let call = work.call(self, &consent.owner)?;
         consent.check(self, false, &call)?;
         let retained = self.read_pull(&displayed.proposal_id)?;
-        if retained.fingerprint != consent.fingerprint() || retained.result != *displayed {
+        if !consent.matches_endpoint(&retained.fingerprint) || retained.result != *displayed {
             return Err(Error::Conflict);
         }
         if let Some(base) = &displayed.accepted {
@@ -874,7 +909,7 @@ impl History {
         Ok(())
     }
     /// Bounded actual Git ancestry proof; native errors remain errors, never false permission.
-    fn ancestor(
+    pub(super) fn ancestor(
         &self,
         base: &Oid,
         candidate: &Oid,

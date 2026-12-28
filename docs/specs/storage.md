@@ -343,9 +343,9 @@ Do not blindly replay uncertain writes or create duplicate commits.
 For confirmed proposals, derive the file delta from the immutable Git trees of the approved base and candidate.
 Require the selected home bytes to match the approved base before capturing native file witnesses.
 Install that delta and verify the final journal record against the same History integration and operation ID.
-Under the same approval and operation ID, retry installation while Git still proves the exact preparation and every selected file is unstarted, displaced by that operation, or installed by that operation.
+Under the same approval and operation ID, retry installation while Git still proves the exact preparation and every selected file is at the approved base, empty while the approved base stands displaced in `old-N` by that same operation, or at the approved result (all verified by content length and SHA-256 digest rather than stored OS device, inode, or birth numbers).
 Verify the complete set before resuming any file effect.
-Bind each independent install copy to a durable native version before its no-replace move so equal bytes on another inode cannot prove installation.
+An equal-content result file placed at the destination by another writer on a different inode loses nothing and counts as installed, whereas once an entry is recorded as installed, finding the approved base content there later is a person's edit that is preserved as a conflict and neither rewritten nor removed.
 Retain incomplete copy attempts and refuse contradictory evidence.
 
 An accepted read snapshot binds the selected library, the immutable accepted revision and its verified Storage publication record.

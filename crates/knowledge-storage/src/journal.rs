@@ -72,6 +72,18 @@ struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     event_cursor: Option<crate::tracking::EventCursor>,
 }
+/// Summary of one synchronized `saved_local` operation record in a writer's journal stream.
+pub(crate) struct SavedOperationRecord {
+    /// Operation identifier recorded on the `saved_local` line.
+    pub(crate) operation_id: String,
+    /// Normalized operation intent digest.
+    pub(crate) intent_digest: String,
+    /// Published Git commit OID spelling, when non-empty.
+    pub(crate) candidate: Option<String>,
+    /// Exact byte extent and SHA-256 proof of this JSONL line.
+    pub(crate) proof: Proof,
+}
+
 /// Validated metadata-only replay variants; source frames carry their exact visible anchor.
 pub(crate) enum ReplayItem {
     /// One actual source observation.
@@ -750,5 +762,58 @@ impl Journal {
         }
         self.last_sequence()?;
         Ok(())
+    }
+
+    /// Scan this writer's stream sequentially and return its most recent `saved_local` operation record.
+    pub(crate) fn latest_saved_operation(&mut self) -> Result<Option<SavedOperationRecord>, Error> {
+        let total = self.last_sequence()?;
+        if total == 0 {
+            return Ok(None);
+        }
+        let end = self.file.metadata().map_err(|_| Error::Io)?.len();
+        self.file.seek(SeekFrom::Start(0)).map_err(|_| Error::Io)?;
+        let mut reader =
+            BufReader::with_capacity(8192, self.file.try_clone().map_err(|_| Error::Io)?);
+        let (mut line, mut offset, mut expected, mut latest) = (Vec::new(), 0u64, 1u64, None);
+        while offset < end {
+            line.clear();
+            let read = (&mut reader)
+                .take(self.max.checked_add(1).ok_or(Error::Budget)?)
+                .read_until(b'\n', &mut line)
+                .map_err(|_| Error::Io)?;
+            if read > self.max as usize {
+                return Err(Error::Budget);
+            }
+            if read == 0 || line.last() != Some(&b'\n') {
+                return Err(Error::Recovery);
+            }
+            let r: Record = serde_json::from_slice(&line).map_err(|_| Error::Recovery)?;
+            // Prevent skipping or reordering writer records when locating the last completed publication.
+            if r.format_version != 1
+                || r.writer_id != self.writer
+                || r.sequence.parse::<u64>().ok() != Some(expected)
+                || expected.to_string() != r.sequence
+            {
+                return Err(Error::Recovery);
+            }
+            if r.outcome == "saved_local" {
+                latest = Some(SavedOperationRecord {
+                    operation_id: r.operation_id.ok_or(Error::Recovery)?,
+                    intent_digest: r.intent_digest,
+                    candidate: r.candidate,
+                    proof: Proof {
+                        writer: self.writer.clone(),
+                        offset,
+                        length: line.len() as u64,
+                        digest: format!("{:x}", Sha256::digest(&line)),
+                    },
+                });
+            }
+            offset = offset.checked_add(line.len() as u64).ok_or(Error::Budget)?;
+            expected = expected.checked_add(1).ok_or(Error::Budget)?;
+        }
+        (expected - 1 == total)
+            .then_some(latest)
+            .ok_or(Error::Recovery)
     }
 }

@@ -1026,10 +1026,9 @@ impl<P: WritePolicy> Store<P> {
         }
         // Prove the whole set first so a conflict on a later path leaves earlier paths alone.
         // Ordinary explicit install retains its existing per-entry progress semantics.
-        let strict = confirmed && !installed;
         if confirmed {
             for (n, entry) in intent.entries.iter().enumerate() {
-                self.install_entry(&dir, n, entry, strict, work)
+                self.install_entry(&dir, n, entry, installed, true, work)
                     .map_err(install_conflict)?;
             }
         }
@@ -1039,7 +1038,7 @@ impl<P: WritePolicy> Store<P> {
             work.check()?;
             self.live(c)?;
             let path = &entry.expected.path;
-            let mut pending = self.install_entry(&dir, n, entry, strict, work)?;
+            let mut pending = self.install_entry(&dir, n, entry, installed, confirmed, work)?;
             let state = pending.state;
             if state == InstallState::Installed {
                 continue;
@@ -1060,13 +1059,16 @@ impl<P: WritePolicy> Store<P> {
             // Recheck bytes after journal I/O, then policy and native ancestry at the last effect boundary.
             if confirmed {
                 pending = self
-                    .install_entry(&dir, n, entry, strict, work)
+                    .install_entry(&dir, n, entry, installed, true, work)
                     .map_err(install_conflict)?;
                 if pending.state != state {
                     return Err(Error::Conflict);
                 }
             } else if state == InstallState::Unstarted
-                && work.observe(&self.root, path)? != entry.expected.version
+                && !same_optional_bytes(
+                    work.observe(&self.root, path)?.as_ref(),
+                    entry.expected.version.as_ref(),
+                )
             {
                 return Err(Error::Conflict);
             }
@@ -1075,10 +1077,15 @@ impl<P: WritePolicy> Store<P> {
             if state == InstallState::Unstarted
                 && let Some(expected) = &entry.expected.version
             {
+                let live_before = work.observe(&self.root, path)?.ok_or(Error::Conflict)?;
+                if !same_bytes(expected, &live_before) {
+                    return Err(Error::Conflict);
+                }
                 native::displace(&parent, &name, &dir, &format!("old-{n}"))?;
                 let old = work
                     .version(native::regular(&dir, &format!("old-{n}"))?.ok_or(Error::Recovery)?)?;
-                if !same_displaced(expected, &old) {
+                // Prevent accepting a concurrent in-place edit that raced with same-command displacement.
+                if !same_displaced(&live_before, &old) {
                     return Err(Error::Conflict);
                 }
             }
@@ -1115,7 +1122,11 @@ impl<P: WritePolicy> Store<P> {
                 let verified = native::regular(&dir, &name_in_recovery)?
                     .map(|file| work.version(file))
                     .transpose()?;
-                if verified.as_ref() != Some(&copy.version) {
+                // Prevent moving a corrupted or altered recovery copy into the live tree.
+                if !verified
+                    .as_ref()
+                    .is_some_and(|actual| same_bytes(actual, &copy.version))
+                {
                     return Err(Error::Conflict);
                 }
                 check()?;
@@ -1154,14 +1165,14 @@ impl<P: WritePolicy> Store<P> {
         })
     }
 
-    /// Check all home and recovery facts for a single install entry.
-    /// A confirmed mid-install retry needs the copy's native identity for an already moved result.
+    /// Check all home and recovery facts for a single install entry by content rather than stored OS file numbers.
     fn install_entry(
         &self,
         dir: &File,
         n: usize,
         entry: &Entry,
-        strict: bool,
+        already_marked_installed: bool,
+        strict_recovery_error: bool,
         work: &Work<'_>,
     ) -> Result<InstallEntry, Error> {
         let current = work.observe(&self.root, &entry.expected.path)?;
@@ -1171,16 +1182,17 @@ impl<P: WritePolicy> Store<P> {
         let staged = native::regular(dir, &format!("new-{n}"))?
             .map(|file| work.version(file))
             .transpose()?;
+        // Prevent continuing when staged candidate bytes or displaced base bytes in recovery do not match the approved intent.
         if staged.as_ref().map(|version| &version.digest) != entry.digest.as_ref()
             || old.as_ref().is_some_and(|old| {
                 !entry
                     .expected
                     .version
                     .as_ref()
-                    .is_some_and(|expected| same_displaced(expected, old))
+                    .is_some_and(|expected| same_bytes(expected, old))
             })
         {
-            return Err(if strict {
+            return Err(if strict_recovery_error && !already_marked_installed {
                 Error::Conflict
             } else {
                 Error::Recovery
@@ -1199,13 +1211,14 @@ impl<P: WritePolicy> Store<P> {
             None
         };
         let copy_present = if let Some(copy) = &copy {
-            if !staged.as_ref().is_some_and(|version| {
-                version.digest == copy.version.digest && version.length == copy.version.length
-            }) {
+            if !staged
+                .as_ref()
+                .is_some_and(|version| same_bytes(version, &copy.version))
+            {
                 return Err(Error::Conflict);
             }
             if let Some(file) = native::regular(dir, &InstallCopy::name(n, copy.id))? {
-                if work.version(file)? != copy.version {
+                if !same_bytes(&work.version(file)?, &copy.version) {
                     return Err(Error::Conflict);
                 }
                 true
@@ -1215,26 +1228,25 @@ impl<P: WritePolicy> Store<P> {
         } else {
             false
         };
-        let old_displaced = old.is_some();
-        let old_accounts_for_install = entry.expected.version.is_some() == old_displaced;
-        let already = old_accounts_for_install
-            && match (&current, &staged, &copy) {
-                (None, None, None) => true,
-                (Some(now), Some(_), Some(copy)) => {
-                    !copy_present && same_displaced(&copy.version, now)
-                }
-                (Some(now), Some(new), None) if !strict => {
-                    now.length == new.length && now.digest == new.digest
-                }
-                _ => false,
-            };
-        let state = if already {
+        let was_installed = if staged.is_some() {
+            already_marked_installed || (copy.is_some() && !copy_present)
+        } else {
+            already_marked_installed || old.is_some()
+        };
+        let matches_result = match (&current, &staged) {
+            (None, None) => true,
+            (Some(now), Some(new)) => same_bytes(now, new),
+            _ => false,
+        };
+        let matches_base = same_optional_bytes(current.as_ref(), entry.expected.version.as_ref());
+        // Legitimate states are the approved result, the unstarted base, or empty while base stands displaced; reverting to base after install is a human edit and stays untouched.
+        let state = if matches_result {
             InstallState::Installed
-        } else if copy.is_some() && !copy_present {
+        } else if was_installed {
             return Err(Error::Conflict);
-        } else if !old_displaced && current == entry.expected.version {
+        } else if old.is_none() && matches_base {
             InstallState::Unstarted
-        } else if old_displaced && current.is_none() {
+        } else if old.is_some() && current.is_none() {
             InstallState::Displaced
         } else {
             return Err(Error::Conflict);
@@ -1293,8 +1305,12 @@ impl<P: WritePolicy> Store<P> {
             return Err(Error::Conflict);
         }
         if intent.confirmation.is_some() {
+            let installed_marker = Self::installed(&dir, work)?;
             for (n, entry) in intent.entries.iter().enumerate() {
-                if self.install_entry(&dir, n, entry, false, work)?.state != InstallState::Installed
+                if self
+                    .install_entry(&dir, n, entry, installed_marker, false, work)?
+                    .state
+                    != InstallState::Installed
                 {
                     return Err(Error::Conflict);
                 }
@@ -1337,24 +1353,7 @@ impl<P: WritePolicy> Store<P> {
         if !self.matches(&intent, work)? || history.head(scope.claim)? != prepared.candidate {
             return Err(Error::Indeterminate);
         }
-        self.admit_intent(&intent, c, work)?;
-        let proof = journal.append_checked(
-            operation,
-            &intent.fingerprint,
-            prepared.candidate.as_ref().map(|o| o.as_str()),
-            "saved_local",
-            || {
-                self.live(c)?;
-                work.check()
-            },
-        )?;
-        if native::regular(&dir, "saved.json")?.is_none() {
-            self.admit_intent(&intent, c, work)?;
-            native::control_new_checked(&dir, "saved.json", &proof, || {
-                self.live(c)?;
-                work.check()
-            })?;
-        }
+        self.write_saved_receipt(lane, &dir, &intent, &prepared, c, work, true)?;
         Ok(Inspection {
             newly_prepared: false,
             phase: Phase::SavedLocal,
@@ -1665,11 +1664,11 @@ impl<P: WritePolicy> Store<P> {
     }
     /// Validate recovery scope, not declarations as authority; current policy is checked separately.
     fn intent(&self, intent: &Intent, operation: &str) -> Result<(), Error> {
+        // Prevent replaying malformed receipts, wrong operation IDs, or recovery directories from another library.
         if intent.format_version != 1
             || intent.operation_id != operation
             || !component(&intent.writer_id)
             || intent.library_id != self.library
-            || intent.root != native::identity(&self.root)?
             || intent.confirmation.as_ref().is_some_and(|confirmation| {
                 intent.proposal
                     || intent.destination != Destination::Accepted
@@ -1679,6 +1678,175 @@ impl<P: WritePolicy> Store<P> {
             return Err(Error::Recovery);
         }
         Ok(())
+    }
+
+    /// Record `saved_local` (reusing any already-appended proof for this operation) and persist `saved.json`.
+    #[allow(clippy::too_many_arguments)]
+    fn write_saved_receipt(
+        &self,
+        lane: &Lane,
+        dir: &File,
+        intent: &Intent,
+        prepared: &Prepared,
+        context: &WriteContext,
+        work: &Work<'_>,
+        require_live_match: bool,
+    ) -> Result<(), Error> {
+        if native::regular(dir, "saved.json")?.is_some() {
+            return Ok(());
+        }
+        let candidate = prepared.candidate.as_ref().map(|o| o.as_str());
+        let mut journal =
+            journal::Journal::open(&lane.journal, &self.writer, work.control_limit())?;
+        let existing = journal.latest_saved_operation()?.and_then(|rec| {
+            (rec.operation_id == intent.operation_id
+                && rec.intent_digest == intent.fingerprint
+                && rec.candidate.as_deref() == candidate)
+                .then_some(rec.proof)
+        });
+        let proof = match existing {
+            Some(proof) => proof,
+            None => {
+                if !require_live_match && !self.matches(intent, work)? {
+                    return Ok(());
+                }
+                self.admit_intent(intent, context, work)?;
+                journal.append_checked(
+                    &intent.operation_id,
+                    &intent.fingerprint,
+                    candidate,
+                    "saved_local",
+                    || {
+                        self.live(context)?;
+                        work.check()
+                    },
+                )?
+            }
+        };
+        self.admit_intent(intent, context, work)?;
+        native::control_new_checked(dir, "saved.json", &proof, || {
+            self.live(context)?;
+            work.check()
+        })
+    }
+
+    /// Complete the trailing `saved_local` / `saved.json` receipt when a power cut interrupted this folder's already-installed head operation after Git ref advancement.
+    pub fn finish_interrupted_head(
+        &self,
+        history: &History,
+        scope: &Scope<'_>,
+    ) -> Result<(), Error> {
+        let work = self.work(scope)?;
+        work.check()?;
+        let context = self.context()?;
+        if !context.writable {
+            return Ok(());
+        }
+        history.check_home(&self.path)?;
+        let Some(head_oid) = history.head(scope.claim)? else {
+            return Ok(());
+        };
+        // An adopted user baseline commit was not created by Omni and never owns a local publication receipt.
+        if history.adopted_baseline().flatten() == Some(&head_oid) {
+            return Ok(());
+        }
+        match native::directory(&self.root, "journal")
+            .and_then(|journal| native::directory(&journal, "recovery"))
+        {
+            Ok(_) => {}
+            Err(Error::Missing) => return Ok(()),
+            Err(err) => return Err(err),
+        }
+        let Some(operation) = history
+            .version(&head_oid, scope.claim)?
+            .attribution
+            .operation_id
+        else {
+            return Ok(());
+        };
+        let op_hash = hash(operation.as_bytes());
+        // Inspect under a shared lock first so normal concurrent readers never contend for the exclusive writer lock.
+        let read_lane = match self.lock_existing_lane(FileExt::try_lock_shared) {
+            Ok(lane) => lane,
+            Err(Error::Missing) => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        let read_dir = match native::directory(&read_lane.recovery, &op_hash) {
+            Ok(dir) => dir,
+            Err(Error::Missing) => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        if native::regular(&read_dir, "saved.json")?.is_some() {
+            return Ok(());
+        }
+        drop((read_dir, read_lane));
+        let lane = self.existing_lane()?;
+        let dir = native::directory(&lane.recovery, &op_hash)?;
+        if native::regular(&dir, "saved.json")?.is_some() {
+            return Ok(());
+        }
+        let intent: Intent = work.control(&dir, "intent.json")?;
+        self.intent(&intent, &operation)?;
+        if intent.proposal || !Self::installed(&dir, &work)? {
+            return Ok(());
+        }
+        self.begin(&lane, &dir, &intent, &work)?;
+        let prepared =
+            self.verify_prepared(history, &dir, &intent, scope, &work, &context, false)?;
+        if prepared.candidate.as_ref() != Some(&head_oid) {
+            return Err(Error::Recovery);
+        }
+        self.write_saved_receipt(&lane, &dir, &intent, &prepared, &context, &work, false)
+    }
+
+    /// Return the latest verified completed accepted publication recorded in this folder's `history` journal stream.
+    pub fn last_completed_publication(
+        &self,
+        scope: &Scope<'_>,
+    ) -> Result<Option<(String, Option<knowledge_history::Oid>)>, Error> {
+        let work = self.work(scope)?;
+        work.check()?;
+        let _context = self.context()?;
+        let stream_name = format!("{}.jsonl", self.writer);
+        let journal_dir = match native::directory(&self.root, "journal") {
+            Ok(dir) => dir,
+            Err(Error::Missing) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let Some(stream_file) = native::regular(&journal_dir, &stream_name)? else {
+            return Ok(None);
+        };
+        if stream_file.metadata().map_err(|_| Error::Io)?.len() == 0 {
+            return Ok(None);
+        }
+        drop((stream_file, journal_dir));
+        let lane = match self.lock_existing_lane(FileExt::try_lock_shared) {
+            Ok(lane) => lane,
+            Err(Error::Missing) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let mut journal =
+            journal::Journal::read(&lane.journal, &self.writer, work.control_limit())?;
+        let Some(saved) = journal.latest_saved_operation()? else {
+            return Ok(None);
+        };
+        let dir = native::directory(&lane.recovery, &hash(saved.operation_id.as_bytes()))
+            .map_err(|_| Error::Recovery)?;
+        let intent: Intent = work.control(&dir, "intent.json")?;
+        self.intent(&intent, &saved.operation_id)?;
+        // Prevent treating a proposal receipt or mismatched recovery record as a completed accepted publication.
+        if intent.proposal || intent.fingerprint != saved.intent_digest {
+            return Err(Error::Recovery);
+        }
+        self.begin(&lane, &dir, &intent, &work)?;
+        let prepared: Prepared = work.control(&dir, "prepared.json")?;
+        if prepared.candidate.as_ref().map(|oid| oid.as_str()) != saved.candidate.as_deref()
+            || !self.saved_proof(&lane, &dir, &intent, &prepared, &work)?
+        {
+            return Err(Error::Recovery);
+        }
+        work.check()?;
+        Ok(Some((saved.operation_id, prepared.candidate)))
     }
     /// Re-admit every retained path before effects; immutable intent never grants current access.
     fn admit_intent(
@@ -1747,13 +1915,27 @@ fn install_conflict(error: Error) -> Error {
     }
 }
 
-/// Preserve full byte/version evidence across rename's expected ctime change; body drift still refuses.
+/// Preserve full byte/version evidence across rename's expected ctime change within a single running command.
 fn same_displaced(a: &Version, b: &Version) -> bool {
     a.device == b.device
         && a.inode == b.inode
         && a.length == b.length
         && a.modified == b.modified
         && a.digest == b.digest
+}
+
+/// Compare verified content length and SHA-256 digest across commands without relying on stored OS file numbers.
+pub(crate) fn same_bytes(a: &Version, b: &Version) -> bool {
+    a.length == b.length && a.digest == b.digest
+}
+
+/// Compare optional file versions by content length and SHA-256 digest, matching absence to absence.
+fn same_optional_bytes(a: Option<&Version>, b: Option<&Version>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => same_bytes(x, y),
+        _ => false,
+    }
 }
 /// Require only a native single component, never a UUID/identity-format quota.
 fn component(s: &str) -> bool {

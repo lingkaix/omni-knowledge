@@ -292,7 +292,7 @@ impl<P: WritePolicy> Store<P> {
                 return Err(Error::Recovery);
             }
             if native::observe(&self.root, &item.path, b.bytes, b.deadline)?
-                .is_some_and(|v| crate::same_displaced(&v, &staged))
+                .is_some_and(|v| crate::same_bytes(&v, &staged))
             {
                 confirmed.push(item.path.clone());
             }
@@ -359,8 +359,9 @@ impl<P: WritePolicy> Store<P> {
                 &imported.version.digest,
                 "imported",
             )?;
-        if native::observe(&self.root, &imported.path, b.bytes, b.deadline)?
-            != Some(imported.version.clone())
+        // Prevent falsely reporting a completed import when the destination bytes later changed or disappeared.
+        if !native::observe(&self.root, &imported.path, b.bytes, b.deadline)?
+            .is_some_and(|v| crate::same_bytes(&v, &imported.version))
         {
             return Err(Error::Conflict);
         }
@@ -481,7 +482,7 @@ impl<P: WritePolicy> Store<P> {
                 }
                 let current = native::observe(&self.root, &item.path, b.bytes, b.deadline)?;
                 if let Some(v) = current {
-                    if !crate::same_displaced(&v, &staged) {
+                    if !crate::same_bytes(&v, &staged) {
                         return Err(Error::Conflict);
                     }
                 } else {
@@ -637,11 +638,11 @@ impl<P: WritePolicy> Store<P> {
     }
     /// Validate native recovery binding without turning its metadata into current authority.
     fn payload_intent(&self, i: &Payload, operation: &str, kind: &str) -> Result<(), Error> {
+        // Prevent replaying malformed initialization/import payloads or records from another library.
         if i.format_version != 1
             || i.operation_id != operation
             || i.kind != kind
             || i.library_id != self.library
-            || i.root != native::identity(&self.root)?
             || !component(&i.writer_id)
         {
             return Err(Error::Recovery);

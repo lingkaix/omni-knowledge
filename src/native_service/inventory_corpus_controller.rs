@@ -3280,7 +3280,7 @@ impl NativeTupleQuery {
             .chain()
             .find_map(|cause| cause.downcast_ref::<crate::native_service::source::NativeRefusal>())
         {
-            return refusal.0;
+            return refusal.code;
         }
         if budget_context(error) {
             return wire::ErrorCode::BudgetExhausted;
@@ -3333,6 +3333,26 @@ impl NativeTupleQuery {
         }
         wire::ErrorCode::Internal
     }
+    /// Return any redacted public History/pair refusal diagnostic attached to `error`.
+    pub(crate) fn public_refusal_message(error: &anyhow::Error) -> Option<String> {
+        error.chain().find_map(|cause| {
+            cause
+                .downcast_ref::<crate::native_service::source::NativeRefusal>()
+                .and_then(|refusal| refusal.message.clone())
+                .or_else(|| {
+                    cause
+                        .downcast_ref::<crate::publication::LocalHistoryOpenError>()
+                        .map(ToString::to_string)
+                })
+                .or_else(|| {
+                    cause
+                        .downcast_ref::<MethodRunFailure>()
+                        .and_then(MethodRunFailure::stored)
+                        .and_then(Self::public_refusal_message)
+                })
+        })
+    }
+
     /// Returns a fixed public byte/object/millisecond diagnostic without exposing the owning error chain.
     pub(crate) fn data_budget_message(error: &anyhow::Error) -> Option<&'static str> {
         error

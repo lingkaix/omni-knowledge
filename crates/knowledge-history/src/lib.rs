@@ -290,6 +290,9 @@ struct Binding {
     /// Native explicitly selected existing database; metadata does not grant current placement/permission.
     #[serde(default)]
     existing: Option<adopt::ExistingBinding>,
+    /// Optional manifest library UUID tying a bound repository to one library even before its first publication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    library_id: Option<String>,
 }
 /// One durable operation recipe; commit construction is deterministic after this file is synced.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -340,6 +343,10 @@ pub struct History {
     repo: PathBuf,
     /// Canonical visible home selected by the owner.
     home: PathBuf,
+    /// Live repository directory identity captured on open to catch mid-command replacement.
+    live_repo: Identity,
+    /// Live home directory identity captured on open to catch mid-command replacement.
+    live_home: Identity,
     /// Native and human binding.
     binding: Binding,
     /// Trusted current attribution context.
@@ -592,19 +599,24 @@ impl History {
         }
         fs::create_dir(&repo)?;
         let repo = selected_directory(&repo)?;
+        let live_repo = identity(&repo)?;
+        let live_home = identity(&home)?;
         let binding = Binding {
             version: 1,
-            repo: identity(&repo)?,
-            home: identity(&home)?,
+            repo: live_repo.clone(),
+            home: live_home.clone(),
             text_root: text_root.to_owned(),
             name: owner.name.clone(),
             email: owner.email.clone(),
             mode: owner.mode.clone(),
             existing: None,
+            library_id: None,
         };
         let history = Self {
             repo,
             home,
+            live_repo,
+            live_home,
             binding,
             owner,
             runtime: native::Runtime::default(),
@@ -650,8 +662,11 @@ impl History {
         Call::new(claim)?;
         let repo = selected_directory(repo)?;
         let home = selected_directory(home)?;
+        let live_repo = identity(&repo)?;
+        let live_home = identity(&home)?;
         selected_directory(&repo.join("omni-state"))?;
         let binding: Binding = load(&repo.join("omni-state/binding.json"))?;
+        // Refuse mismatched schema, text root, curator attribution, or signing policy before any Git read or write.
         if binding.version != 1
             || binding.text_root != text_root
             || binding.name != owner.name
@@ -663,6 +678,8 @@ impl History {
         let history = Self {
             repo,
             home,
+            live_repo,
+            live_home,
             binding,
             owner,
             runtime: native::Runtime::default(),
@@ -715,6 +732,50 @@ impl History {
         self.validate()?;
         let scratch = self.scratch(&call)?;
         self.reference(ACCEPTED, scratch.path(), &call)
+    }
+
+    /// Return whether this handle carries non-human agent attribution (`owner.agent.is_some()`).
+    pub fn has_agent(&self) -> bool {
+        self.owner.agent.is_some()
+    }
+
+    /// Reopen this configured repository without agent attribution to finish an already-installed curator head receipt.
+    pub fn reopen_curator(&self, claim: &Claim) -> Result<Self, Error> {
+        Self::open_configured(&self.repo, &self.home, &self.binding.text_root, None, claim)
+    }
+
+    /// Return the optional library ID recorded when this repository was bound.
+    pub fn bound_library_id(&self) -> Option<&str> {
+        self.binding.library_id.as_deref()
+    }
+
+    /// Return `Some(initial)` when this repository was adopted from an existing Git baseline, or `None` when created empty.
+    pub fn adopted_baseline(&self) -> Option<Option<&Oid>> {
+        self.binding
+            .existing
+            .as_ref()
+            .map(|existing| existing.initial.as_ref())
+    }
+
+    /// Check whether `older` and `newer` both exist as commits in this repository with `older` an ancestor of `newer`.
+    pub fn is_ancestor(&self, older: &Oid, newer: &Oid, claim: &Claim) -> Result<bool, Error> {
+        let call = Call::new(claim)?;
+        self.validate()?;
+        let scratch = self.scratch(&call)?;
+        for oid in [older, newer] {
+            match self.git(
+                &["cat-file", "-t", oid.as_str()],
+                b"",
+                scratch.path(),
+                None,
+                &call,
+            ) {
+                Ok(kind) if kind == b"commit\n" => {}
+                Ok(_) | Err(Error::Git) => return Ok(false),
+                Err(error) => return Err(error),
+            }
+        }
+        self.ancestor(older, newer, scratch.path(), &call)
     }
 
     /// Prepare and retain a deterministic operation commit without changing home files or target refs.
@@ -1358,20 +1419,22 @@ impl History {
             .map_err(|_| Error::Invalid)
     }
 
-    /// Require the installer's selected native home to match this repository's binding.
+    /// Require the installer's selected native home to match the directory opened by this handle within the command.
     pub fn check_home(&self, home: &Path) -> Result<(), Error> {
-        if identity(home)? != self.binding.home {
+        // Prevent switching the home path to a different live directory mid-command.
+        if identity(home)? != self.live_home {
             return Err(Error::ContextMismatch);
         }
         Ok(())
     }
 
-    /// Recheck native root bindings and all configuration capable of redirecting Git object access.
+    /// Recheck live in-command root descriptors and all configuration capable of redirecting Git object access.
     fn validate(&self) -> Result<(), Error> {
         selected_directory(&self.repo)?;
         selected_directory(&self.home)?;
-        if identity(&self.repo)? != self.binding.repo
-            || identity(&self.home)? != self.binding.home
+        // Prevent replacing either opened directory mid-command or nesting repo and home unsafely.
+        if identity(&self.repo)? != self.live_repo
+            || identity(&self.home)? != self.live_home
             || (self.repo.starts_with(&self.home) && self.binding.existing.is_none())
             || self.home.starts_with(&self.repo)
         {

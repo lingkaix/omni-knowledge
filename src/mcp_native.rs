@@ -1490,10 +1490,12 @@ fn query_error_response(
     cause: &anyhow::Error,
 ) -> wire::Response {
     let mut response = error_response(request_id, code, method);
-    if let wire::Result::Error { error } = &mut response.result
-        && let Some(message) = NativeTupleQuery::data_budget_message(cause)
-    {
-        error.message = message.into();
+    if let wire::Result::Error { error } = &mut response.result {
+        if let Some(message) = NativeTupleQuery::data_budget_message(cause) {
+            error.message = message.into();
+        } else if let Some(message) = NativeTupleQuery::public_refusal_message(cause) {
+            error.message = message;
+        }
     }
     response
 }

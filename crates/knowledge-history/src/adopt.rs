@@ -23,19 +23,62 @@ pub(crate) struct ExistingBinding {
 }
 
 impl History {
-    /// Use actual existing objects/app refs with a private index, preserving user HEAD/branches/index/tracked media.
-    /// Native M6 must establish current ownership/permission and local non-sync placement; these Rust inputs are not wire grants.
-    pub fn use_existing(
+    /// Validate an existing bare Git repository and baseline reference before prompting or creating `omni-state`.
+    pub fn preflight_existing(
         selection: ExistingRepository<'_>,
         home: &Path,
         text_root: &str,
-        owner: OwnerContext,
         claim: &Claim,
-    ) -> Result<Self, Error> {
-        if selection.placement != GitPlacement::LocalUnsynced || owner.agent.is_some() {
+    ) -> Result<(Option<Oid>, Option<Vec<u8>>), Error> {
+        let (repo, _home, call, runtime, _digest, initial) =
+            Self::inspect_existing(selection, home, text_root, claim)?;
+        let scratch = native::Scratch::new(&std::env::temp_dir(), &call)?;
+        if repo.join("omni-state").exists()
+            || actual_ref(&repo, ACCEPTED, scratch.path(), &runtime, &call)?.is_some()
+        {
+            return Err(Error::Conflict);
+        }
+        let Some(oid) = &initial else {
+            return Ok((None, None));
+        };
+        let tree = run(
+            &repo,
+            scratch.path(),
+            &["ls-tree", "-z", oid.as_str(), "--", "omni-knowledge.json"],
+            b"",
+            None,
+            &call,
+            (None, &runtime),
+        )?;
+        let marker = if tree.starts_with(b"100644 blob ") || tree.starts_with(b"100755 blob ") {
+            let spec = format!("{}:omni-knowledge.json", oid.as_str());
+            Some(run(
+                &repo,
+                scratch.path(),
+                &["cat-file", "blob", &spec],
+                b"",
+                None,
+                &call,
+                (None, &runtime),
+            )?)
+        } else {
+            None
+        };
+        Ok((initial, marker))
+    }
+
+    /// Validate the selected bare Git repository, inert configuration, SHA-1 format, and baseline reference before effects.
+    #[allow(clippy::type_complexity)]
+    fn inspect_existing(
+        selection: ExistingRepository<'_>,
+        home: &Path,
+        text_root: &str,
+        claim: &Claim,
+    ) -> Result<(PathBuf, PathBuf, Call, native::Runtime, String, Option<Oid>), Error> {
+        // Prevent adopting a synchronized folder as local History.
+        if selection.placement != GitPlacement::LocalUnsynced {
             return Err(Error::ContextMismatch);
         }
-        validate_owner(&owner)?;
         validate_root(text_root)?;
         if !selection.baseline.starts_with("refs/heads/") || selection.baseline.len() > 4096 {
             return Err(Error::Invalid);
@@ -90,28 +133,64 @@ impl History {
             return Err(Error::Invalid);
         }
         let initial = actual_ref(&repo, selection.baseline, scratch.path(), &runtime, &call)?;
+        Ok((repo, home, call, runtime, digest, initial))
+    }
+
+    /// Use actual existing objects/app refs with a private index, preserving user HEAD/branches/index/tracked media.
+    /// Native M6 must establish current ownership/permission and local non-sync placement; these Rust inputs are not wire grants.
+    pub fn use_existing(
+        selection: ExistingRepository<'_>,
+        home: &Path,
+        text_root: &str,
+        owner: OwnerContext,
+        claim: &Claim,
+    ) -> Result<Self, Error> {
+        Self::use_existing_for_library(selection, home, text_root, None, owner, claim)
+    }
+
+    /// Adopt or re-select an existing bare Git database while recording or verifying an optional manifest `library_id`.
+    pub fn use_existing_for_library(
+        selection: ExistingRepository<'_>,
+        home: &Path,
+        text_root: &str,
+        library_id: Option<&str>,
+        owner: OwnerContext,
+        claim: &Claim,
+    ) -> Result<Self, Error> {
+        if owner.agent.is_some() {
+            return Err(Error::ContextMismatch);
+        }
+        validate_owner(&owner)?;
+        let (repo, home, call, runtime, digest, initial) =
+            Self::inspect_existing(selection, home, text_root, claim)?;
+        let scratch = native::Scratch::new(&std::env::temp_dir(), &call)?;
         let state = repo.join("omni-state");
         if fs::symlink_metadata(&state).is_ok() {
             selected_directory(&state)?;
         }
         let binding_path = state.join("binding.json");
-        let existing = if binding_path.exists() {
+        let (existing, bound_library_id) = if binding_path.exists() {
             let previous: Binding = load(&binding_path)?;
-            if previous.repo != identity(&repo)?
-                || previous.home != identity(&home)?
-                || previous.name != owner.name
+            // Refuse re-adopting a repository bound to another curator, text root, signing mode, or foreign library ID.
+            if previous.name != owner.name
                 || previous.email != owner.email
                 || previous.mode != owner.mode
                 || previous.text_root != text_root
                 || previous.existing.is_none()
+                || matches!((previous.library_id.as_deref(), library_id), (Some(a), Some(b)) if a != b)
             {
                 return Err(Error::ContextMismatch);
             }
             // Re-selecting native configuration never rewinds an already active app history to today's user HEAD.
-            ExistingBinding {
-                config_digest: digest,
-                initial: previous.existing.ok_or(Error::Recovery)?.initial,
-            }
+            (
+                ExistingBinding {
+                    config_digest: digest,
+                    initial: previous.existing.ok_or(Error::Recovery)?.initial,
+                },
+                previous
+                    .library_id
+                    .or_else(|| library_id.map(str::to_owned)),
+            )
         } else {
             if state.exists()
                 || actual_ref(&repo, ACCEPTED, scratch.path(), &runtime, &call)?.is_some()
@@ -123,25 +202,33 @@ impl History {
             std::fs::DirBuilder::new()
                 .mode(0o700)
                 .create(state.join("operations"))?;
-            ExistingBinding {
-                config_digest: digest,
-                initial: initial.clone(),
-            }
+            (
+                ExistingBinding {
+                    config_digest: digest,
+                    initial: initial.clone(),
+                },
+                library_id.map(str::to_owned),
+            )
         };
         drop(scratch);
+        let live_repo = identity(&repo)?;
+        let live_home = identity(&home)?;
         let binding = Binding {
             version: 1,
-            repo: identity(&repo)?,
-            home: identity(&home)?,
+            repo: live_repo.clone(),
+            home: live_home.clone(),
             text_root: text_root.to_owned(),
             name: owner.name.clone(),
             email: owner.email.clone(),
             mode: owner.mode.clone(),
             existing: Some(existing),
+            library_id: bound_library_id,
         };
         let history = Self {
             repo,
             home,
+            live_repo,
+            live_home,
             binding,
             owner,
             runtime,

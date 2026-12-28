@@ -52,6 +52,10 @@ Bind the working tree explicitly; do not put an absolute `.git` redirect file in
 Private indexes and proposal worktrees also live outside sync folders.
 History is durable state, separate from disposable derived cache.
 Moving or remapping a home requires explicit path/identity validation without turning a stored path into authorization.
+A bound library folder and History repository are paired by content rather than stored OS filesystem numbers (device, inode, or birth time): after finishing any already-installed power-cut head operation whose trailing `saved.json` receipt was interrupted, Omni compares the library folder's last completed publication (`journal/history.jsonl` `saved_local` and verified recovery proofs) with History's accepted revision for the manifest `library_id` (or the recorded baseline / both sides empty before the first publication, trusting the person's configured folder pair for a version-1 binding without `library_id` that never published).
+Moving, copying, snapshotting, or restoring both folders together opens directly without any confirmation or conversion command; replacing one side alone refuses, naming the library ID, both published states, which side is older (reported as `"older"` only when Git ancestry in History shows one state is an ancestor of the other, otherwise `"different"`) or `"foreign"`, and what to do.
+Pair verification proves only that both folders are at the same published state: if History is replaced by a copy at the same published state, unpublished proposals that were still waiting and absent from that copy were never published, and when both folders are restored to an older state together, Omni cannot know it without an external authority (which matches restoring a backup).
+Adding the optional `library_id` field to `omni-state/binding.json` leaves earlier version-1 binaries able to parse the binding on the same mount; after a remount those earlier binaries refuse on stored device numbers as before, so rolling back across a remount uses a kept copy.
 Visible home bytes remain authoritative.
 
 If the home is already a user Git repository, offer use-existing or separate omni history.

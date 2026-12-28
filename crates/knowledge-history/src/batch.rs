@@ -108,7 +108,8 @@ impl History {
         call.check()?;
         self.validate()?;
         let actual = backend.root_identity().map_err(backend_error)?;
-        if actual != (self.binding.home.device, self.binding.home.inode) {
+        // Prevent reading external batch files from a mount different from the live home opened by this handle.
+        if actual != (self.live_home.device, self.live_home.inode) {
             return Err(Error::ContextMismatch);
         }
         Ok(())

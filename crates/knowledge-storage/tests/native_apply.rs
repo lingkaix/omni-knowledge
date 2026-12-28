@@ -1096,9 +1096,9 @@ fn confirmed_integration_refuses_unowned_later_page_before_resuming() {
     assert_eq!(history.head(&f.claim).unwrap().as_ref(), Some(&base));
 }
 
-/// Byte equality cannot attribute an independently replaced live inode to the confirmed install.
+/// An equal-content approved result placed on another inode loses nothing, while reverting an already-installed entry back to base is preserved as a human edit.
 #[test]
-fn confirmed_integration_refuses_identical_bytes_on_competing_inode() {
+fn confirmed_integration_accepts_equal_result_bytes_and_preserves_revert_to_base() {
     let f = Fixture::new();
     let history = f.history();
     let (base, confirmation, _) = interrupt_confirmed_install(
@@ -1110,10 +1110,11 @@ fn confirmed_integration_refuses_identical_bytes_on_competing_inode() {
     let path = f.home().join("pages/a.md");
     let displaced = f.parent.path().join("displaced-candidate.md");
     fs::rename(&path, &displaced).unwrap();
-    fs::write(&path, APPROVED_FIRST).unwrap();
-    let store = f.store();
-    let competing_version = store.observe("pages/a.md", &f.scope()).unwrap().unwrap();
 
+    // Reverting an already-installed entry back to base content is treated as a human edit and never overwritten.
+    fs::write(&path, b"base a\n").unwrap();
+    let store = f.store();
+    let reverted_version = store.observe("pages/a.md", &f.scope()).unwrap().unwrap();
     assert_confirmation_conflict(store.apply_confirmation(
         &history,
         INTERRUPTED_OPERATION,
@@ -1122,11 +1123,27 @@ fn confirmed_integration_refuses_identical_bytes_on_competing_inode() {
     ));
     assert_eq!(
         store.observe("pages/a.md", &f.scope()).unwrap(),
+        Some(reverted_version)
+    );
+    assert_eq!(fs::read(f.home().join("pages/b.md")).unwrap(), b"base b\n");
+    assert_eq!(history.head(&f.claim).unwrap().as_ref(), Some(&base));
+
+    // Restoring the exact approved result bytes on a different inode loses nothing and allows recovery to finish.
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, APPROVED_FIRST).unwrap();
+    let competing_version = store.observe("pages/a.md", &f.scope()).unwrap().unwrap();
+    let resumed = store
+        .apply_confirmation(&history, INTERRUPTED_OPERATION, &confirmation, &f.scope())
+        .unwrap();
+    assert_eq!(resumed.phase, Phase::SavedLocal);
+    assert_eq!(
+        store.observe("pages/a.md", &f.scope()).unwrap(),
         Some(competing_version)
     );
     assert_eq!(fs::read_to_string(displaced).unwrap(), APPROVED_FIRST);
-    assert_eq!(fs::read(f.home().join("pages/b.md")).unwrap(), b"base b\n");
-    assert_eq!(history.head(&f.claim).unwrap().as_ref(), Some(&base));
+    let integrated = resumed.prepared.and_then(|prepared| prepared.candidate);
+    assert!(integrated.is_some() && integrated.as_ref() != Some(&base));
+    assert_eq!(history.head(&f.claim).unwrap(), integrated);
 }
 
 /// A partial disposable copy is retained while the same operation completes from its intact stage.
