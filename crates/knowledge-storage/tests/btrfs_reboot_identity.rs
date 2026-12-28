@@ -1,4 +1,4 @@
-//! Deciding tests for btrfs reboot-safe volume identity, snapshot refusal, and offline conversion.
+//! Deciding tests for btrfs reboot-safe volume identity, snapshot refusal, and legacy v1 refusal.
 #![cfg(unix)]
 
 use knowledge_core::{
@@ -6,7 +6,10 @@ use knowledge_core::{
     backend::Budget,
     data::ContentDigest,
     jobs::*,
-    volume::{VolumeIdentity, install_test_observer, os_durable_identity},
+    volume::{
+        VolumeIdentity, install_test_observer, install_test_raw_device_observer,
+        os_durable_identity, raw_device,
+    },
 };
 use knowledge_history::{
     Change, Confirmation, Destination, Error as HistoryError, ExistingRepository, GitPlacement,
@@ -339,7 +342,7 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
-/// Device numbers changing between commands on btrfs: open, publish preview, interrupt at each durable step, renumber again, and repeat the exact same confirmation into one publication.
+/// Simulated reboot with changing observed raw `st_dev` on btrfs: open, publish preview, interrupt at each durable step, renumber again, repeat the exact same confirmation into one publication, and verify persisted root, expected entry, and install proof hold durable `f_fsid` distinct from `st_dev`.
 #[test]
 fn btrfs_device_renumbering_reopens_publishes_and_recovers_every_durable_step() {
     const REPO_FSID: u64 = 0x7fce_f52a_cb95_41f5;
@@ -349,26 +352,48 @@ fn btrfs_device_renumbering_reopens_publishes_and_recovers_every_durable_step() 
     let f2 = Fixture::new();
     let repo_path = f2.repo();
     let home_path = f2.home();
-    let home2_ino = fs::symlink_metadata(&home_path).unwrap().ino();
-    let dev_epoch = Arc::clone(&simulated_st_dev);
+    let home2_meta = fs::symlink_metadata(&home_path).unwrap();
+    let home2_ino = home2_meta.ino();
+    let real_home_dev = home2_meta.dev();
+    let real_repo_dev = fs::symlink_metadata(repo_path.parent().unwrap())
+        .unwrap()
+        .dev();
+    assert_ne!(HOME_FSID, real_home_dev);
+    assert_ne!(REPO_FSID, real_repo_dev);
+
+    let dev_for_raw = Arc::clone(&simulated_st_dev);
+    let _raw_obs = install_test_raw_device_observer(move |meta| {
+        if meta.dev() == real_home_dev || meta.dev() == real_repo_dev {
+            dev_for_raw.load(Ordering::Acquire)
+        } else {
+            meta.dev()
+        }
+    });
+    let repo2_ino = Arc::new(AtomicU64::new(0));
+    let repo2_ino_obs = Arc::clone(&repo2_ino);
     let _obs2 = install_test_observer(move |file| {
         let meta = file.metadata()?;
-        // Touch dev_epoch to prove changing st_dev across commands never changes durable f_fsid.
-        let _cur_dev = dev_epoch.load(Ordering::Acquire);
-        let fsid = if meta.ino() == home2_ino {
-            HOME_FSID
-        } else {
-            REPO_FSID
-        };
+        let r_ino = repo2_ino_obs.load(Ordering::Acquire);
+        let fsid =
+            if meta.ino() == home2_ino || meta.is_file() || (r_ino != 0 && meta.ino() != r_ino) {
+                HOME_FSID
+            } else {
+                REPO_FSID
+            };
         Ok(VolumeIdentity {
             device: fsid,
             inode: meta.ino(),
             btrfs: true,
         })
     });
+    assert_eq!(raw_device(&fs::symlink_metadata(&home_path).unwrap()), 52);
 
     // Observe initial btrfs init + binding.json v2.
     let h = History::init(&repo_path, &home_path, "pages", f2.owner(), &f2.claim).unwrap();
+    repo2_ino.store(
+        fs::symlink_metadata(&repo_path).unwrap().ino(),
+        Ordering::Release,
+    );
     let b = read_binding(&repo_path);
     assert_eq!(b["version"], 2);
     assert_eq!(b["repo"]["device"], REPO_FSID);
@@ -381,8 +406,9 @@ fn btrfs_device_renumbering_reopens_publishes_and_recovers_every_durable_step() 
     let rev1 = h.head(&f2.claim).unwrap().unwrap();
     drop((h, store));
 
-    // Simulate reboot #1: st_dev changes 52 -> 77; direct open, open_configured, and accepted_snapshot work.
+    // Simulate reboot #1: observed raw st_dev changes 52 -> 77; direct open, open_configured, and accepted_snapshot work.
     simulated_st_dev.store(77, Ordering::Release);
+    assert_eq!(raw_device(&fs::symlink_metadata(&home_path).unwrap()), 77);
     let h = History::open(&repo_path, &home_path, "pages", f2.owner(), &f2.claim).unwrap();
     let h_cfg = History::open_configured(&repo_path, &home_path, "pages", None, &f2.claim).unwrap();
     let store = f2.store();
@@ -417,11 +443,27 @@ fn btrfs_device_renumbering_reopens_publishes_and_recovers_every_durable_step() 
     let rec_dir = home_path.join("journal/recovery").join(&op_hash);
     // Run apply_confirmation once to completion on a fresh proposal first, then test each mid-step.
     simulated_st_dev.store(91, Ordering::Release);
+    assert_eq!(raw_device(&fs::symlink_metadata(&home_path).unwrap()), 91);
     let res2 = store
         .apply_confirmation(&h, op_v2, &conf_v2, &f2.scope())
         .unwrap();
     assert_eq!(res2.phase, Phase::SavedLocal);
     assert!(rec_dir.join("saved.json").is_file());
+    // Independently assert persisted intent root, expected entry, and install proof hold durable HOME_FSID (not raw st_dev).
+    let intent_v2: Value =
+        serde_json::from_slice(&fs::read(rec_dir.join("intent.json")).unwrap()).unwrap();
+    assert_eq!(intent_v2["root"][0], HOME_FSID);
+    assert_ne!(intent_v2["root"][0], 91);
+    assert_ne!(intent_v2["root"][0], real_home_dev);
+    assert_eq!(
+        intent_v2["entries"][0]["expected"]["version"]["device"],
+        HOME_FSID
+    );
+    let install_v2: Value =
+        serde_json::from_slice(&fs::read(rec_dir.join("install-0.json")).unwrap()).unwrap();
+    assert_eq!(install_v2["version"]["device"], HOME_FSID);
+    assert_ne!(install_v2["version"]["device"], 91);
+    assert_ne!(install_v2["version"]["device"], real_home_dev);
     let rev2 = h.head(&f2.claim).unwrap().unwrap();
     assert_ne!(rev2, rev1);
     assert_eq!(
@@ -608,8 +650,12 @@ fn btrfs_device_renumbering_reopens_publishes_and_recovers_every_durable_step() 
         }
         drop((h_cur, s_cur));
 
-        // Simulate reboot: change st_dev again, reopen cleanly, repeat exact same confirmation.
+        // Simulate reboot: change observed raw st_dev again, reopen cleanly, repeat exact same confirmation.
         simulated_st_dev.store(*next_dev, Ordering::Release);
+        assert_eq!(
+            raw_device(&fs::symlink_metadata(&home_path).unwrap()),
+            *next_dev
+        );
         let h_retry =
             History::open_configured(&repo_path, &home_path, "pages", None, &f2.claim).unwrap();
         let s_retry = f2.store();
@@ -617,6 +663,19 @@ fn btrfs_device_renumbering_reopens_publishes_and_recovers_every_durable_step() 
             .apply_confirmation(&h_retry, &conf_op, &conf, &f2.scope())
             .unwrap();
         assert_eq!(retried.phase, Phase::SavedLocal, "stage {stage}");
+        let op_intent: Value =
+            serde_json::from_slice(&fs::read(op_dir.join("intent.json")).unwrap()).unwrap();
+        assert_eq!(op_intent["root"][0], HOME_FSID, "stage {stage} root");
+        assert_eq!(
+            op_intent["entries"][0]["expected"]["version"]["device"], HOME_FSID,
+            "stage {stage} expected entry device"
+        );
+        let op_install: Value =
+            serde_json::from_slice(&fs::read(op_dir.join("install-0.json")).unwrap()).unwrap();
+        assert_eq!(
+            op_install["version"]["device"], HOME_FSID,
+            "stage {stage} install proof device"
+        );
         assert_eq!(
             h_retry.head(&f2.claim).unwrap().unwrap(),
             completed_head,
@@ -791,6 +850,20 @@ fn snapshot_changed_inode_and_unavailable_lookup_refused_without_mutation() {
     home_fsid.store(0x5555_6666_7777_8888, Ordering::Release);
 
     // Case B: Snapshot of repo alone (same path, same files, same inode, same st_dev, new f_fsid).
+    // Replacing History under an open handle must refuse Store::apply for a fresh new page BEFORE creating any lane/recovery files, and repeating the same request after putting the original back must succeed.
+    let new_page_req = Request {
+        operation_id: "op-new-page-after-repo-swap".into(),
+        base: Some(rev1.clone()),
+        destination: Destination::Accepted,
+        changes: vec![Change {
+            path: "pages/brand-new.md".into(),
+            text: Some("fresh page\n".into()),
+        }],
+    };
+    let new_page_expected = [Expected {
+        path: "pages/brand-new.md".into(),
+        version: None,
+    }];
     repo_fsid.store(0xdddd_eeee_ffff_0001, Ordering::Release);
     assert_eq!(
         History::open(&repo_path, &home_path, "pages", f.owner(), &f.claim).err(),
@@ -800,7 +873,19 @@ fn snapshot_changed_inode_and_unavailable_lookup_refused_without_mutation() {
         History::open_configured(&repo_path, &home_path, "pages", None, &f.claim).err(),
         Some(HistoryError::ContextMismatch)
     );
+    assert_eq!(
+        h.check_home(&home_path).err(),
+        Some(HistoryError::ContextMismatch)
+    );
     assert!(s.accepted_snapshot(&h, &f.scope()).is_err());
+    assert!(
+        s.apply(&h, &new_page_req, &new_page_expected, &f.scope())
+            .is_err()
+    );
+    assert!(
+        s.prepare(&h, &new_page_req, &new_page_expected, &f.scope())
+            .is_err()
+    );
     assert!(
         s.apply_confirmation(&h, "op-refused-repo-snap", &conf, &f.scope())
             .is_err()
@@ -808,15 +893,47 @@ fn snapshot_changed_inode_and_unavailable_lookup_refused_without_mutation() {
     assert_eq!(tree_snapshot(&repo_path), repo_before);
     assert_eq!(tree_snapshot(&home_path), home_before);
     repo_fsid.store(0x1111_2222_3333_4444, Ordering::Release);
+    // Putting the original repo back lets the exact same Store::apply request succeed without stranding.
+    let retried_new_page = s
+        .apply(&h, &new_page_req, &new_page_expected, &f.scope())
+        .unwrap();
+    assert_eq!(retried_new_page.phase, Phase::SavedLocal);
+    assert_eq!(
+        fs::read_to_string(home_path.join("pages/brand-new.md")).unwrap(),
+        "fresh page\n"
+    );
+    let rev_after_new_page = h.head(&f.claim).unwrap().unwrap();
+    let repo_before = tree_snapshot(&repo_path);
+    let home_before = tree_snapshot(&home_path);
 
     // Case C: One changed inode on home (even with matching f_fsid).
     home_ino_override.store(home_ino.wrapping_add(1), Ordering::Release);
-    assert_all_entrances_refuse(false);
+    assert_eq!(
+        History::open(&repo_path, &home_path, "pages", f.owner(), &f.claim).err(),
+        Some(HistoryError::ContextMismatch)
+    );
+    assert_eq!(
+        History::open_configured(&repo_path, &home_path, "pages", None, &f.claim).err(),
+        Some(HistoryError::ContextMismatch)
+    );
+    assert!(s.accepted_snapshot(&h, &f.scope()).is_err());
+    assert_eq!(tree_snapshot(&repo_path), repo_before);
+    assert_eq!(tree_snapshot(&home_path), home_before);
     home_ino_override.store(home_ino, Ordering::Release);
 
     // Case D: Unavailable volume identity lookup fails closed.
     fail_lookup.store(true, Ordering::Release);
-    assert_all_entrances_refuse(true);
+    assert_eq!(
+        History::open(&repo_path, &home_path, "pages", f.owner(), &f.claim).err(),
+        Some(HistoryError::Io)
+    );
+    assert_eq!(
+        History::open_configured(&repo_path, &home_path, "pages", None, &f.claim).err(),
+        Some(HistoryError::Io)
+    );
+    assert!(s.accepted_snapshot(&h, &f.scope()).is_err());
+    assert_eq!(tree_snapshot(&repo_path), repo_before);
+    assert_eq!(tree_snapshot(&home_path), home_before);
     fail_lookup.store(false, Ordering::Release);
 
     // Restored original pair works again cleanly.
@@ -839,7 +956,7 @@ fn snapshot_changed_inode_and_unavailable_lookup_refused_without_mutation() {
     );
     let swap_req = Request {
         operation_id: "op-equal-bytes-new-inode".into(),
-        base: Some(rev1.clone()),
+        base: Some(rev_after_new_page),
         destination: Destination::Accepted,
         changes: vec![Change {
             path: "pages/a.md".into(),
@@ -861,15 +978,16 @@ fn snapshot_changed_inode_and_unavailable_lookup_refused_without_mutation() {
     );
 }
 
-/// Unconverted btrfs version 1 library is refused on opening with actionable guidance; the offline conversion script refuses unfinished operations, preserves every old member, updates finished publication intent.root, is repeatable, and allows historical reads and new publishes.
+/// An older version 1 btrfs binding is refused on opening with a truthful message and zero mutation, even when live `st_dev` matches numerically.
 #[test]
-fn legacy_btrfs_v1_refused_and_offline_conversion_works_repeatably() {
+fn legacy_btrfs_v1_refused_without_mutation() {
+    const EXPECTED_REFUSAL: &str = "this library's bookkeeping was made before volume identities were stored; it must be moved over once by the supervised step; nothing was changed";
+
     // Run on real btrfs when the workspace sits on btrfs (as on this host).
     let target_dir = workspace_root().join("target");
     fs::create_dir_all(&target_dir).unwrap();
     let target_vol = os_durable_identity(&File::open(&target_dir).unwrap()).unwrap();
     if !target_vol.btrfs {
-        // On non-btrfs hosts (e.g., ext4/macOS CI), still verify LegacyBtrfsBinding refusal via observer.
         let f = Fixture::new();
         let h = History::init(&f.repo(), &f.home(), "pages", f.owner(), &f.claim).unwrap();
         drop(h);
@@ -886,7 +1004,7 @@ fn legacy_btrfs_v1_refused_and_offline_conversion_works_repeatably() {
             .err()
             .unwrap();
         assert_eq!(err, HistoryError::LegacyBtrfsBinding);
-        assert!(err.to_string().contains("convert-btrfs-binding.py"));
+        assert!(err.to_string().contains(EXPECTED_REFUSAL), "{err}");
         return;
     }
 
@@ -902,138 +1020,37 @@ fn legacy_btrfs_v1_refused_and_offline_conversion_works_repeatably() {
         &f.scope(),
         "op-pre",
         "pages/pre.md",
-        "before conversion\n",
+        "before volume identity\n",
     );
-    let rev_pre = h.head(&f.claim).unwrap().unwrap();
     drop((h, s));
 
-    // Rewrite binding.json and the finished intent.json to simulate a genuine pre-change v1 btrfs library
-    // (including raw st_dev matching today's live st_dev AND an extra unknown member in binding.json).
+    // Simulate a pre-change v1 btrfs binding whose raw st_dev matches today's live st_dev.
     let raw_repo_dev = fs::symlink_metadata(&repo).unwrap().dev();
     let raw_home_dev = fs::symlink_metadata(&home).unwrap().dev();
-    let home_ino = fs::symlink_metadata(&home).unwrap().ino();
     let binding_path = repo.join("omni-state/binding.json");
     let mut legacy_binding = read_binding(&repo);
     legacy_binding["version"] = Value::from(1);
     legacy_binding["repo"]["device"] = Value::from(raw_repo_dev);
     legacy_binding["home"]["device"] = Value::from(raw_home_dev);
-    legacy_binding["extra_retained_member"] = Value::from("keep-me");
     fs::write(&binding_path, serde_json::to_vec(&legacy_binding).unwrap()).unwrap();
 
-    let op_dir = home.join("journal/recovery").join(sha256_hex(b"op-pre"));
-    let intent_path = op_dir.join("intent.json");
-    let mut legacy_intent: Value =
-        serde_json::from_slice(&fs::read(&intent_path).unwrap()).unwrap();
-    let original_fingerprint = legacy_intent["fingerprint"].as_str().unwrap().to_owned();
-    legacy_intent["root"] = serde_json::json!([raw_home_dev, home_ino]);
-    fs::write(&intent_path, serde_json::to_vec(&legacy_intent).unwrap()).unwrap();
+    let repo_before = tree_snapshot(&repo);
+    let home_before = tree_snapshot(&home);
 
-    // 1. Ordinary open refuses v1 btrfs library even though st_dev matches numerically!
-    let err = History::open_configured(&repo, &home, "pages", None, &f.claim)
-        .err()
-        .expect("v1 btrfs library must be refused");
-    assert_eq!(err, HistoryError::LegacyBtrfsBinding);
-    let msg = err.to_string();
-    assert!(msg.contains("version 1"), "{msg}");
-    assert!(msg.contains("convert-btrfs-binding.py"), "{msg}");
-    assert_eq!(
-        read_binding(&repo)["version"],
-        1,
-        "open must never auto-convert"
-    );
-
-    let script = workspace_root().join("scripts/convert-btrfs-binding.py");
-
-    // 2. Conversion refuses while an operation is unfinished (missing saved.json).
-    let saved_bytes = fs::read(op_dir.join("saved.json")).unwrap();
-    fs::remove_file(op_dir.join("saved.json")).unwrap();
-    let refused = Command::new("python3")
-        .arg(&script)
-        .args([
-            "--repo",
-            repo.to_str().unwrap(),
-            "--home",
-            home.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(!refused.status.success(), "must refuse while unfinished");
+    for err in [
+        History::open(&repo, &home, "pages", f.owner(), &f.claim)
+            .err()
+            .expect("open must refuse v1 btrfs binding"),
+        History::open_configured(&repo, &home, "pages", None, &f.claim)
+            .err()
+            .expect("open_configured must refuse v1 btrfs binding"),
+    ] {
+        assert_eq!(err, HistoryError::LegacyBtrfsBinding);
+        assert!(err.to_string().contains(EXPECTED_REFUSAL), "{err}");
+    }
     assert_eq!(read_binding(&repo)["version"], 1);
-    fs::write(op_dir.join("saved.json"), &saved_bytes).unwrap();
-
-    // 3. Offline conversion succeeds once, preserves every old member, and keeps intent fingerprint untouched.
-    let converted = Command::new("python3")
-        .arg(&script)
-        .args([
-            "--repo",
-            repo.to_str().unwrap(),
-            "--home",
-            home.to_str().unwrap(),
-            "--expected-old-repo-dev",
-            &raw_repo_dev.to_string(),
-            "--expected-old-home-dev",
-            &raw_home_dev.to_string(),
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        converted.status.success(),
-        "conversion failed: {}",
-        String::from_utf8_lossy(&converted.stderr)
-    );
-    let after_binding = read_binding(&repo);
-    assert_eq!(after_binding["version"], 2);
-    assert_eq!(after_binding["extra_retained_member"], "keep-me");
-    assert_eq!(after_binding["text_root"], "pages");
-    assert_eq!(after_binding["name"], "Curator");
-    let after_intent: Value = serde_json::from_slice(&fs::read(&intent_path).unwrap()).unwrap();
-    assert_eq!(after_intent["fingerprint"], original_fingerprint);
-
-    // 4. Conversion is repeatable (idempotent on second run).
-    let repeat = Command::new("python3")
-        .arg(&script)
-        .args([
-            "--repo",
-            repo.to_str().unwrap(),
-            "--home",
-            home.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        repeat.status.success(),
-        "repeat failed: {}",
-        String::from_utf8_lossy(&repeat.stderr)
-    );
-    let repeat_json: Value = serde_json::from_slice(&repeat.stdout).unwrap();
-    assert_eq!(repeat_json["status"], "already_converted");
-
-    // 5. Converted library opens, reads pre-conversion snapshot, and publishes a new revision.
-    let h2 = History::open_configured(&repo, &home, "pages", None, &f.claim).unwrap();
-    let s2 = f.store();
-    let scope = f.scope();
-    let snap = s2
-        .accepted_snapshot_at(&h2, &scope, &rev_pre)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        snap.page("pages/pre.md").unwrap().as_deref(),
-        Some("before conversion\n")
-    );
-    drop(snap);
-    publish_direct(
-        &s2,
-        &h2,
-        &scope,
-        "op-post",
-        "pages/post.md",
-        "after conversion\n",
-    );
-    let snap_now = s2.accepted_snapshot(&h2, &scope).unwrap().unwrap();
-    assert_eq!(
-        snap_now.page("pages/post.md").unwrap().as_deref(),
-        Some("after conversion\n")
-    );
+    assert_eq!(tree_snapshot(&repo), repo_before);
+    assert_eq!(tree_snapshot(&home), home_before);
 }
 
 /// Non-btrfs filesystems remain unchanged (version 1, st_dev changes still refuse), and a mixed pair (one btrfs root, one non-btrfs root) enforces each root's own rule independently.
@@ -1118,9 +1135,9 @@ fn non_btrfs_unchanged_and_mixed_pair_independent() {
     let _ = home_ino;
 }
 
-/// Real btrfs subvolumes and real btrfs snapshots end-to-end (plus History::use_existing and LocalMount root identity on real btrfs) with zero test hooks active.
+/// Real btrfs subvolumes, real btrfs snapshots (including replacing History under an open handle), and History::use_existing on real btrfs with zero test hooks active.
 #[test]
-fn real_btrfs_subvolumes_snapshots_use_existing_and_external_batch() {
+fn real_btrfs_subvolumes_snapshots_and_use_existing() {
     let target_dir = workspace_root().join("target");
     fs::create_dir_all(&target_dir).unwrap();
     let target_vol = os_durable_identity(&File::open(&target_dir).unwrap()).unwrap();
@@ -1185,7 +1202,7 @@ fn real_btrfs_subvolumes_snapshots_use_existing_and_external_batch() {
     );
     drop(snap);
 
-    // Verify LocalMount::root_identity + NativeHistoryOwner::select work on real btrfs.
+    // Verify LocalMount::root_identity works on real btrfs.
     let mount = LocalMount::open(&home, "lib", None, AllowLocalRead).unwrap();
     assert_eq!(
         mount.root_identity().unwrap(),
@@ -1194,7 +1211,6 @@ fn real_btrfs_subvolumes_snapshots_use_existing_and_external_batch() {
             fs::symlink_metadata(&home).unwrap().ino()
         )
     );
-    let _ext_owner = knowledge_history::NativeHistoryOwner::select(&h, "ctx", "lib").unwrap();
 
     // Create REAL btrfs snapshots of sub_home and sub_repo independently.
     let snap_home_sub = base.path().join("snap-home");
@@ -1277,6 +1293,55 @@ fn real_btrfs_subvolumes_snapshots_use_existing_and_external_batch() {
     assert_eq!(tree_snapshot(&snap_repo), snap_repo_before);
     assert_eq!(tree_snapshot(&home), orig_home_before);
     assert_eq!(tree_snapshot(&repo), orig_repo_before);
+
+    // Real btrfs swap under an open History handle: replace sub_repo at the same path with a writable snapshot while leaving home untouched, call Store::apply for a fresh new page, verify refusal leaves BOTH folders byte-for-byte unchanged, then restore the original sub_repo and verify the exact same Store::apply request succeeds.
+    let current_head = h.head(&f.claim).unwrap();
+    let swap_req = Request {
+        operation_id: "op-real-btrfs-repo-swap".into(),
+        base: current_head,
+        destination: Destination::Accepted,
+        changes: vec![Change {
+            path: "pages/after-swap.md".into(),
+            text: Some("after swap\n".into()),
+        }],
+    };
+    let swap_expected = [Expected {
+        path: "pages/after-swap.md".into(),
+        version: None,
+    }];
+    let parked_sub_repo = base.path().join("parked-sub-repo");
+    fs::rename(&sub_repo, &parked_sub_repo).unwrap();
+    assert!(
+        Command::new("btrfs")
+            .args(["subvolume", "snapshot"])
+            .arg(&parked_sub_repo)
+            .arg(&sub_repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let swapped_repo_before = tree_snapshot(&repo);
+    assert!(
+        store
+            .apply(&h, &swap_req, &swap_expected, &f.scope())
+            .is_err(),
+        "Store::apply must refuse when History subvolume was replaced with a writable snapshot"
+    );
+    assert_eq!(tree_snapshot(&home), orig_home_before);
+    assert_eq!(tree_snapshot(&repo), swapped_repo_before);
+    fs::remove_dir_all(&sub_repo).unwrap();
+    fs::rename(&parked_sub_repo, &sub_repo).unwrap();
+    let retry_res = store
+        .apply(&h, &swap_req, &swap_expected, &f.scope())
+        .unwrap();
+    assert_eq!(retry_res.phase, Phase::SavedLocal);
+    let scope_after = f.scope();
+    let snap_after = store.accepted_snapshot(&h, &scope_after).unwrap().unwrap();
+    assert_eq!(
+        snap_after.page("pages/after-swap.md").unwrap().as_deref(),
+        Some("after swap\n")
+    );
+    drop(snap_after);
 
     // Also test History::use_existing on real btrfs (init + re-selection + snapshot refusal).
     let user_git_home = sub_home.join("existing-home");

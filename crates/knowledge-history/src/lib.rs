@@ -211,7 +211,7 @@ pub enum Error {
     OperationMismatch,
     /// Selected home/repository/human context does not match retained authority facts.
     ContextMismatch,
-    /// Existing btrfs library still holds a version 1 device binding and requires offline conversion.
+    /// Existing btrfs library still holds a version 1 device binding made before volume identities were stored.
     LegacyBtrfsBinding,
     /// Required signing is unavailable; never downgrade to unsigned.
     SigningRequired,
@@ -242,7 +242,7 @@ impl std::fmt::Display for Error {
         match self {
             Self::LegacyBtrfsBinding => write!(
                 f,
-                "history LegacyBtrfsBinding: btrfs library uses an old version 1 device binding; run scripts/convert-btrfs-binding.py offline while no operation is in progress"
+                "history LegacyBtrfsBinding: this library's bookkeeping was made before volume identities were stored; it must be moved over once by the supervised step; nothing was changed"
             ),
             _ => write!(f, "history {self:?}"),
         }
@@ -1382,17 +1382,15 @@ impl History {
             .map_err(|_| Error::Invalid)
     }
 
-    /// Require the installer's selected native home to match this repository's binding.
+    /// Require the installer's selected native home and bound repository to match this binding.
     pub fn check_home(&self, home: &Path) -> Result<(), Error> {
-        let home_id = volume_identity(home)?;
-        if home_id.btrfs && self.binding.version == BINDING_VERSION_DEFAULT {
-            return Err(Error::LegacyBtrfsBinding);
-        }
-        if (home_id.btrfs && self.binding.version != BINDING_VERSION_BTRFS)
-            || Identity::from(home_id) != self.binding.home
-        {
-            return Err(Error::ContextMismatch);
-        }
+        selected_directory(&self.repo)?;
+        selected_directory(home)?;
+        check_binding(
+            &self.binding,
+            volume_identity(&self.repo)?,
+            volume_identity(home)?,
+        )?;
         Ok(())
     }
 

@@ -75,7 +75,7 @@ pub(crate) fn identity(f: &File) -> Result<(u64, u64), Error> {
     if !m.is_dir() {
         return Err(Error::Context);
     }
-    Ok((m.dev(), m.ino()))
+    Ok((knowledge_core::volume::raw_device(&m), m.ino()))
 }
 /// Read durable volume/inode identity (`f_fsid` on btrfs, native `st_dev` elsewhere) for stored records.
 pub(crate) fn durable_identity(f: &File) -> Result<(u64, u64), Error> {
@@ -461,7 +461,7 @@ fn version_stamp(
 /// Compare complete stat identities without treating modification time as content or move identity.
 fn stamp(m: &std::fs::Metadata) -> (u64, u64, u64, i64, i64, i64, i64) {
     (
-        m.dev(),
+        knowledge_core::volume::raw_device(m),
         m.ino(),
         m.len(),
         m.mtime(),
