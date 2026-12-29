@@ -65,11 +65,13 @@ pub(super) fn save(library: &Library, value: &Value) -> String {
             version,
             content_digest,
             changed,
+            automatic_marks,
         }) => json!({
             "op": "saveText",
             "version": version.as_str(),
             "content_digest": content_digest,
             "changed": changed,
+            "automatic_marks": automatic_marks,
         })
         .to_string(),
         Ok(CuratorSaveOutcome::Conflict { current_version }) => json!({

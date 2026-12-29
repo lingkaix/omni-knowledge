@@ -19,7 +19,7 @@ use knowledge_retrieval::{
 use knowledge_storage::{AcceptedSnapshot, Scope, okf};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     sync::Arc,
     time::Instant,
 };
@@ -1101,13 +1101,15 @@ fn page_time(value: time::OffsetDateTime) -> Result<String> {
         .map_err(|_| refused_error(wire::ErrorCode::Internal))
 }
 
-/// Build the public facts DTO from the admitted row and the reverse successor index.
+/// Project facts for an admitted target and retain its linking paths for delivery checks.
+/// Reject a source without a valid logical ID rather than reporting an incomplete list.
 fn page_facts(
     view: &PublishedProjection,
     path: &str,
     text_root: &str,
     row: &PageRow,
     now: time::OffsetDateTime,
+    paths: &mut Vec<String>,
 ) -> Result<wire::NotebookPageFacts> {
     let logical_id = |full_path: &str| {
         full_path
@@ -1129,6 +1131,19 @@ fn page_facts(
         .flatten()
         .cloned()
         .collect();
+    let mut linked_from = Vec::new();
+    for &index in view.linked_from.get(path).into_iter().flatten() {
+        let (source_path, source) = &view.pages[index];
+        let id = ids[index]
+            .as_deref()
+            .ok_or_else(|| refused_error(wire::ErrorCode::Internal))?;
+        linked_from.push(wire::NotebookBacklink {
+            page_id: wire::RelativePath::new(id)?,
+            title: source.facts.title.clone(),
+            eligible: source.current_eligible,
+        });
+        paths.push(source_path.clone());
+    }
     Ok(wire::NotebookPageFacts {
         kind: row.facts.kind.clone(),
         title: row.facts.title.clone(),
@@ -1150,6 +1165,7 @@ fn page_facts(
         stale_review: row.facts.review_by.map(|review| now >= review),
         supersedes: row.facts.supersedes.clone(),
         superseded_by,
+        linked_from,
         eligible: row.current_eligible,
     })
 }
@@ -1229,8 +1245,9 @@ fn notebook_read(
     else {
         return Err(refused_error(wire::ErrorCode::NotExposed));
     };
-    let facts = page_facts(&view, &path, snapshot.text_root(), row, now)?;
+    let mut paths = Vec::new();
     let bytes = if json {
+        let facts = page_facts(&view, &path, snapshot.text_root(), row, now, &mut paths)?;
         let mut bytes = serde_json::to_vec(&wire::NotebookPageRead {
             library_id: library.clone(),
             notebook_revision: wire::Id::new(snapshot.revision().as_str())?,
@@ -1244,9 +1261,10 @@ fn notebook_read(
     } else {
         row.content.clone().into_bytes()
     };
+    paths.push(path);
     Ok(NotebookOutput {
         bytes,
-        paths: vec![path],
+        paths,
         reference_paths: view.reference_paths,
     })
 }
@@ -1355,7 +1373,15 @@ pub(crate) fn write_notebook(
                             include_inactive,
                         },
                     )?;
-                    notebook_read(pinned_view, &pinned, library, page_id, now, json)?
+                    let mut response =
+                        notebook_read(pinned_view, &pinned, library, page_id, now, json)?;
+                    // Today's admission can depend on different evidence from the pinned links.
+                    if json {
+                        response
+                            .reference_paths
+                            .extend(current_view.reference_paths);
+                    }
+                    response
                 }
             }
         };
@@ -1382,12 +1408,17 @@ pub(crate) fn write_notebook(
             }
             Ok(())
         };
-        check(&current)?;
-        for (index, chunk) in response.bytes.chunks(64 * 1024).enumerate() {
-            if index != 0 {
+        // A short write can change the admitted namespace before the next attempt.
+        for mut chunk in response.bytes.chunks(64 * 1024) {
+            while !chunk.is_empty() {
                 check(&current)?;
+                match output.write(chunk) {
+                    Ok(0) => return Err(std::io::Error::from(ErrorKind::WriteZero).into()),
+                    Ok(written) => chunk = &chunk[written..],
+                    Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error.into()),
+                }
             }
-            output.write_all(chunk)?;
         }
         check(&current)?;
         output.flush()?;

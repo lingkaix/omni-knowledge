@@ -108,6 +108,8 @@ The controller fuses distinct file ranks per method/keyword and keeps independen
 Each library retains its own winning source and pointer scopes through final result checks.
 Coverage counts come from the requested streams before result limiting; a metadata method reports current M1 observations, and an indexed method reports the admitted indexed stream.
 Processing statuses observed in an indexed stream remain in combined coverage.
+`NativeQueryController` collects [unindexed text examples](../../docs/specs/search.md#unindexed-text-notice) during the first eligible lexical pass in each library.
+It retains the source and page loans for named non-hits through checked CLI and MCP delivery, outside the rank window.
 Representation positions are mapped to real lines through bounded prepaid tape reads; only identical original and full representation digests permit original byte coordinates.
 
 `search_result()` rechecks the actual Claim and winning dependencies before borrowing the result.
@@ -221,6 +223,8 @@ It keeps absent, denied, and failed outcomes distinct and returns the redacted p
 Search, explicit index refresh, rule push, and health share this refresh path.
 The indexes live only with the admitted request and can be rebuilt from the accepted History bytes.
 Page citations, Markdown link targets, and supersession targets use library-relative Markdown paths under the manifest text root.
+Notebook JSON reads use `linked_from` to return [backlinks](../../docs/specs/search.md#notebook-backlinks) from the same admitted projection as the target.
+The delivery checks cover each returned source path and the evidence used for both current and pinned visibility.
 
 `governed_rules.rs` assembles whole rules, measures the compact JSON rule array, and reports every omitted page ID.
 It also combines corpus counters with the History owner's bounded enumeration of pending proposals.

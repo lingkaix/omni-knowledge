@@ -138,7 +138,10 @@ A `deprecated` page with a nonempty `superseded_by` projects to `superseded`; wi
 Optional `verified` (single mapping or list of mappings), `stale_after`, `usage_window`, and `sources[].last_modified` use the same OKF 0.3 timestamp rules; an unparsable `stale_after` is never treated as fresh.
 Advisory trust tiers derive only from current `verified` events (`verified.at >= generated.at`), with `human:` giving `human-reviewed` and other actors giving `machine-confirmed`; older verification events remain as history.
 During OKF 0.3 publication, the trusted publication owner stamps `generated.by`, `generated.at`, and `x-openkit-review-state` on meaningful edits before the proposal diff is presented so the diff shows the exact bytes to be accepted.
-Unchanged content (including edits that differ only in Core-owned `generated.by`, `generated.at`, or `x-openkit-review-state`) and exact restores of accepted historical revisions keep their original `generated` mark.
+For attribution, compare the parsed mapping without those three values and compare the exact body bytes.
+Equal meaning and exact restores of accepted revisions preserve the original marks.
+A direct human save preserves every submitted byte outside the changed scalar payloads, including comments, quotes, key order and line endings.
+If the owner cannot locate a required substitution safely or it would change another field, refuse with `attribution_unsafe` before preparing a proposal.
 Restored marks depend on an intact local Git store and an exact byte match at the same path on the accepted first-parent history.
 A proposed actor string or curator approval alone cannot confer `human:` authorship or `user-authored` state; non-human proposals refuse `human:` actor claims, keep non-human actor schemes non-human, and refuse any added or altered `human:` entry in `verified`.
 A non-human meaningful edit also refuses to proceed when a carried `human:` entry in `verified` would still count as current (`verified.at >= generated.at`), leaving ambiguous edits to the curator while preserving older verification history.
@@ -182,6 +185,9 @@ This opt-in leaves existing-page checks unchanged.
 A `sources` entry requires a resource and can carry a unique ID.
 A Markdown `[^id]` citation must match an ID in that page's `sources`.
 A Markdown link such as `/path.md` resolves from the bundle root, and `./path.md` resolves from the containing directory.
+Markdown links, local OKF 0.2 `sources` resources starting with `.` or `/`, and local OKF 0.3 `superseded_by` paths share one limit of 1,024 distinct normalized targets per document.
+Check each target once, but retain an authored link or resource even when a successor names the same target.
+A successor alone is not a link or citation.
 Missing in-bundle targets produce warnings.
 Paths that leave the bundle fail validation.
 Link checks use the selected library only and make no network requests.

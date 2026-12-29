@@ -198,6 +198,13 @@ Current access restrictions apply to either option.
 The governed search host selects one published library per request.
 It examines up to 1,000 entries and 8 MiB of input under a 4 MiB lexical projection limit.
 
+## See which pages link to a page
+
+Run `omni --root LIBRARY read PAGE_ID --json` with a logical ID such as `team/guide`, without the text root or `.md`.
+`facts.linked_from` lists the readable pages that link to this page.
+To follow a link at the same publication, use the entry's `page_id` and add `--revision` with the returned `notebook_revision`.
+Current access restrictions still apply to both pages.
+
 ## Assemble rules for a task
 
 Run `omni --root LIBRARY rules --applies-to SUBJECT... --budget-bytes 4096 --json` to retrieve whole applicable Rules from the accepted publication.

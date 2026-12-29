@@ -962,7 +962,9 @@ fn okf_03_shared_rule_publication_attribution_and_restore() {
                 version,
                 content_digest,
                 changed,
+                automatic_marks,
             } => json!({
+                "automatic_marks": automatic_marks,
                 "action": action.to_string_lossy(),
                 "version": version.as_str(),
                 "content_digest": content_digest,
@@ -1289,10 +1291,31 @@ fn okf_03_shared_rule_publication_attribution_and_restore() {
     );
 
     // Core-only no-op edit via CuratorSave keeps exact rev3 bytes without a new commit.
+    let identical = run_curator("identical", &rev3, &published_rev3);
+    assert_eq!(identical["changed"], false);
+    assert_eq!(identical["version"], rev3);
+    assert_eq!(identical["automatic_marks"], json!([]));
+    assert_eq!(
+        identical["content_digest"],
+        hex::encode(Sha256::digest(published_rev3.as_bytes()))
+    );
     let noop_edit = published_rev3.replacen("by: human:curator", "by: human:other", 1);
+    assert_ne!(noop_edit, published_rev3);
     let saved_noop = run_curator("noop", &rev3, &noop_edit);
     assert_eq!(saved_noop["changed"], false);
     assert_eq!(saved_noop["version"], rev3);
+    assert_eq!(saved_noop["content_digest"], identical["content_digest"]);
+    assert_eq!(
+        saved_noop["automatic_marks"],
+        json!([{
+            "field":"generated.by", "submitted":"human:other", "saved":"human:curator"
+        }])
+    );
+    assert_eq!(library.head(), rev3);
+    assert_eq!(
+        fs::read_to_string(library.home.join(rule_path)).unwrap(),
+        published_rev3
+    );
 
     // Non-human edit using explicit non-human scheme `process:ci` retains earlier `human:`
     // verified history without inheriting trust (using past verified timestamp).
@@ -1337,8 +1360,26 @@ fn okf_03_shared_rule_publication_attribution_and_restore() {
         assert_eq!(saved["changed"], true);
         head_rev = saved["version"].as_str().unwrap().to_owned();
     }
-    let restored = run_curator("restore-original-deep", &head_rev, &original_rule);
+    // A similar but non-identical ancestor must not bypass attribution on a body change.
+    let near = original_rule.replace("title: Calibration", "title: Calibration  # near restore");
+    let revised = run_curator("near-restore", &head_rev, &near);
+    assert_eq!(revised["changed"], true);
+    let installed = fs::read_to_string(library.home.join(rule_path)).unwrap();
+    assert!(installed.contains("title: Calibration  # near restore\n"));
+    assert!(installed.contains("generated: {by: \"human:curator\""));
+    assert!(installed.contains("x-openkit-review-state: user-authored"));
+    assert_eq!(revised["automatic_marks"].as_array().unwrap().len(), 3);
+    let restored = run_curator(
+        "restore-original-deep",
+        revised["version"].as_str().unwrap(),
+        &original_rule,
+    );
     assert_eq!(restored["changed"], true);
+    assert_eq!(restored["automatic_marks"], json!([]));
+    assert_eq!(
+        restored["content_digest"],
+        hex::encode(Sha256::digest(original_rule.as_bytes()))
+    );
     assert_eq!(
         fs::read_to_string(library.home.join(rule_path)).unwrap(),
         original_rule

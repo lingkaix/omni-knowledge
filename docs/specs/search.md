@@ -133,12 +133,43 @@ No names, counts, snippets, or history of excluded sources leak through a public
 The [library corpus rules](storage.md#library-corpus-exclusions) also determine which home entries are indexed.
 Their identity belongs to the generation. A generation built with other rules cannot answer a current query.
 
+### Unindexed Text Notice
+
+If the [library text limit](storage.md#library-index-text-limit) shortened an eligible direct-text source, ordinary local BM25, literal and regex searches report a notice even without a hit.
+For each example, give the library ID, relative path and original byte count minus the actual retained UTF-8 byte count.
+A zero limit omits all bytes of a nonempty direct-text source.
+The notice covers limits of zero or at least four bytes, but a 1–3 byte limit that splits the first UTF-8 character can go unreported.
+Do not infer a byte gap from the decoded length of a parsed document.
+The notice does not indicate a match or change ranking, coverage counters or enumeration status.
+
+Apply current access, exclusions, source version and required tags before selecting examples or indicating overflow.
+Do not include sensitive libraries in diagnostics.
+Report each source once across methods and keywords, with at most four examples and 4 KiB of escaped notice text across all selected libraries.
+If more examples are eligible than fit, indicate the omission without a count or a partial name.
+Recheck access and source versions through the final write and flush, including for named sources outside the results.
+
+### Result Limits
+
 Distinguish bounded top-k from complete occurrence enumeration and distinguish both from corpus processing coverage.
 Scan all admitted partitions for an exact/regex completeness claim; report partial if any budget/partition/source is incomplete.
 Partitioning identity belongs in the generation/result so rebuilding/sharding does not silently change rank interpretation.
 A multi-TB mount never implies all clips are embedded or a 200 ms whole-corpus exact scan.
 Service results cap distinct files at 10,000 and snippets at 500 Unicode characters; larger corpora use pagination/selection or truthful top-k coverage.
 The old result-record bound must not be confused with a complete corpus count or a maximum inventory size.
+
+## Notebook Backlinks
+
+A notebook page read reports the readable pages that link to the target in the selected accepted revision.
+Count local Markdown page links, local OKF 0.2 `sources` page resources and resolved page citations in the same library.
+Do not count succession alone, external links or references to raw originals.
+Return each source once in library-relative path order, including an authored self-link.
+
+Apply the read's active or authorized inactive selection to both endpoints.
+A withheld target fails the read.
+Omit withheld sources without names, counts or placeholders.
+For a pinned read, use the links, titles and eligibility from that revision, but require both pages to remain readable now.
+A later publication can remove a link without revoking access to the earlier link.
+Recheck current access to the returned pages and their evidence through delivery.
 
 ## Governed Rule Push and Health
 
