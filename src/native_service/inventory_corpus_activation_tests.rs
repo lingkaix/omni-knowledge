@@ -556,12 +556,39 @@ fn expire_payload(job: NativeRefreshJob, mut plan: NativeJobPlan<'_>, original: 
     };
     use std::os::unix::fs::MetadataExt;
     let source = original.metadata().unwrap();
+    // On Darwin, inspect the descriptors themselves without resolving devfs entries.
+    #[cfg(target_os = "macos")]
+    let held = || {
+        // SAFETY: getdtablesize reads the calling process's descriptor limit.
+        let limit = unsafe { libc::getdtablesize() };
+        assert!(limit > 0);
+        (0..limit).any(|fd| {
+            let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: fstat accepts an integer slot, takes no ownership and initializes
+            // the supplied stat only on success. Empty slots return EBADF.
+            let file = unsafe {
+                if libc::fstat(fd, stat.as_mut_ptr()) != 0 {
+                    assert_eq!(
+                        std::io::Error::last_os_error().raw_os_error(),
+                        Some(libc::EBADF)
+                    );
+                    return false;
+                }
+                stat.assume_init()
+            };
+            (file.st_dev as u64, file.st_ino) == (source.dev(), source.ino())
+        })
+    };
+    #[cfg(not(target_os = "macos"))]
     let held = || {
         fs::read_dir("/dev/fd").unwrap().flatten().any(|fd| {
             fs::metadata(fd.path())
                 .is_ok_and(|file| (file.dev(), file.ino()) == (source.dev(), source.ino()))
         })
     };
+    let probe = File::open(original).unwrap();
+    assert!(held(), "observer missed the open control");
+    drop(probe);
     let account = Account::current().unwrap();
     plan.budget.max_millis = 3000;
     let claim = job.claim_foreground(plan, Instant::now()).unwrap().unwrap();

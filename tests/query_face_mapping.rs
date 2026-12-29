@@ -529,15 +529,16 @@ fn query(id: &str, keywords: &[&str], methods: &[&str], tags: &[&str], sensitive
 fn register_summary(fixture: &Fixture, title: &str, content: &str) -> Value {
     // Leave both protocol pipes intact and answer only this synthetic terminal's fresh challenge.
     const TERMINAL: &str = r#"
-import fcntl, os, pty, re, select, subprocess, sys, termios, time
+import errno, fcntl, os, pty, re, select, subprocess, sys, termios, time
 master, slave = pty.openpty()
 def attach():
     """Give only this server a private controlling terminal."""
     os.setsid()
     fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
 
-server = subprocess.Popen(sys.argv[3:], preexec_fn=attach)
+server = None
 try:
+    server = subprocess.Popen(sys.argv[3:], preexec_fn=attach)
     display = b""
     deadline = time.monotonic() + 45
     while not (answer := re.search(rb"Type (yes \w+) to register", display)):
@@ -550,13 +551,31 @@ try:
     if not all(value.encode() in display for value in sys.argv[1:3]):
         raise RuntimeError("unexpected registration intent")
     os.write(master, answer[1] + b"\n")
-    sys.exit(server.wait(timeout=45))
+    # Keep both protocol pipes separate. Drain terminal echo through exit without waiting
+    # for EOF, which cannot arrive while the driver owns the slave.
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("registration server did not exit")
+        status = server.poll()
+        timeout = min(remaining, 0.05) if status is None else 0
+        if select.select([master], [], [], timeout)[0]:
+            try:
+                data = os.read(master, 4096)
+            except OSError as error:
+                if error.errno != errno.EIO:
+                    raise
+                data = b""
+            if not data:
+                sys.exit(server.wait(timeout=max(0, deadline - time.monotonic())))
+        elif status is not None:
+            sys.exit(status)
 finally:
-    if server.poll() is None:
-        server.kill()
-        server.wait()
     os.close(slave)
     os.close(master)
+    if server is not None and server.poll() is None:
+        server.kill()
+        server.wait(timeout=5)
 "#;
     let mut command = Command::new("python3");
     fixture.environment(&mut command);
