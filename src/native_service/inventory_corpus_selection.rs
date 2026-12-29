@@ -498,22 +498,6 @@ impl NativeLibraryService {
         {
             return Ok(false);
         }
-        let journal = match open_directory(&root, "journal") {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error.into()),
-        };
-        let Some((scan, observed_at)) = latest_complete_checkpoint(&journal)? else {
-            return Ok(false);
-        };
-        if header.scan != scan {
-            return Ok(false);
-        }
-        let observed = time::OffsetDateTime::parse(
-            &observed_at,
-            &time::format_description::well_known::Rfc3339,
-        )?;
-        let observed = offset_to_system(observed)?;
         let pages = directory_freshness(&root, "pages", observed, &self.corpus_filter)?;
         let wiki = directory_freshness(&root, "wiki", observed, &self.corpus_filter)?;
         let raw = directory_freshness(&root, "raw", observed, &self.corpus_filter)?;
@@ -557,58 +541,6 @@ fn read_capped(file: &File, limit: u64) -> Result<Vec<u8>> {
     let mut bytes = vec![0; usize::try_from(len)?];
     file.read_exact_at(&mut bytes, 0)?;
     Ok(bytes)
-}
-fn latest_complete_checkpoint(journal: &File) -> Result<Option<(String, String)>> {
-    use std::io::{BufRead, BufReader};
-    let mut names = Vec::new();
-    for entry in rustix::fs::Dir::read_from(journal)? {
-        let entry = entry?;
-        let raw = entry.file_name().to_bytes();
-        if raw == b"." || raw == b".." {
-            continue;
-        }
-        let text = String::from_utf8_lossy(raw);
-        if text.ends_with(".jsonl") && !text.contains('/') {
-            names.push(text.into_owned());
-        }
-    }
-    names.sort();
-    let mut found = None;
-    for name in names {
-        let file = match named(journal, &name)? {
-            Some(file) => file,
-            None => continue,
-        };
-        for line in BufReader::new(file).lines() {
-            let line = line?;
-            if line.is_empty() {
-                continue;
-            }
-            let value: serde_json::Value = serde_json::from_str(&line)?;
-            let Some(checkpoint) = value.get("checkpoint") else {
-                continue;
-            };
-            if checkpoint.get("complete").and_then(|item| item.as_bool()) != Some(true) {
-                continue;
-            }
-            let Some(scan) = checkpoint.get("scan").and_then(|item| item.as_str()) else {
-                continue;
-            };
-            let Some(observed_at) = checkpoint.get("observed_at").and_then(|item| item.as_str())
-            else {
-                continue;
-            };
-            if !scan.is_empty() && !observed_at.is_empty() {
-                found = Some((scan.to_owned(), observed_at.to_owned()));
-            }
-        }
-    }
-    Ok(found)
-}
-fn offset_to_system(observed: time::OffsetDateTime) -> Result<std::time::SystemTime> {
-    let unix = observed.unix_timestamp();
-    anyhow::ensure!(unix >= 0, "checkpoint time is not a unix timestamp");
-    Ok(std::time::UNIX_EPOCH + std::time::Duration::new(unix as u64, observed.nanosecond()))
 }
 /// Checks freshness through the same corpus selection before opening the subtree.
 fn directory_freshness(

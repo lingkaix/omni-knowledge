@@ -1153,12 +1153,6 @@ impl NativeCorpusDraft {
         for row in &page.page.replay.observations {
             self.check()?;
             let inventory = &page.page.inventory;
-            if row.scan != inventory.scan
-                || row.root != inventory.root
-                || row.stat.backend != inventory.mount.context()
-            {
-                continue;
-            }
             let path = row.stat.path.as_str();
             if inventory.path_excluded(path) {
                 continue;

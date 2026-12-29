@@ -353,11 +353,6 @@ impl ApprovedCapture<'_> {
             if !scan.complete {
                 return Err(ErrorCode::Indeterminate);
             }
-            let scan = scan.last_complete.ok_or(ErrorCode::Indeterminate)?;
-            let observed = observation(&store, &mount, &scan, &imported.path, preflight)?;
-            let source_id = Uuid::parse_str(&observed.source_id)
-                .map_err(|_| ErrorCode::Indeterminate)?
-                .to_string();
             let raw_path = StoragePath::new(&imported.path).map_err(|_| ErrorCode::Internal)?;
             let confirmed = mount
                 .verify(
@@ -386,9 +381,6 @@ impl ApprovedCapture<'_> {
                 &RelativePath::new(&pointer_path).map_err(|_| ErrorCode::Internal)?,
             )?;
             let data = json!({
-                "mount_id":null, "path":imported.path, "digest_state":"verified", "digest":imported.version.digest,
-                "size_bytes":imported.version.length, "media_type":"text/markdown",
-                "file_id":null, "availability":"available", "title":self.request.title,
                 "description":"Captured summary", "tags":["capture"]
             });
             let yaml = serde_yaml::to_string(&data).map_err(|_| ErrorCode::Internal)?;
@@ -425,52 +417,6 @@ fn staging_file(directory: &Path, bytes: &[u8]) -> Result<File, ErrorCode> {
     let mut file = tempfile::tempfile_in(directory).map_err(|_| ErrorCode::Busy)?;
     file.write_all(bytes).map_err(|_| ErrorCode::Internal)?;
     Ok(file)
-}
-
-/// Finds the exact new path's observation in the completed native scan.
-/// The retained import receipt covers its inode and bytes, independently of rename continuity.
-fn observation(
-    store: &Store<CapturePolicy>,
-    mount: &LocalMount<CapturePolicy>,
-    scan: &str,
-    path: &str,
-    preflight: &Preflight<'_>,
-) -> Result<Observation, ErrorCode> {
-    let deadline = Instant::now() + Duration::from_millis(preflight.budget.max_millis);
-    let mut offset = 0;
-    let mut remaining = preflight.budget.max_bytes;
-    while Instant::now() < deadline && remaining != 0 {
-        let page = store
-            .replay_tracking_readonly(
-                mount,
-                offset,
-                &Preflight {
-                    holding: preflight.holding,
-                    budget: Budget {
-                        max_files: 64,
-                        max_bytes: remaining,
-                        ..preflight.budget
-                    },
-                },
-            )
-            .map_err(storage_error)?;
-        if page.issue.is_some() {
-            return Err(ErrorCode::Indeterminate);
-        }
-        if let Some(row) = page
-            .observations
-            .into_iter()
-            .find(|row| row.scan == scan && row.stat.path.as_str() == path)
-        {
-            return Ok(row);
-        }
-        if page.complete || page.next_offset <= offset {
-            break;
-        }
-        remaining = remaining.saturating_sub(page.read_bytes);
-        offset = page.next_offset;
-    }
-    Err(ErrorCode::Indeterminate)
 }
 
 /// Projects Storage failures without exposing paths or saved input.

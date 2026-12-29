@@ -145,8 +145,6 @@ pub(crate) fn imported(
         "libraries created before 7852835 are pre-release format: re-run init and re-import; use a new empty library; inventory and preview remain available"
     );
     let source = Arc::new(source(kb, &metadata.path, observed_bytes)?);
-    uuid::Uuid::parse_str(source.id().as_str())
-        .context("M1 source identity must be an actual UUID")?;
     let pointer = format!("sources/{}.md", source.id().as_str());
     let size = metadata.tags.iter().try_fold(
         metadata.path.capacity() + metadata.description.capacity(),
@@ -165,9 +163,6 @@ pub(crate) fn imported(
     let result = (|| {
         source.check()?;
         let data = serde_json::json!({
-            "mount_id":null, "path":metadata.path, "digest_state":"verified", "digest":source.version().as_str(),
-            "size_bytes":source.file()?.metadata()?.len(), "media_type":mime_guess::from_path(&metadata.path).first_or_octet_stream().essence_str(),
-            "file_id":null, "availability":"available",
             "title":std::path::Path::new(&metadata.path).file_name().and_then(|s|s.to_str()).unwrap_or(""),
             "description":metadata.description, "tags":metadata.tags
         });

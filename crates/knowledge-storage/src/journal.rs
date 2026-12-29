@@ -20,12 +20,6 @@ pub(crate) struct Proof {
     /// SHA-256 of exactly those bytes.
     digest: String,
 }
-impl Proof {
-    /// Exact writer-local byte position, not a global clock or authority.
-    pub(crate) fn position(&self) -> u64 {
-        self.offset
-    }
-}
 /// Versioned metadata-only writer observation; bodies and raw request arguments are never stored here.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -62,52 +56,6 @@ struct Record {
     candidate: Option<String>,
     /// Current typed local phase.
     outcome: String,
-    /// Optional metadata-only qualified source observation; old operation records remain readable.
-    #[serde(default)]
-    observation: Option<crate::tracking::Observation>,
-    /// Optional actual qualified scan boundary; old records remain readable.
-    #[serde(default)]
-    checkpoint: Option<crate::tracking::Checkpoint>,
-    /// Native cursor published after the corresponding complete inventory checkpoint; never a grant.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    event_cursor: Option<crate::tracking::EventCursor>,
-}
-/// Validated metadata-only replay variants; source frames carry their exact visible anchor.
-pub(crate) enum ReplayItem {
-    /// One actual source observation.
-    Source(Box<crate::tracking::Observation>, Proof),
-    /// One actual complete/partial scope boundary.
-    Checkpoint(crate::tracking::Checkpoint),
-    /// Actual native cursor following its durable relevant inventory transaction.
-    EventCursor(crate::tracking::EventCursor),
-}
-/// Borrow actual typed source/scope metadata without introducing another controller.
-#[derive(Clone, Copy)]
-enum TrackingEvidence<'a> {
-    /// Source evidence.
-    Source(&'a crate::tracking::Observation),
-    /// Scope completion evidence.
-    Checkpoint(&'a crate::tracking::Checkpoint),
-    /// Post-inventory native event cursor.
-    EventCursor(&'a crate::tracking::EventCursor),
-}
-/// Next byte cursor plus an optional source record; operation records also advance the cursor.
-type ReplayRecord = (u64, Option<ReplayItem>);
-/// Encode the actual observed availability, not a successful empty-source substitute.
-fn availability_name(a: knowledge_core::backend::Availability) -> &'static str {
-    use knowledge_core::backend::{Availability, Unavailable};
-    match a {
-        Availability::Available => "available",
-        Availability::Unavailable(u) => match u {
-            Unavailable::Offline => "offline",
-            Unavailable::Denied => "denied",
-            Unavailable::Placeholder => "placeholder",
-            Unavailable::Unknown => "unknown",
-            Unavailable::Changed => "changed",
-            Unavailable::Unsupported => "unsupported",
-            Unavailable::Deleted => "deleted",
-        },
-    }
 }
 /// Held writer stream; the caller already owns the native single-writer lock.
 pub(crate) struct Journal {
@@ -117,15 +65,6 @@ pub(crate) struct Journal {
     writer: String,
     /// Finite caller memory-derived record ceiling, not a durable format quota.
     max: u64,
-    /// Reuse bounded sequential buffering; random proof/tail I/O explicitly invalidates it.
-    replay: Option<BufReader<std::io::Take<File>>>,
-    // One call's existing data ceiling, including native read-ahead and predecessor inspection.
-    read_remaining: u64,
-    read_total: u64,
-    /// Exact next logical replay offset, independent of buffered read-ahead.
-    replay_next: u64,
-    /// Actual sequence continuity through this exact sequential replay.
-    replay_sequence: Option<u64>,
 }
 impl Journal {
     /// Open one visible writer stream; refuse malformed/truncated tails without modifying them.
@@ -134,30 +73,9 @@ impl Journal {
             file: native::append_file(dir, &format!("{writer}.jsonl"))?,
             writer: writer.to_owned(),
             max,
-            replay: None,
-            replay_next: 0,
-            replay_sequence: None,
-            read_remaining: u64::MAX,
-            read_total: 0,
         };
         j.last_sequence()?;
         Ok(j)
-    }
-    /// Identify this actual visible stream incarnation by its bounded, validated first record.
-    /// An empty stream has no reusable projection generation; cache state cannot create its history.
-    pub(crate) fn projection_generation(&mut self) -> Result<Option<String>, Error> {
-        let Some((end, _)) = self.next_tracking(0, self.max)? else {
-            return Ok(None);
-        };
-        self.replay = None;
-        self.replay_next = 0;
-        self.replay_sequence = None;
-        self.file.seek(SeekFrom::Start(0)).map_err(|_| Error::Io)?;
-        let mut bytes = vec![0; usize::try_from(end).map_err(|_| Error::Budget)?];
-        self.file
-            .read_exact(&mut bytes)
-            .map_err(|_| Error::Recovery)?;
-        Ok(Some(format!("{:x}", Sha256::digest(&bytes))))
     }
     /// Open retained evidence read-only, never creating a stream or modifying a damaged tail.
     pub(crate) fn read(dir: &File, writer: &str, max: u64) -> Result<Self, Error> {
@@ -168,28 +86,7 @@ impl Journal {
             file: native::regular(dir, &format!("{writer}.jsonl"))?.ok_or(Error::Recovery)?,
             writer: writer.to_owned(),
             max,
-            replay: None,
-            replay_next: 0,
-            replay_sequence: None,
-            read_remaining: u64::MAX,
-            read_total: 0,
         })
-    }
-    /// A fresh readonly replay keeps the same native FD/parser, with a limit BELOW BufReader.
-    /// std::io::Take caps actual syscalls, not just decoded cursors; no replacement IO engine.
-    pub(crate) fn read_bounded(
-        dir: &File,
-        writer: &str,
-        max: u64,
-        bytes: u64,
-    ) -> Result<Self, Error> {
-        let mut journal = Self::read(dir, writer, max)?;
-        journal.read_remaining = bytes;
-        Ok(journal)
-    }
-    /// Native buffered read counts; a failed predecessor read keeps its full conservative spend.
-    pub(crate) fn read_bytes(&self) -> u64 {
-        self.read_total
     }
     /// Report a tail problem without discarding earlier verifiable operation evidence.
     pub(crate) fn issue(&mut self) -> Option<Error> {
@@ -198,7 +95,6 @@ impl Journal {
     /// Read only a bounded final line to derive the next writer-local sequence.
     /// The complete prefix is retained; no repair, rewrite or silent truncation occurs.
     fn last_sequence(&mut self) -> Result<u64, Error> {
-        self.replay = None;
         let len = self.file.metadata().map_err(|_| Error::Io)?.len();
         if len == 0 {
             return Ok(0);
@@ -283,23 +179,9 @@ impl Journal {
         intent: &str,
         candidate: Option<&str>,
         phase: &str,
-        evidence: (Option<(&str, &str)>, Option<TrackingEvidence<'_>>),
         check: impl Fn() -> Result<(), Error>,
     ) -> Result<Proof, Error> {
         check()?;
-        let (asset, tracking) = evidence;
-        let observation = match tracking {
-            Some(TrackingEvidence::Source(o)) => Some(o),
-            _ => None,
-        };
-        let checkpoint = match tracking {
-            Some(TrackingEvidence::Checkpoint(c)) => Some(c),
-            _ => None,
-        };
-        let event_cursor = match tracking {
-            Some(TrackingEvidence::EventCursor(c)) => Some(c),
-            _ => None,
-        };
         let needed = [
             self.writer.len(),
             operation.len(),
@@ -331,27 +213,13 @@ impl Journal {
                 Sha256::digest(format!("{}:{}:{seq}", self.writer.len(), self.writer).as_bytes())
             ),
             operation_id: Some(operation.to_owned()),
-            source_id: observation.map(|o| o.source_id.clone()),
             old_digest: None,
-            new_digest: observation
-                .and_then(|o| o.version.as_ref().map(|v| v.digest.as_str().to_owned()))
-                .or_else(|| asset.map(|(_, d)| d.to_owned())),
             old_path: None,
-            new_path: observation
-                .map(|o| o.stat.path.as_str().to_owned())
-                .or_else(|| asset.map(|(p, _)| p.to_owned())),
-            availability: observation
-                .map(|o| availability_name(o.availability))
-                .unwrap_or("available")
-                .into(),
             evidence_kind: "local_operation".into(),
             observed_at,
             intent_digest: intent.to_owned(),
             candidate: candidate.map(str::to_owned),
             outcome: phase.to_owned(),
-            observation: observation.cloned(),
-            checkpoint: checkpoint.cloned(),
-            event_cursor: event_cursor.cloned(),
         };
         let mut bytes = serde_json::to_vec(&record).map_err(|_| Error::Io)?;
         if bytes.len() as u64 >= self.max {
@@ -368,306 +236,6 @@ impl Journal {
             length: bytes.len() as u64,
             digest: format!("{:x}", Sha256::digest(&bytes)),
         })
-    }
-    /// Append actual qualified source metadata without a body/annotation authority or inferred digest.
-    pub(crate) fn append_tracking(
-        &mut self,
-        operation: &str,
-        observation: &crate::tracking::Observation,
-    ) -> Result<Proof, Error> {
-        let mut size = crate::JsonSize {
-            bytes: 0,
-            limit: self.max / 4,
-        };
-        serde_json::to_writer(&mut size, observation).map_err(|_| Error::Budget)?;
-        let digest = format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_vec(observation).map_err(|_| Error::Budget)?)
-        );
-        self.append_with(
-            operation,
-            &digest,
-            None,
-            "observed",
-            (None, Some(TrackingEvidence::Source(observation))),
-            || Ok(()),
-        )
-    }
-    /// Append a bounded native cursor only after its complete inventory transaction is synchronized.
-    pub(crate) fn append_event_cursor(
-        &mut self,
-        c: &crate::tracking::EventCursor,
-    ) -> Result<Proof, Error> {
-        let mut size = crate::JsonSize {
-            bytes: 0,
-            limit: self.max / 4,
-        };
-        serde_json::to_writer(&mut size, c).map_err(|_| Error::Budget)?;
-        let digest = format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_vec(c).map_err(|_| Error::Budget)?)
-        );
-        self.append_with(
-            &c.scan,
-            &digest,
-            None,
-            "native_cursor",
-            (None, Some(TrackingEvidence::EventCursor(c))),
-            || Ok(()),
-        )
-    }
-    /// Persist an actual qualified scope boundary only after corresponding native inventory effects are durable.
-    pub(crate) fn append_checkpoint(
-        &mut self,
-        c: &crate::tracking::Checkpoint,
-    ) -> Result<Proof, Error> {
-        let mut size = crate::JsonSize {
-            bytes: 0,
-            limit: self.max / 4,
-        };
-        serde_json::to_writer(&mut size, c).map_err(|_| Error::Budget)?;
-        let digest = format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_vec(c).map_err(|_| Error::Budget)?)
-        );
-        self.append_with(
-            &c.scan,
-            &digest,
-            None,
-            if c.complete {
-                "reconcile_complete"
-            } else {
-                "reconcile_partial"
-            },
-            (None, Some(TrackingEvidence::Checkpoint(c))),
-            || Ok(()),
-        )
-    }
-    /// Validate projected metadata against actual exact synchronized visible bytes.
-    pub(crate) fn verify_tracking(
-        &mut self,
-        proof: &Proof,
-        observation: &crate::tracking::Observation,
-    ) -> Result<(), Error> {
-        let digest = format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_vec(observation).map_err(|_| Error::Budget)?)
-        );
-        self.verify(proof, &observation.scan, &digest, "observed")
-    }
-    /// Validate the bounded immediate predecessor of a resumed byte cursor, including EOF.
-    /// Interior offsets, truncated predecessors and noncanonical stream sequences fail without repair.
-    fn predecessor(&mut self, offset: u64, max: u64) -> Result<Option<u64>, Error> {
-        if offset == 0 {
-            return Ok(None);
-        }
-        let length = offset.min(max.checked_add(1).ok_or(Error::Budget)?);
-        if length > self.read_remaining {
-            return Err(Error::Budget);
-        }
-        self.read_remaining -= length;
-        self.read_total = self.read_total.checked_add(length).ok_or(Error::Budget)?;
-        self.file
-            .seek(SeekFrom::Start(offset - length))
-            .map_err(|_| Error::Io)?;
-        let mut bytes = vec![0; usize::try_from(length).map_err(|_| Error::Budget)?];
-        self.file
-            .read_exact(&mut bytes)
-            .map_err(|_| Error::Recovery)?;
-        if bytes.last() != Some(&b'\n') {
-            return Err(Error::Recovery);
-        }
-        let end = bytes.len() - 1;
-        let start = bytes[..end]
-            .iter()
-            .rposition(|b| *b == b'\n')
-            .map_or(0, |n| n + 1);
-        if start == 0 && length != offset {
-            return Err(Error::Budget);
-        }
-        let record: Record =
-            serde_json::from_slice(&bytes[start..end]).map_err(|_| Error::Recovery)?;
-        let sequence = record
-            .sequence
-            .parse::<u64>()
-            .map_err(|_| Error::Recovery)?;
-        if record.format_version != 1
-            || record.writer_id != self.writer
-            || sequence == 0
-            || sequence.to_string() != record.sequence
-            || (offset - length + start as u64 == 0 && sequence != 1)
-        {
-            return Err(Error::Recovery);
-        }
-        Ok(Some(sequence))
-    }
-    /// Read one exact bounded retained record; malformed bytes stop at their original offset.
-    pub(crate) fn next_tracking(
-        &mut self,
-        offset: u64,
-        max: u64,
-    ) -> Result<Option<ReplayRecord>, Error> {
-        let end = self.file.metadata().map_err(|_| Error::Io)?.len();
-        if offset > end {
-            return Err(Error::Recovery);
-        }
-        let restarting = self.replay.is_none() || self.replay_next != offset;
-        if restarting {
-            self.replay = None;
-            self.replay_sequence = self.predecessor(offset, max)?;
-        }
-        if offset == end {
-            return Ok(None);
-        }
-        let length = (end - offset).min(max);
-        if restarting {
-            self.file
-                .seek(SeekFrom::Start(offset))
-                .map_err(|_| Error::Io)?;
-            self.replay = Some(BufReader::with_capacity(
-                8192,
-                self.file
-                    .try_clone()
-                    .map_err(|_| Error::Io)?
-                    .take(self.read_remaining),
-            ));
-        }
-        let mut bytes = Vec::new();
-        let before = self
-            .replay
-            .as_ref()
-            .ok_or(Error::Recovery)?
-            .get_ref()
-            .limit();
-        let result = self
-            .replay
-            .as_mut()
-            .ok_or(Error::Recovery)?
-            .take(length)
-            .read_until(b'\n', &mut bytes);
-        let after = self
-            .replay
-            .as_ref()
-            .ok_or(Error::Recovery)?
-            .get_ref()
-            .limit();
-        let read = before.checked_sub(after).ok_or(Error::Recovery)?;
-        self.read_remaining = self
-            .read_remaining
-            .checked_sub(read)
-            .ok_or(Error::Recovery)?;
-        self.read_total = self.read_total.checked_add(read).ok_or(Error::Budget)?;
-        result.map_err(|_| Error::Io)?;
-        if bytes.last() != Some(&b'\n') {
-            let exhausted = self.read_remaining == 0
-                && self.file.stream_position().map_err(|_| Error::Io)? < end;
-            self.replay = None;
-            if exhausted {
-                return Err(Error::Budget);
-            }
-            return Err(if length == end - offset {
-                Error::Recovery
-            } else {
-                Error::Budget
-            });
-        }
-        self.replay_next = offset
-            .checked_add(bytes.len() as u64)
-            .ok_or(Error::Recovery)?;
-        let record: Record = serde_json::from_slice(&bytes).map_err(|_| Error::Recovery)?;
-        if record.format_version != 1
-            || record.writer_id != self.writer
-            || record
-                .sequence
-                .parse::<u64>()
-                .ok()
-                .is_none_or(|n| n == 0 || n.to_string() != record.sequence)
-        {
-            return Err(Error::Recovery);
-        }
-        let sequence = record
-            .sequence
-            .parse::<u64>()
-            .map_err(|_| Error::Recovery)?;
-        if (offset == 0 && sequence != 1)
-            || self
-                .replay_sequence
-                .is_some_and(|p| p.checked_add(1) != Some(sequence))
-        {
-            return Err(Error::Recovery);
-        }
-        self.replay_sequence = Some(sequence);
-        let next = offset
-            .checked_add(bytes.len() as u64)
-            .ok_or(Error::Recovery)?;
-        if usize::from(record.observation.is_some())
-            + usize::from(record.checkpoint.is_some())
-            + usize::from(record.event_cursor.is_some())
-            > 1
-        {
-            return Err(Error::Recovery);
-        }
-        let item = if let Some(o) = record.observation {
-            if o.format_version != 1
-                || record.source_id.as_deref() != Some(&o.source_id)
-                || record.new_path.as_deref() != Some(o.stat.path.as_str())
-                || record.operation_id.as_deref() != Some(&o.scan)
-                || record.outcome != "observed"
-            {
-                return Err(Error::Recovery);
-            }
-            let digest = format!(
-                "{:x}",
-                Sha256::digest(serde_json::to_vec(&o).map_err(|_| Error::Budget)?)
-            );
-            if record.intent_digest != digest {
-                return Err(Error::Recovery);
-            }
-            Some(ReplayItem::Source(
-                Box::new(o),
-                Proof {
-                    writer: self.writer.clone(),
-                    offset,
-                    length: bytes.len() as u64,
-                    digest: format!("{:x}", Sha256::digest(&bytes)),
-                },
-            ))
-        } else if let Some(c) = record.checkpoint {
-            let digest = format!(
-                "{:x}",
-                Sha256::digest(serde_json::to_vec(&c).map_err(|_| Error::Budget)?)
-            );
-            if c.format_version != 1
-                || record.intent_digest != digest
-                || record.operation_id.as_deref() != Some(&c.scan)
-                || record.outcome
-                    != if c.complete {
-                        "reconcile_complete"
-                    } else {
-                        "reconcile_partial"
-                    }
-            {
-                return Err(Error::Recovery);
-            }
-            Some(ReplayItem::Checkpoint(c))
-        } else if let Some(c) = record.event_cursor {
-            let digest = format!(
-                "{:x}",
-                Sha256::digest(serde_json::to_vec(&c).map_err(|_| Error::Budget)?)
-            );
-            if record.intent_digest != digest
-                || record.operation_id.as_deref() != Some(&c.scan)
-                || record.outcome != "native_cursor"
-                || c.event_id == 0
-                || c.volume == [0; 16]
-            {
-                return Err(Error::Recovery);
-            }
-            Some(ReplayItem::EventCursor(c))
-        } else {
-            None
-        };
-        Ok(Some((next, item)))
     }
     /// Verify synchronized aggregate evidence and report a damaged current tail without rewriting it.
     pub(crate) fn verify(
@@ -714,7 +282,6 @@ impl Journal {
         phase: &str,
         matches: impl FnOnce(&Record) -> bool,
     ) -> Result<(), Error> {
-        self.replay = None;
         if proof.writer != self.writer {
             return Err(Error::Recovery);
         }

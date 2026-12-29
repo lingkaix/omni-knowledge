@@ -1205,7 +1205,6 @@ fn file_evidence(backend: &BackendIdentity, observed: &native::Observed) -> Opti
     Some(FileIdEvidence {
         backend: backend.clone(),
         file_id: observed.inode.to_string(),
-        volume_id: Some(observed.device.to_string()),
         generation: observed.generation.clone(),
         birth_ns: observed.birth_ns,
     })

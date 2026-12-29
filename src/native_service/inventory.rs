@@ -1,4 +1,3 @@
-//! Native M1 inventory consumption. Journal DTOs cannot construct these opaque source carriers.
 #[path = "inventory_job.rs"]
 mod job;
 #[cfg(test)]
@@ -30,9 +29,6 @@ use knowledge_storage::{
 };
 use omni_service::authority::SelectionLease;
 use std::sync::Arc;
-#[cfg(test)]
-thread_local! {static TEST_QUERY_INPUT_OBJECTS:std::cell::Cell<u64>=const{std::cell::Cell::new(0)};}
-
 /// A partial native scan leaves the previous corpus selected.
 #[derive(Debug)]
 pub(crate) struct IncompleteInventory;
@@ -142,12 +138,10 @@ impl LocalReadPolicy for InventoryPolicy {
         }
     }
 }
-/// One bounded replay page. Its actual metadata/credit survive all extracted opaque row handles.
 pub struct NativeInventoryPage {
     page: Arc<PageOwner>,
 }
 struct PageOwner {
-    replay: Replay,
     inventory: Arc<InventoryOwner>,
     _funding: InventoryCredit,
 }
@@ -158,28 +152,6 @@ pub struct NativeObservedSource {
     row: usize,
 }
 impl NativeInventoryPage {
-    /// Validated next byte position; partial pages must follow this actual cursor without skipping.
-    pub fn next_offset(&self) -> u64 {
-        self.page.replay.next_offset
-    }
-    /// Native read spend including predecessor/read-ahead, not a logical cursor delta.
-    pub fn read_bytes(&self) -> u64 {
-        self.page.replay.read_bytes
-    }
-    /// Existing M1 metadata-object units, distinct from returned files/representations.
-    pub fn read_objects(&self) -> u64 {
-        (self.page.replay.observations.len()
-            + self.page.replay.checkpoints.len()
-            + self.page.replay.event_cursors.len()) as u64
-    }
-    /// True only when this actual journal reader reached its EOF.
-    pub fn complete(&self) -> bool {
-        self.page.replay.complete
-    }
-    /// Retained malformed/contradictory evidence is not successful empty coverage.
-    pub fn issue(&self) -> Option<&knowledge_storage::Error> {
-        self.page.replay.issue.as_ref()
-    }
     /// Consume the page once; old scans/tombstones never become current producer inputs.
     /// Metadata remains shared/paid rather than copied into a resident corpus table.
     pub fn into_sources(self) -> impl Iterator<Item = NativeObservedSource> {
@@ -216,11 +188,7 @@ impl NativeInventoryPage {
     ) -> impl Iterator<Item = NativeObservedSource> {
         (0..page.replay.observations.len()).filter_map(move |row| {
             let observation = &page.replay.observations[row];
-            (observation.scan == page.inventory.scan
-                && observation.root == page.inventory.root
-                && observation.stat.backend == page.inventory.mount.context()
                 && !page.inventory.path_excluded(observation.stat.path.as_str())
-                && observation.change != ChangeKind::Deleted
                 && (!available_only || observation.availability == Availability::Available))
                 .then(|| NativeObservedSource {
                     page: page.clone(),
@@ -260,11 +228,6 @@ impl NativeObservedSource {
     }
 }
 impl NativeInventory {
-    #[cfg(test)]
-    pub(super) fn test_input_objects() -> u64 {
-        TEST_QUERY_INPUT_OBJECTS.get()
-    }
-    /// Replay one paid page from the actual durable M1 stream; never accumulate journal history.
     /// The incoming holding covers the complete page plus wrapper before native inspection.
     pub fn page(
         &self,
@@ -296,27 +259,6 @@ impl NativeInventory {
                 _funding: funding,
             }),
         }
-    }
-    fn replay_page(&self, offset: u64, budget: Budget, funding: &Holding) -> Result<Replay> {
-        anyhow::ensure!(
-            funding.remaining()?.memory_bytes
-                >= budget
-                    .max_memory_bytes
-                    .checked_add(128 * 1024)
-                    .context("inventory page envelope overflow")?,
-            "native inventory page is not fully prepaid"
-        );
-        self.owner.policy.0.lease.check().map_err(refused_error)?;
-        let replay = self.owner.store.replay_tracking_readonly(
-            &self.owner.mount,
-            offset,
-            &Preflight {
-                holding: funding,
-                budget,
-            },
-        )?;
-        self.owner.policy.0.lease.check().map_err(refused_error)?;
-        Ok(replay)
     }
     /// Actual complete durable scan ID for progress, never authorization or a global writer clock.
     pub fn scan(&self) -> &str {
@@ -452,10 +394,6 @@ impl NativeLibraryService {
             context_funding.remaining()?.memory_bytes >= 1024 * 1024,
             "native query inventory context is not prepaid"
         );
-        anyhow::ensure!(
-            scan.len() <= 128 && uuid::Uuid::parse_str(scan).is_ok(),
-            "invalid snapshot scan identity data"
-        );
         let wire::Command::Query { query } = permit.admitted_command().map_err(refused_error)?
         else {
             bail!("actual Query required")
@@ -471,82 +409,6 @@ impl NativeLibraryService {
         let (store, mount, policy) =
             self.inventory_bindings(owner, permit, text_root, &context_funding, false)?;
         let root = mount.root_identity()?;
-        let deadline = Instant::now()
-            .checked_add(Duration::from_millis(requested.max_millis))
-            .context("read inventory deadline")?;
-        let mut offset = 0u64;
-        let mut found = false;
-        loop {
-            permit.check().map_err(refused_error)?;
-            // Each page may use the full requested ceiling. Historical observations are how the
-            // checkpoint is found; they are not files this query reads, so they do not shrink it.
-            let remaining = Budget {
-                max_files: requested.max_files,
-                max_bytes: requested.max_bytes,
-                max_millis: deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_millis()
-                    .min(u128::from(requested.max_millis)) as u64,
-                max_memory_bytes: requested.max_memory_bytes,
-            };
-            anyhow::ensure!(
-                remaining.max_files > 0 && remaining.max_bytes > 0,
-                knowledge_storage::Error::Budget
-            );
-            anyhow::ensure!(remaining.max_millis > 0, job::QueryBudgetExhausted::Millis);
-            let replay = store.replay_tracking_readonly(
-                &mount,
-                offset,
-                &Preflight {
-                    holding: preflight.holding,
-                    budget: remaining,
-                },
-            )?;
-            #[cfg(test)]
-            TEST_QUERY_INPUT_OBJECTS.set(
-                TEST_QUERY_INPUT_OBJECTS.get()
-                    + (replay.observations.len()
-                        + replay.checkpoints.len()
-                        + replay.event_cursors.len()) as u64,
-            );
-            anyhow::ensure!(Instant::now() < deadline, job::QueryBudgetExhausted::Millis);
-            if replay.issue == Some(knowledge_storage::Error::Budget) {
-                bail!(if Instant::now() >= deadline {
-                    job::QueryBudgetExhausted::Millis
-                } else if replay.read_bytes >= remaining.max_bytes {
-                    job::QueryBudgetExhausted::Bytes
-                } else {
-                    job::QueryBudgetExhausted::Other
-                });
-            }
-            anyhow::ensure!(
-                replay.issue.is_none(),
-                "query inventory evidence requires recovery"
-            );
-            for checkpoint in &replay.checkpoints {
-                if checkpoint.scan == scan {
-                    anyhow::ensure!(
-                        checkpoint.complete
-                            && checkpoint.root == root
-                            && checkpoint.backend == mount.context(),
-                        "incomplete/foreign snapshot checkpoint"
-                    );
-                    found = true;
-                }
-            }
-            if replay.complete {
-                break;
-            }
-            anyhow::ensure!(
-                replay.next_offset > offset,
-                "query inventory replay did not advance"
-            );
-            offset = replay.next_offset;
-        }
-        anyhow::ensure!(
-            found,
-            "selected query snapshot has no actual complete M1 checkpoint"
-        );
         permit.check().map_err(refused_error)?;
         Ok(NativeInventory {
             owner: Arc::new(InventoryOwner {
@@ -654,10 +516,6 @@ impl NativeLibraryService {
         )?;
         permit.check().map_err(refused_error)?;
         anyhow::ensure!(reconciled.complete, IncompleteInventory);
-        let scan = reconciled
-            .last_complete
-            .clone()
-            .context("native inventory lacks durable checkpoint")?;
         let check_budget = Budget {
             max_files: 1,
             max_bytes: 128 * 1024,

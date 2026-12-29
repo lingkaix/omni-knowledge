@@ -1474,16 +1474,6 @@ impl ReferenceResolver<'_> {
         if bytes.len() as u64 != stat.len() {
             return Err(refused_error(wire::ErrorCode::Changed));
         }
-        let Some(parsed) = std::str::from_utf8(&bytes)
-            .ok()
-            .and_then(okf::local_source_pointer)
-        else {
-            return Ok(None);
-        };
-        let Ok(raw) = wire::RelativePath::new(parsed.path.as_str()) else {
-            return Ok(None);
-        };
-        let Some(original) = self.open_file(&raw)? else {
             return Ok(None);
         };
         let original_stat = original.metadata()?;
