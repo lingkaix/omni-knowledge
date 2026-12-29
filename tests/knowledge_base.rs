@@ -1,5 +1,8 @@
 //! Contract tests for source preservation, general metadata, and lexical retrieval.
 use omni_knowledge as fixture_library;
+#[path = "support/canonical.rs"]
+mod canonical;
+use canonical::pointer_paths;
 #[path = "support/retained.rs"]
 mod retained;
 use retained::legacy_init;
@@ -538,22 +541,7 @@ fn untagged_import_writes_a_source_pointer_and_search_finds_it() {
     let source = external.path().join("plain-note.md");
     fs::write(&source, "untaggedpointertoken appears once\n").unwrap();
     assert_eq!(kb.import(&source, &[]).unwrap(), "raw/plain-note.md");
-    let mut pointers = Vec::new();
-    let sources = kb.root.join("sources");
-    if sources.is_dir() {
-        for entry in fs::read_dir(&sources).unwrap() {
-            let entry = entry.unwrap();
-            if entry.path().extension().is_some_and(|ext| ext == "md") {
-                pointers.push(fs::read_to_string(entry.path()).unwrap());
-            }
-        }
-    }
-    assert!(
-        pointers
-            .iter()
-            .any(|text| text.contains("raw/plain-note.md")),
-        "untagged import wrote no pointer"
-    );
+    assert_eq!(pointer_paths(&kb.root).len(), 1);
     kb.index(&IndexOptions::default()).unwrap();
     let hits = kb
         .search(&SearchOptions {
@@ -1092,6 +1080,7 @@ fn omni(home: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_omni"));
     command
         .env("HOME", home.join("home"))
+        .env("XDG_CACHE_HOME", home.join("xdg"))
         .env("TMPDIR", home.join("temporary"))
         .env("OMNI_CACHE_DIR", home.join("cache"));
     command
@@ -1136,22 +1125,6 @@ fn add_public(home: &Path, root: &Path, source: &Path) -> std::process::ExitStat
         .status
 }
 
-/// Pointer documents under sources/, or an empty list when that path is not a directory.
-fn pointer_texts(root: &Path) -> Vec<String> {
-    let sources = root.join("sources");
-    if !sources.is_dir() {
-        return Vec::new();
-    }
-    let mut texts = Vec::new();
-    for entry in fs::read_dir(sources).unwrap() {
-        let entry = entry.unwrap();
-        if entry.path().extension().is_some_and(|ext| ext == "md") {
-            texts.push(fs::read_to_string(entry.path()).unwrap());
-        }
-    }
-    texts
-}
-
 /// Stream a SHA-256 without retaining the body.
 fn sha256_file(path: &Path) -> String {
     use sha2::{Digest, Sha256};
@@ -1168,7 +1141,7 @@ fn sha256_file(path: &Path) -> String {
     hex::encode(hash.finalize())
 }
 
-/// A file just above the old 64 MiB verifier allowance imports and records its digest.
+/// An import above 64 MiB installs the complete original and one annotation.
 #[test]
 fn public_add_above_64_mib_writes_one_pointer() {
     let home = tempfile::tempdir().unwrap();
@@ -1189,8 +1162,11 @@ fn public_add_above_64_mib_writes_one_pointer() {
         fs::metadata(root.join("raw/large.bin")).unwrap().len(),
         length
     );
-    let pointers = pointer_texts(&root);
-    assert_eq!(pointers.len(), 1);
+    assert_eq!(
+        sha256_file(&source),
+        sha256_file(&root.join("raw/large.bin"))
+    );
+    assert_eq!(pointer_paths(&root).len(), 1);
 }
 
 /// A blocked annotation directory refuses before any original is published, and retry completes.
@@ -1209,8 +1185,7 @@ fn public_add_retries_after_pointer_obstruction() {
     );
     fs::remove_file(root.join("sources")).unwrap();
     assert!(add_public(home.path(), &root, &source).success());
-    let pointers = pointer_texts(&root);
-    assert_eq!(pointers.len(), 1);
+    assert_eq!(pointer_paths(&root).len(), 1);
     let indexed = omni(home.path())
         .args(["--root"])
         .arg(&root)
@@ -1222,30 +1197,39 @@ fn public_add_retries_after_pointer_obstruction() {
         "index: {}",
         String::from_utf8_lossy(&indexed.stderr)
     );
-    assert_eq!(pointer_texts(&root).len(), 1);
+    assert_eq!(pointer_paths(&root).len(), 1);
 }
 
-/// An interrupted import can finish its missing pointer without replacing the raw bytes.
+/// An add that saw the previous file gone must finish with its own annotation after restart.
 #[test]
 #[cfg(unix)]
 fn public_add_finishes_a_matching_interrupted_import() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let home = tempfile::tempdir().unwrap();
     let root = init_public(home.path());
-    fs::set_permissions(root.join("sources"), fs::Permissions::from_mode(0o555)).unwrap();
     let source = home.path().join("note.md");
+    let published = root.join("raw/note.md");
+    fs::write(&source, "earlier body").unwrap();
+    assert!(add_public(home.path(), &root, &source).success());
+    let (previous, _) = canonical::pointer(&root);
+    let original = fs::read(&previous).unwrap();
+    fs::remove_file(&published).unwrap();
+    fs::set_permissions(root.join("sources"), fs::Permissions::from_mode(0o555)).unwrap();
     let body = "interrupted-import-body\n";
     fs::write(&source, body).unwrap();
     assert!(!add_public(home.path(), &root, &source).success());
-    let published = root.join("raw/note.md");
     assert_eq!(fs::read_to_string(&published).unwrap(), body);
     let inode = fs::metadata(&published).unwrap().ino();
     fs::set_permissions(root.join("sources"), fs::Permissions::from_mode(0o755)).unwrap();
     assert!(add_public(home.path(), &root, &source).success());
     assert_eq!(fs::metadata(&published).unwrap().ino(), inode);
     assert_eq!(fs::read_to_string(&published).unwrap(), body);
-    let pointers = pointer_texts(&root);
-    assert_eq!(pointers.len(), 1);
+    assert_eq!(fs::read(previous).unwrap(), original);
+    assert_eq!(
+        pointer_paths(&root).len(),
+        2,
+        "add observed an absent destination before the interruption"
+    );
 }
 
 /// An independently authored raw file is not replaced and does not gain a pointer.
@@ -1273,7 +1257,7 @@ fn public_add_does_not_claim_an_independent_raw_file() {
         fs::read_to_string(root.join("raw/note.md")).unwrap(),
         "authored-locally\n"
     );
-    assert!(pointer_texts(&root).is_empty());
+    assert!(pointer_paths(&root).is_empty());
 }
 
 /// The first file of one add is complete when a later file cannot be published.
@@ -1303,8 +1287,38 @@ fn public_add_keeps_an_earlier_file_complete() {
         fs::read_to_string(root.join("raw/second.md")).unwrap(),
         "independent-second\n"
     );
-    let pointers = pointer_texts(&root);
-    assert_eq!(pointers.len(), 1);
+    let (pointer, _) = canonical::pointer(&root);
+    let run = |args: &[&str]| {
+        let output = omni(home.path())
+            .arg("--root")
+            .arg(&root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    };
+    run(&["index", "--json"]);
+    let reply = run(&[
+        "search",
+        "first-import-token",
+        "--mode",
+        "literal",
+        "--canonical",
+        "--json",
+    ]);
+    let hits: omni_service::SearchResult = serde_json::from_slice(&reply).unwrap();
+    let files = &hits.groups[0].files;
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].source.path.as_str(), "raw/first.md");
+    assert_eq!(
+        root.join(files[0].source.annotation_path.as_ref().unwrap().as_str()),
+        pointer
+    );
 }
 
 /// Names of derived-cache directories created directly inside one fixture parent.

@@ -1013,6 +1013,92 @@ mod tests {
         Ok(())
     }
 
+    /// Open a new native reader after explicit reconciliation and return the selected original.
+    fn selected_original(root: &Path) -> Result<omni_service::Source> {
+        use crate::mcp_native::{NativeQueryHost, legacy_request, refresh_lexical};
+        assert!(refresh_lexical(root, 60_000)?.complete);
+        let host = NativeQueryHost::open(vec![KnowledgeBase::open(root)?], true)?;
+        let request = legacy_request(&host, "actiontoken", "grep", &[], 8, false, false)?;
+        host.with_query(&request, |reply| {
+            let mut bytes = Vec::new();
+            reply.write_search(&mut bytes)?;
+            let result: omni_service::SearchResult = serde_json::from_slice(&bytes)?;
+            let files = &result.groups[0].files;
+            assert_eq!(files.len(), 1);
+            Ok(files[0].source.clone())
+        })
+    }
+
+    /// Refusal preserves the annotated ID. A completed removal leaves the name free on restart.
+    #[test]
+    fn trash_and_recreation_keep_annotations_with_the_original() -> Result<()> {
+        const ROOT: &str = "OMNI_TRASH_TEST_PARENT";
+        const READY: i32 = 76;
+        const MOVED: i32 = 77;
+        if let Some(parent) = std::env::var_os(ROOT) {
+            let parent = PathBuf::from(parent);
+            trash_with(&parent.join("library"), "raw/source.txt", |source| {
+                if std::env::var_os("OMNI_TRASH_TEST_BEFORE_MOVE").is_some() {
+                    std::process::exit(READY);
+                }
+                fs::rename(source, parent.join("removed.txt"))?;
+                // Stop inside the adapter before the caller can record success or refresh.
+                std::process::exit(MOVED)
+            })?;
+            bail!("the selected action did not run");
+        }
+
+        let directory = tempfile::tempdir()?;
+        let kb = KnowledgeBase::init(&directory.path().join("library"), "Actions")?;
+        let external = directory.path().join("source.txt");
+        fs::write(&external, "actiontoken original")?;
+        let relative = kb.import(&external, &["retained".into()])?;
+        let before = selected_original(&kb.root)?;
+        assert_eq!(before.tags, ["retained"]);
+        let refused = trash_with(&kb.root, &relative, |_| bail!("fixture refusal"));
+        assert!(refused.unwrap_err().to_string().contains("fixture refusal"));
+        let kept = selected_original(&kb.root)?;
+        assert_eq!(kept.source_id, before.source_id);
+        assert_eq!(kept.tags, before.tags);
+
+        let outside = directory.path().join("removed.txt");
+        let mut child = Command::new(std::env::current_exe()?);
+        child
+            .args([
+                "--exact",
+                "file_actions::tests::trash_and_recreation_keep_annotations_with_the_original",
+            ])
+            .env(ROOT, directory.path())
+            .env("OMNI_CACHE_DIR", directory.path().join("cache"))
+            .env("XDG_CACHE_HOME", directory.path().join("xdg"));
+
+        // At adapter entry the name has been withdrawn but the original is still in place.
+        child.env("OMNI_TRASH_TEST_BEFORE_MOVE", "1");
+        assert_eq!(child.status()?.code(), Some(READY));
+        let source = kb.root.join(&relative);
+        assert_eq!(fs::read_to_string(&source)?, "actiontoken original");
+        let recovered = selected_original(&kb.root)?;
+        if cfg!(target_os = "macos") || source.metadata()?.created().is_ok() {
+            assert_eq!(recovered.source_id, before.source_id);
+            assert_eq!(recovered.tags, before.tags);
+        } else {
+            assert_ne!(recovered.source_id, before.source_id);
+            assert!(recovered.tags.is_empty());
+        }
+
+        child.env_remove("OMNI_TRASH_TEST_BEFORE_MOVE");
+        assert_eq!(child.status()?.code(), Some(MOVED));
+        // Recreate the name before any refresh can observe an empty directory entry.
+        fs::write(kb.root.join(&relative), "actiontoken replacement")?;
+        let replacement = selected_original(&kb.root)?;
+        assert_eq!(replacement.path, before.path);
+        assert_ne!(replacement.source_id, recovered.source_id);
+        assert_ne!(replacement.source_id, before.source_id);
+        assert!(replacement.tags.is_empty());
+        assert_eq!(fs::read_to_string(outside)?, "actiontoken original");
+        Ok(())
+    }
+
     /// Refuse a removed child root before its same-named parent file can reach a native effect adapter.
     #[test]
     fn trash_adapter_refuses_ancestor_rebinding() -> Result<()> {

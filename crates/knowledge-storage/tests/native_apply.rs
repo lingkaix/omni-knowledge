@@ -1,7 +1,7 @@
 //! Builder functional checks against actual native files/Git and the actual shared account.
 use knowledge_core::{
     admission::{Account, Configuration, Decision, Origin, Scheduling},
-    backend::Budget,
+    backend::{Availability, Budget, Unavailable},
     data::ContentDigest,
     jobs::*,
 };
@@ -1789,6 +1789,113 @@ impl knowledge_local::LocalReadPolicy for ReadOwner {
         })
     }
 }
+/// Read the selected records on a fresh handle, optionally reconciling the listing first.
+fn selected_sources(f: &Fixture, pre: &Preflight<'_>, reconcile: bool) -> TrackingSnapshot {
+    let mount =
+        knowledge_local::LocalMount::open(&f.home(), "lib", None, ReadOwner(f.policy.0.clone()))
+            .unwrap();
+    if reconcile {
+        let report = f
+            .store()
+            .reconcile_local(
+                &mount,
+                ReconcileOptions {
+                    verify_bytes: true,
+                    schedule: Schedule::Manual,
+                },
+                pre,
+            )
+            .unwrap();
+        assert!(report.complete);
+    }
+    f.store().snapshot(&mount, pre).unwrap()
+}
+
+/// Install deletes two names. Only the file that lost its last name loses its live claim.
+#[test]
+fn installed_deletion_preserves_other_links_across_restart() {
+    let f = Fixture::new();
+    let history = f.history();
+    let base = save_confirmed_merge_fixture_base(&f, &history);
+    let (a, b, kept) = ("pages/a.md", "pages/b.md", "pages/kept.md");
+    fs::hard_link(f.home().join(b), f.home().join(kept)).unwrap();
+    let mut holding = f.preflight_holding();
+    let pre = Preflight {
+        holding: &holding,
+        budget: Budget {
+            max_memory_bytes: 16 * M,
+            ..f.claim.budget()
+        },
+    };
+    let before = selected_sources(&f, &pre, true);
+    let owner = |name: &str| {
+        before
+            .records
+            .iter()
+            .find(|r| r.paths.iter().any(|path| path == name))
+            .unwrap()
+            .source_id
+            .clone()
+    };
+    let (single, linked) = (owner(a), owner(b));
+    assert_eq!(owner(kept), linked);
+    let expected = [a, b].map(|path| Expected {
+        path: path.into(),
+        version: f.store().observe(path, &f.scope()).unwrap(),
+    });
+    let request = request("remove", Some(base), &[(a, None), (b, None)]);
+    f.store()
+        .prepare(&history, &request, &expected, &f.scope())
+        .unwrap();
+    let installed = f.store().install(&history, "remove", &f.scope()).unwrap();
+    assert_eq!(installed.phase, Phase::FilesInstalled);
+    assert!(!f.home().join(a).exists() && !f.home().join(b).exists());
+    assert_eq!(fs::read(f.home().join(kept)).unwrap(), b"base b\n");
+    let check_links = |view: &TrackingSnapshot| {
+        let survivor = view.records.iter().find(|r| r.source_id == linked).unwrap();
+        assert_eq!(survivor.availability, Availability::Available);
+        assert_eq!(survivor.paths, [kept]);
+        assert_eq!(survivor.stat.path.as_str(), kept);
+    };
+    let stopped = selected_sources(&f, &pre, false);
+    check_links(&stopped);
+    let withdrawn = stopped
+        .records
+        .iter()
+        .find(|r| r.source_id == single)
+        .unwrap();
+    assert_eq!(
+        withdrawn.availability,
+        Availability::Unavailable(Unavailable::Unknown)
+    );
+    assert!(
+        !stopped
+            .records
+            .iter()
+            .any(|r| r.availability == Availability::Available
+                && r.paths.iter().any(|name| name == a || name == b))
+    );
+
+    fs::write(f.home().join(a), "replacement").unwrap();
+    let current = selected_sources(&f, &pre, true);
+    check_links(&current);
+    assert!(
+        current
+            .records
+            .iter()
+            .any(|r| r.source_id == single && r.deleted())
+    );
+    let replacement = current
+        .records
+        .iter()
+        .find(|r| r.availability == Availability::Available && r.paths == [a])
+        .unwrap();
+    assert_ne!(replacement.source_id, single);
+    assert_ne!(replacement.source_id, linked);
+    drop((before, stopped, current));
+    holding.finish().unwrap();
+}
+
 /// Real pre-verification holding enables full hashing; settled holding refuses reuse.
 #[test]
 fn actual_local_verification_needs_no_fabricated_digest() {
@@ -1808,7 +1915,16 @@ fn actual_local_verification_needs_no_fabricated_digest() {
         ..f.claim.budget()
     };
     let path = RelativePath::new("pages/a.md").unwrap();
+    let stat = mount.stat(&path, budget).unwrap().snapshot.unwrap();
     let version = mount.verify(&path, budget, &holding).unwrap();
+    for evidence in [&stat, &version.snapshot] {
+        if let Some(file) = &evidence.file_id {
+            assert!(
+                file.volume_id.is_none(),
+                "a source version must survive a device renumbering"
+            );
+        }
+    }
     assert_eq!(
         version.digest.as_str(),
         format!(
@@ -1919,6 +2035,20 @@ fn replacement_preserves_actual_original_and_immutable_git() {
     let scope = f.scope();
     fs::create_dir(f.home().join("pages")).unwrap();
     fs::write(f.home().join("pages/a.md"), b"original\n").unwrap();
+    let mut holding = f.preflight_holding();
+    let pre = Preflight {
+        holding: &holding,
+        budget: Budget {
+            max_memory_bytes: 16 * M,
+            ..f.claim.budget()
+        },
+    };
+    let original_id = selected_sources(&f, &pre, true)
+        .records
+        .into_iter()
+        .find(|r| r.paths == ["pages/a.md"])
+        .unwrap()
+        .source_id;
     let expected = [Expected {
         path: "pages/a.md".into(),
         version: store.observe("pages/a.md", &scope).unwrap(),
@@ -1939,6 +2069,24 @@ fn replacement_preserves_actual_original_and_immutable_git() {
     assert_eq!(
         fs::read(f.home().join("journal/recovery").join(lane).join("old-0")).unwrap(),
         b"original\n"
+    );
+    // An ordinary listing between publication and retry must preserve every saved receipt.
+    let journal = f.home().join("journal/writer-a.jsonl");
+    let original = fs::read(&journal).unwrap();
+    let selected = selected_sources(&f, &pre, true);
+    assert!(
+        selected
+            .records
+            .iter()
+            .any(|r| r.availability == Availability::Available
+                && r.paths == ["pages/a.md"]
+                && r.source_id == original_id)
+    );
+    drop(selected);
+    holding.finish().unwrap();
+    assert!(
+        fs::read(journal).unwrap() == original,
+        "a listing changed publication records"
     );
     assert_eq!(
         store

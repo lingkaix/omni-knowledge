@@ -34,7 +34,7 @@ fn stdio_tools_preserve_metadata_on_invalid_inputs() {
         "raw/note.txt"
     );
     // Retain the same initial authored description in the current visible fixture format.
-    let (pointer, mut annotations) = canonical::pointer(&kb.root, "raw/note.txt");
+    let (pointer, mut annotations) = canonical::pointer(&kb.root);
     annotations["description"] = serde_yaml::Value::String("description".into());
     std::fs::write(
         pointer,
@@ -89,7 +89,7 @@ fn stdio_tools_preserve_metadata_on_invalid_inputs() {
     for response in &responses[3..] {
         assert_eq!(response["result"]["isError"], true);
     }
-    let (_, annotations) = canonical::pointer(&kb.root, "raw/note.txt");
+    let (_, annotations) = canonical::pointer(&kb.root);
     assert_eq!(
         annotations["tags"],
         serde_yaml::to_value(vec!["keep".to_string()]).unwrap()

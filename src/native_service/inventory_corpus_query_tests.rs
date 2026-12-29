@@ -628,7 +628,6 @@ pub(super) fn run_whole_bm25(
     let range_limited = mode == "query-range-budget";
     let object_limited = mode == "query-object-budget";
     let limited = tiny || range_limited || object_limited;
-    let input_limited = mode == "query-input-object-budget";
     let byte_budget = match mode {
         "query-byte-budget" => 1,
         "query-byte-phase" => 22 * 1024 * 1024,
@@ -648,7 +647,7 @@ pub(super) fn run_whole_bm25(
         &Preflight {
             holding: &scratch,
             budget: Budget {
-                max_files: if input_limited { 70 } else { 1000 },
+                max_files: 1000,
                 max_bytes: 64 * 1024 * 1024,
                 max_millis: 60000,
                 max_memory_bytes: 4 * 1024 * 1024,

@@ -1,15 +1,15 @@
-//! Existing visible evidence is readable only under a matching actual native read owner.
+//! Reading a selected state requires current authority over its actual home.
 use super::*;
 use std::os::unix::fs::MetadataExt;
 use std::sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
-#[derive(Clone)]
+/// Actual read-only selection with independently revocable read authority.
+#[derive(Clone, Default)]
 struct Reader {
-    calls: Arc<AtomicUsize>,
-    admitted_calls: usize,
+    revoked: Arc<AtomicBool>,
 }
 impl WritePolicy for Reader {
     fn current(&self) -> Result<WriteContext, Error> {
@@ -20,21 +20,14 @@ impl WritePolicy for Reader {
 }
 impl LocalReadPolicy for Reader {
     fn decide(&self) -> ReadDecision {
-        if self.calls.fetch_add(1, Ordering::SeqCst) >= self.admitted_calls {
+        if self.revoked.load(Ordering::SeqCst) {
             ReadDecision::Deny
         } else {
             Owner.decide()
         }
     }
 }
-impl Reader {
-    fn new(admitted_calls: usize) -> Self {
-        Self {
-            calls: Arc::new(AtomicUsize::new(0)),
-            admitted_calls,
-        }
-    }
-}
+/// A read that changes admission revision on every decision must not disclose the state.
 struct ChangingScope(AtomicUsize);
 impl LocalReadPolicy for ChangingScope {
     fn decide(&self) -> ReadDecision {
@@ -45,7 +38,8 @@ impl LocalReadPolicy for ChangingScope {
         ReadDecision::Admit(actual)
     }
 }
-fn tree(root: &std::path::Path) -> Vec<(String, u64, u64, i64, i64, String)> {
+/// Detect any creation, replacement or content change under the selected root.
+pub(super) fn tree(root: &std::path::Path) -> Vec<(String, u64, u64, i64, i64, String)> {
     fn walk(
         root: &std::path::Path,
         at: &std::path::Path,
@@ -79,13 +73,14 @@ fn tree(root: &std::path::Path) -> Vec<(String, u64, u64, i64, i64, String)> {
     out.sort();
     out
 }
+/// A read-only owner may select a state without writing and must honor changes of scope.
 #[test]
-fn actual_readonly_owner_replays_without_writer_grant_or_mutation() {
+fn readonly_snapshot_requires_current_access_to_the_selected_home() {
     let f = Fixture::new();
     fs::write(f.root().join("pages/a.md"), b"actual readonly evidence").unwrap();
     let scanned = f.scan();
     assert!(scanned.complete);
-    let reader = Reader::new(usize::MAX);
+    let reader = Reader::default();
     let store = Store::from_selected_directory(
         f.root(),
         File::open(f.root()).unwrap(),
@@ -99,30 +94,33 @@ fn actual_readonly_owner_replays_without_writer_grant_or_mutation() {
         File::open(f.root()).unwrap(),
         "tracking-fixture",
         None,
-        reader,
+        reader.clone(),
     )
     .unwrap();
     let before = tree(f.root());
-    assert_eq!(
-        store.replay_tracking(0, &f.preflight()).err().unwrap(),
-        Error::Context,
-        "no fabricated writable context for the existing write-gated API"
-    );
-    let replay = store
-        .replay_tracking_readonly(&mount, 0, &f.preflight())
-        .unwrap();
-    assert!(replay.complete && replay.issue.is_none());
+    let snapshot = store.snapshot(&mount, &f.preflight()).unwrap();
+    assert_eq!(snapshot.generation, scanned.generation);
     assert!(
-        replay
-            .observations
+        snapshot
+            .records
             .iter()
-            .any(|o| o.stat.path.as_str() == "pages/a.md")
+            .any(|r| r.availability == Availability::Available && r.paths == ["pages/a.md"])
+    );
+    assert!(
+        store
+            .reconcile_local(
+                &mount,
+                ReconcileOptions {
+                    verify_bytes: true,
+                    schedule: Schedule::Manual
+                },
+                &f.preflight()
+            )
+            .is_err()
     );
     #[cfg(target_os = "linux")]
     {
-        // Owning-thread kernel counters measure the REAL synchronous readonly adapter, including BufReader
-        // prefetch, not merely its logical next_offset. The one /proc snapshot read itself
-        // is subtracted exactly; no native backend/provider is mocked or interposed.
+        /// Return the thread's actual read count and the cost of reading the counter itself.
         fn rchar() -> (u64, u64) {
             let data = fs::read_to_string("/proc/thread-self/io").unwrap();
             let value = data
@@ -136,20 +134,11 @@ fn actual_readonly_owner_replays_without_writer_grant_or_mutation() {
         let mut one = f.preflight();
         one.budget.max_bytes = 1;
         let (before_bytes, snapshot_bytes) = rchar();
-        let tiny = store.replay_tracking_readonly(&mount, 0, &one).unwrap();
+        let tiny = store.snapshot(&mount, &one);
         let (after_bytes, _) = rchar();
         let actual = after_bytes - before_bytes - snapshot_bytes;
-        assert!(
-            actual <= 1,
-            "actual one-byte readonly metadata call read {actual} native bytes; logical cursor {} is not physical IO admission",
-            tiny.next_offset
-        );
-        assert_eq!(tiny.next_offset, 0);
-        assert_eq!(tiny.issue, Some(Error::Budget));
-        assert_eq!(
-            tiny.read_bytes, actual,
-            "reported native read spend must include real buffering"
-        );
+        assert!(actual <= 1, "a one-byte allowance admitted {actual} bytes");
+        assert!(matches!(tiny, Err(Error::Budget)));
     }
     assert_eq!(
         tree(f.root()),
@@ -165,58 +154,29 @@ fn actual_readonly_owner_replays_without_writer_grant_or_mutation() {
     )
     .unwrap();
     assert!(
-        store
-            .replay_tracking_readonly(&changing, 0, &f.preflight())
-            .is_err(),
+        store.snapshot(&changing, &f.preflight()).is_err(),
         "a changed actual admitted read scope is not the same read context merely because permission remains Admit"
     );
-    let denied = LocalMount::from_selected_directory(
-        f.root(),
-        File::open(f.root()).unwrap(),
-        "tracking-fixture",
-        None,
-        Reader::new(0),
-    )
-    .unwrap();
+    reader.revoked.store(true, Ordering::SeqCst);
+    assert!(store.snapshot(&mount, &f.preflight()).is_err());
     assert!(
         store
-            .replay_tracking_readonly(&denied, 0, &f.preflight())
+            .tracking_is_current(&mount, scanned.generation, &f.preflight())
             .is_err()
     );
-    let revoked = LocalMount::from_selected_directory(
-        f.root(),
-        File::open(f.root()).unwrap(),
-        "tracking-fixture",
-        None,
-        Reader::new(3),
-    )
-    .unwrap();
-    assert!(
-        store
-            .replay_tracking_readonly(&revoked, 0, &f.preflight())
-            .is_err(),
-        "initial native read decision is not a cached grant through replay"
-    );
+    reader.revoked.store(false, Ordering::SeqCst);
     let other = tempfile::tempdir_in(f.root().parent().unwrap()).unwrap();
-    fs::write(
-        other.path().join("omni-knowledge.json"),
-        fs::read(f.root().join("omni-knowledge.json")).unwrap(),
-    )
-    .unwrap();
-    fs::create_dir(other.path().join("pages")).unwrap();
+    Fixture::initialize(other.path(), &f.preflight());
     let foreign = LocalMount::from_selected_directory(
         other.path(),
         File::open(other.path()).unwrap(),
         "tracking-fixture",
         None,
-        Reader::new(usize::MAX),
+        Reader::default(),
     )
     .unwrap();
     assert_eq!(
-        store
-            .replay_tracking_readonly(&foreign, 0, &f.preflight())
-            .err()
-            .unwrap(),
+        store.snapshot(&foreign, &f.preflight()).err().unwrap(),
         Error::Context,
         "same labels on an unrelated actual selected directory cannot authorize this Store"
     );
@@ -225,19 +185,21 @@ fn actual_readonly_owner_replays_without_writer_grant_or_mutation() {
         File::open(other.path()).unwrap(),
         "tracking-fixture",
         "tracking-writer",
-        Reader::new(usize::MAX),
+        Reader::default(),
     )
     .unwrap();
     let empty_before = tree(other.path());
     assert!(
         empty_store
-            .replay_tracking_readonly(&foreign, 0, &f.preflight())
-            .is_err()
+            .snapshot(&foreign, &f.preflight())
+            .unwrap()
+            .records
+            .is_empty()
     );
     assert_eq!(
         tree(other.path()),
         empty_before,
-        "readonly startup must not create a missing journal/lane"
+        "a read must not write to a newly initialized home"
     );
     assert_eq!(tree(f.root()), before);
 }

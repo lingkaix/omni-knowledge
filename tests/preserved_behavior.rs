@@ -82,7 +82,7 @@ fn competing_imports_preserve_sources_and_the_winning_destination() {
         contents[winner]
     );
     let reopened = KnowledgeBase::open(&kb.root).unwrap();
-    let (_, before) = canonical::pointer(&reopened.root, destination);
+    let (_, before) = canonical::pointer(&reopened.root);
     assert_eq!(
         before["tags"],
         serde_yaml::to_value(vec![format!("Author{winner}")]).unwrap()
@@ -96,7 +96,7 @@ fn competing_imports_preserve_sources_and_the_winning_destination() {
         fs::read(reopened.resolve(destination).unwrap()).unwrap(),
         contents[winner]
     );
-    let (_, after) = canonical::pointer(&reopened.root, destination);
+    let (_, after) = canonical::pointer(&reopened.root);
     assert_eq!(after["tags"], before["tags"]);
     for (source, bytes) in sources.iter().zip(&contents) {
         assert_eq!(&fs::read(source).unwrap(), bytes);

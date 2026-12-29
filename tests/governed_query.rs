@@ -1,5 +1,8 @@
 //! Accepted History retrieval through the installed CLI and canonical stdio faces.
 
+#[path = "support/canonical.rs"]
+mod canonical;
+
 use knowledge_core::{
     admission::{Account, Configuration, Scheduling},
     backend::Budget,
@@ -566,8 +569,20 @@ fn source_refs_require_conformance_exact_pins_and_raw_access() {
     let term = "referencejade";
     let target = f.page("actual target", json!({}));
     let target_pin = sha(target.as_bytes());
-    let source = "ks_018fd2fb-90e5-7000-8000-000000000001";
-    let source_pin = sha(b"raw original");
+    let original = f.dir.path().join("original.txt");
+    fs::write(&original, "raw original").unwrap();
+    let added = f
+        .command("history")
+        .arg("add")
+        .arg(&original)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(added.status.success(), "{added:?}");
+    let (pointer, _) = canonical::pointer(&f.home);
+    let source = pointer.file_stem().unwrap().to_str().unwrap();
+    let source_pin = sha(&fs::read(&original).unwrap());
+    let unregistered = "ks_018fd2fb-90e5-7000-8000-000000000001";
     let cite = |value: String| f.page(term, json!({"source_refs":[value]}));
     let wrong = "0".repeat(64);
     f.publish(&[
@@ -592,10 +607,14 @@ fn source_refs_require_conformance_exact_pins_and_raw_access() {
             &cite(format!("source:{source}@sha256:{wrong}")),
         ),
         ("pages/raw-unpinned.md", &cite(format!("source:{source}"))),
+        (
+            "pages/raw-unregistered.md",
+            &cite(format!("source:{unregistered}@sha256:{source_pin}")),
+        ),
     ]);
-    fs::write(f.home.join("raw/original.txt"), "raw original").unwrap();
+    // A stray annotation that copies every legacy tracking field cannot authorize another ID.
     fs::write(
-        f.home.join(format!("sources/{source}.md")),
+        f.home.join(format!("sources/{unregistered}.md")),
         format!("---\nmount_id: null\npath: raw/original.txt\ndigest_state: verified\ndigest: {source_pin}\navailability: available\n---\n"),
     ).unwrap();
     let before = f.cli(term, &[]);

@@ -1,4 +1,4 @@
-//! Actual Query/readonly Owner policy, existing complete M1 journal and unchanged durable bytes.
+//! Read-only query permissions and consistency across a concurrent refresh.
 use super::*;
 fn tree(path: &std::path::Path) -> Vec<(std::path::PathBuf, u64, u64, i64, i64, String)> {
     use std::os::unix::fs::MetadataExt;
@@ -35,8 +35,72 @@ fn tree(path: &std::path::Path) -> Vec<(std::path::PathBuf, u64, u64, i64, i64, 
     walk(path, path, &mut out);
     out
 }
+/// A query opened before a refresh must return its selected source or explicitly report change.
+fn read_across_refresh(
+    inventory: &NativeInventory,
+    expected: &NativeObservedSource,
+    budget: Budget,
+) {
+    use knowledge_core::backend::{BackendError, Unavailable};
+    let changed = BackendError::Unavailable(Unavailable::Changed);
+    let mut offset = 0;
+    let mut seen = false;
+    loop {
+        let page = match inventory.page(offset, budget, holding(5 * 1024 * 1024, 0)) {
+            Ok(page) => page,
+            Err(error) => {
+                assert!(
+                    error.downcast_ref::<BackendError>() == Some(&changed)
+                        || error.downcast_ref::<knowledge_storage::Error>()
+                            == Some(&knowledge_storage::Error::Backend(changed))
+                        || format!("{error:#}")
+                            .split_whitespace()
+                            .any(|word| word.eq_ignore_ascii_case("changed")),
+                    "{error:#}"
+                );
+                return;
+            }
+        };
+        if let Some(issue) = page.issue() {
+            assert_eq!(issue, &knowledge_storage::Error::Backend(changed));
+            return;
+        }
+        for source in page.sources() {
+            let row = source.observation();
+            assert_ne!(row.stat.path.as_str(), "pages/later.md");
+            if row.stat.path == expected.observation().stat.path {
+                assert!(!seen);
+                assert_eq!(source.source_id(), expected.source_id());
+                assert_eq!(row.version, expected.observation().version);
+                seen = true;
+            }
+        }
+        if page.complete() {
+            assert!(
+                seen,
+                "the selected source disappeared without a change report"
+            );
+            return;
+        }
+        assert!(page.next_offset() > offset);
+        offset = page.next_offset();
+    }
+}
+
+/// A read-only query selects a complete inventory and honors later policy revocation.
 #[test]
 fn actual_readonly_query_binds_existing_complete_inventory_without_writable_context() {
+    readonly_query(false);
+}
+
+/// A second caller may refresh while a read-only query still owns its selection.
+#[test]
+fn query_sees_the_selected_view_or_an_explicit_change() {
+    readonly_query(true);
+}
+
+/// Open one read-only selection, then exercise refresh and revocation in separate fixtures.
+fn readonly_query(refresh_during_read: bool) {
     let home = tempfile::tempdir().unwrap();
     let kb = KnowledgeBase::init(home.path(), "readonly query").unwrap();
     fs::write(kb.root.join("pages/a.md"), "# 日本語 read-only source\n").unwrap();
@@ -59,6 +123,7 @@ fn actual_readonly_query_binds_existing_complete_inventory_without_writable_cont
     );
     let scan = inventory.scan().to_owned();
     drop(inventory);
+    let writer_policy = policy.clone();
     policy.mode = wire::ExposureMode::ReadOnly;
     owner.set_policy(&selection, policy).unwrap();
     let command=wire::decode_request(&serde_json::to_vec(&serde_json::json!({"wire_version":1,"request_id":"readonly-query","command":{"op":"query","query":{"library_ids":[service.library_id().as_str()],"keywords":["日本語"],"methods":["files"],"required_tags":[],"case_sensitive":false,"limit":10,"budget":{"max_files":1000,"max_bytes":"8388608","max_millis":60000,"max_memory_bytes":"134217728"},"image_query":null}}})).unwrap()).unwrap().command;
@@ -89,11 +154,11 @@ fn actual_readonly_query_binds_existing_complete_inventory_without_writable_cont
         "actual readonly context, not forged writable Refresh"
     );
     let source = observed(&inventory, "pages/a.md");
-    assert_eq!(source.observation().scan, scan);
+    assert_eq!(inventory.scan(), scan);
     assert_eq!(
         tree(&kb.root),
         before,
-        "Query binding and bounded replay cannot create or mutate a journal, projection, lane or source"
+        "Reading an inventory must leave the library unchanged"
     );
     assert!(
         service
@@ -109,7 +174,7 @@ fn actual_readonly_query_binds_existing_complete_inventory_without_writable_cont
                 }
             )
             .is_err(),
-        "arbitrary scan labels cannot assert a complete snapshot"
+        "an unrelated selection cannot identify the current inventory"
     );
     let status_command=wire::decode_request(&serde_json::to_vec(&serde_json::json!({"wire_version":1,"request_id":"not-query","command":{"op":"library_status","library_id":service.library_id().as_str()}})).unwrap()).unwrap().command;
     let status = service
@@ -131,13 +196,31 @@ fn actual_readonly_query_binds_existing_complete_inventory_without_writable_cont
             .is_err(),
         "Status is not Query intent"
     );
-    owner.revoke(&selection).unwrap();
-    assert!(
-        inventory
-            .page(0, budget, holding(5 * 1024 * 1024, 0))
-            .is_err(),
-        "actual live owner revocation applies before replay"
-    );
+    if refresh_during_read {
+        // Publish a different complete view between opening the query and reading it again.
+        let (writer, writer_owner, _writer_selection) =
+            NativeLibraryService::ordinary_local(kb.clone(), writer_policy).unwrap();
+        let writer_session = writer.connect(TransportFacts::OwnerStdio).unwrap();
+        fs::rename(kb.root.join("pages/a.md"), kb.root.join("pages/later.md")).unwrap();
+        let next = reconcile(
+            &writer,
+            &writer_owner,
+            refresh(&writer, &writer_session, false, "later-view"),
+        );
+        assert_eq!(
+            observed(&next, "pages/later.md").source_id(),
+            source.source_id()
+        );
+        read_across_refresh(&inventory, &source, budget);
+    } else {
+        owner.revoke(&selection).unwrap();
+        assert!(
+            inventory
+                .page(0, budget, holding(5 * 1024 * 1024, 0))
+                .is_err(),
+            "revocation stops the next read"
+        );
+    }
     drop(source);
     drop(inventory);
     drop(permit);

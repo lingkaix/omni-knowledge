@@ -103,7 +103,7 @@ fn docx_bytes() -> Vec<u8> {
     writer.finish().unwrap().into_inner()
 }
 
-/// Import tags reach native filtering through the exact returned M1 UUID and visible pointer.
+/// Imported tags are filtered through the same source ID used by the annotation page.
 #[test]
 fn cli_import_tags_are_canonical_native_annotations() {
     let fixture = Fixture::new();
@@ -162,7 +162,12 @@ fn cli_import_tags_are_canonical_native_annotations() {
     assert!(files[0].evidence.iter().any(|evidence| {
         evidence.method == SearchMethod::Literal && evidence.snippet.contains("nativeimportword")
     }));
-    uuid::Uuid::parse_str(source.source_id.as_str()).unwrap();
+    let id = source
+        .source_id
+        .as_str()
+        .strip_prefix("ks_")
+        .expect("governed source name");
+    assert_eq!(uuid::Uuid::parse_str(id).unwrap().get_version_num(), 7);
     let pointer = format!("sources/{}.md", source.source_id.as_str());
     assert_eq!(source.annotation_path.as_ref().unwrap().as_str(), pointer);
     let text = fs::read_to_string(fixture.root.join(&pointer)).unwrap();
@@ -171,6 +176,9 @@ fn cli_import_tags_are_canonical_native_annotations() {
         .expect("visible pointer frontmatter");
     let (frontmatter, _) = frontmatter.split_once("\n---").unwrap();
     let fields: serde_yaml::Value = serde_yaml::from_str(frontmatter).unwrap();
+    for key in ["path", "digest_state", "digest", "availability"] {
+        assert!(fields.get(key).is_none(), "new pointer duplicates {key}");
+    }
     let pointer_tags = fields["tags"].as_sequence().unwrap();
     assert_eq!(pointer_tags.len(), 2);
     assert!(
