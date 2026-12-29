@@ -33,6 +33,35 @@ impl Fixture {
             id: String::new(),
         }
     }
+    /// Initialize one text policy and its exposure through the Storage owner.
+    fn with_limit(extension: &str, limit: usize, sensitive: bool, excluded: &[String]) -> Self {
+        let mut f = Self::empty();
+        f.id = home::LIBRARY.into();
+        fs::create_dir(&f.root).unwrap();
+        let marker = serde_json::to_vec(&json!({
+            "version":2,"name":"Example","library_id":home::LIBRARY,
+            "text_root":"pages","mounts":[],"convention_version":"0.3",
+            "exposure":{"mode":"off","sensitive":sensitive,"excluded_paths":excluded,"transports":[]},
+            "index_text_limit":{"max_bytes":limit,"extensions":[extension]}
+        }))
+        .unwrap();
+        let store =
+            knowledge_storage::Store::open(&f.root, home::LIBRARY, "setup", home::Policy).unwrap();
+        home::with_preflight(|pre| {
+            store
+                .initialize(
+                    "setup",
+                    &[knowledge_storage::Seed {
+                        path: CONFIG_FILE,
+                        bytes: &marker,
+                    }],
+                    pre,
+                )
+                .unwrap();
+        });
+        fs::create_dir(f.root.join("raw")).unwrap();
+        f
+    }
     /// Seed through the actual CLI init, then reconcile the static native corpus once.
     fn new() -> Self {
         let mut fixture = Self::empty();
@@ -106,6 +135,30 @@ impl Fixture {
             root.display(),
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+    /// Inspect only the diagnostics of a successful search that did not match.
+    fn lexical_notice(&self, flags: &[&str]) -> String {
+        let out = self
+            .command()
+            .env_remove("OMNI_NATIVE_TRACE")
+            .arg("--root")
+            .arg(&self.root)
+            .args([
+                "search",
+                "absentword",
+                "--mode",
+                "bm25",
+                "--canonical",
+                "--json",
+            ])
+            .args(flags)
+            .output()
+            .unwrap();
+        let notice = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{notice}");
+        let result: omni_service::SearchResult = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(result.groups.iter().all(|group| group.files.is_empty()));
+        notice
     }
     /// Execute one cold search and require the full public labelled result shape.
     fn search(&self, arguments: &[&str]) -> Value {
@@ -484,6 +537,10 @@ impl Mcp {
     /// Require typed canonical structured content and its exact text mirror, including errors.
     fn canonical(&mut self, name: &str, arguments: Value) -> Value {
         let reply = self.tool(name, arguments);
+        Self::canonical_result(&reply)
+    }
+    /// Check the existing JSON contract even when the transport carries an extra text item.
+    fn canonical_result(reply: &Value) -> Value {
         assert!(
             reply.get("error").is_none(),
             "canonical tool envelope: {reply}"
@@ -523,6 +580,264 @@ impl Drop for Mcp {
 fn query(id: &str, keywords: &[&str], methods: &[&str], tags: &[&str], sensitive: bool) -> Value {
     json!({"query":{"library_ids":[id],"keywords":keywords,"methods":methods,"required_tags":tags,"case_sensitive":sensitive,"limit":5,
         "budget":{"max_files":1000,"max_bytes":"67108864","max_millis":60000,"max_memory_bytes":"536870912"},"image_query":null}})
+}
+
+/// Require the whole byte count on the named entry, independent of surrounding prose.
+fn check_omission(notice: &str, path: &str, omitted: usize) {
+    assert_eq!(notice.matches(path).count(), 1, "{notice}");
+    let line = notice.lines().find(|line| line.contains(path)).unwrap();
+    assert!(
+        line.split(|c: char| !c.is_ascii_digit())
+            .any(|n| n.parse::<usize>() == Ok(omitted)),
+        "{notice}"
+    );
+}
+
+/// Return diagnostic lines that carry no named example.
+fn other_lines(notice: &str) -> BTreeSet<&str> {
+    notice
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains("raw/"))
+        .collect()
+}
+
+/// A successful lexical miss can still leave part of the selected original unsearched.
+#[test]
+fn lexical_misses_report_the_unindexed_suffix() {
+    let mut fixture = Fixture::empty();
+    home::initialize(fixture.directory.path(), &["raw/excluded.jsonl"]);
+    fixture.id = home::LIBRARY.into();
+    let file = "raw/events.jsonl";
+    let word = "cobaltlantern";
+    let last = format!("{{\"item\":\"{word}\"}}\n");
+    let mut body = "{}\n".repeat(11000);
+    body.push_str(&" ".repeat(34_460 - body.len() - last.len()));
+    body.push_str(&last);
+    for path in [file, "raw/excluded.jsonl"] {
+        fs::write(fixture.root.join(path), &body).unwrap();
+    }
+    fixture.index(&fixture.root);
+    let check_miss = |search: &Value| {
+        assert!(paths(search, &fixture.id).is_empty());
+        let coverage = &search["groups"][0]["coverage"];
+        assert_eq!(coverage["pending_extraction"], "1");
+        assert!(coverage["stopped_reason"].is_null());
+    };
+    let mut notices = Vec::new();
+    for flags in [&["--canonical", "--json"][..], &["--json"], &[]] {
+        let out = fixture
+            .command()
+            .arg("--root")
+            .arg(&fixture.root)
+            .args(["search", word, "--mode", "literal"])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        match flags {
+            [] => assert!(out.stdout.trim_ascii().is_empty()),
+            ["--json"] => assert_eq!(
+                serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+                json!([])
+            ),
+            _ => check_miss(&serde_json::from_slice(&out.stdout).unwrap()),
+        }
+        notices.push(String::from_utf8(out.stderr).unwrap());
+    }
+    for legacy in [false, true] {
+        let mut session = Mcp::start(&fixture, legacy);
+        let reply = if legacy {
+            session.tool("search", json!({"query":word,"mode":"bm25","limit":5}))
+        } else {
+            session.tool(
+                "query",
+                query(&fixture.id, &[word], &["bm25", "literal"], &[], false),
+            )
+        };
+        let items = reply["result"]["content"].as_array().unwrap();
+        if legacy {
+            assert_eq!(reply["result"]["isError"], false);
+            assert_eq!(
+                serde_json::from_str::<Value>(items[0]["text"].as_str().unwrap()).unwrap(),
+                json!([])
+            );
+        } else {
+            check_miss(&Mcp::canonical_result(&reply)["search"]);
+        }
+        session.finish();
+        if let [_, item] = &items[..] {
+            assert_eq!(item["type"], "text");
+            notices.push(item["text"].as_str().unwrap().to_owned());
+        } else {
+            assert_eq!(items.len(), 1);
+            notices.push(String::new());
+        }
+    }
+    assert!(
+        notices.iter().all(|s| !s.is_empty()),
+        "missing coverage on CLI or MCP miss: {notices:?}"
+    );
+    for notice in notices {
+        check_omission(&notice, file, 18_076);
+        assert!(notice.contains(&fixture.id), "{notice}");
+        assert!(!notice.contains("excluded") && !notice.contains(word));
+        assert!(!notice.contains(fixture.root.to_str().unwrap()));
+    }
+}
+
+/// Exercise zero and multi-part prefixes through the Storage marker owner.
+#[test]
+fn omitted_bytes_use_the_entire_direct_representation() {
+    let body = "ordinary line\n".repeat(90_000);
+    let notices = [0, 1_100_000].map(|limit| {
+        let f = Fixture::with_limit("ndjson", limit, false, &[]);
+        fs::write(f.root.join("raw/log.ndjson"), &body).unwrap();
+        fs::write(f.root.join("raw/complete.txt"), "ordinary line").unwrap();
+        fs::write(f.root.join("raw/opaque.ndjson"), b"%PDF-1.7\n\0").unwrap();
+        f.index(&f.root);
+        (f.lexical_notice(&[]), body.len() - limit)
+    });
+    for (notice, gap) in notices {
+        check_omission(&notice, "raw/log.ndjson", gap);
+        assert!(
+            !notice.contains("complete.txt") && !notice.contains("opaque.ndjson"),
+            "{notice}"
+        );
+    }
+}
+
+/// Current exposure bounds both named examples and any indication of additional examples.
+#[test]
+fn exposure_limits_lexical_notices() {
+    let names: Vec<_> = (0..5).map(|i| format!("raw/event{i}.jsonl")).collect();
+    let observe = |sensitive, excluded: &[String]| {
+        let f = Fixture::with_limit("jsonl", 16_384, sensitive, excluded);
+        for name in &names {
+            fs::write(f.root.join(name), "{}\n".repeat(6000)).unwrap();
+        }
+        f.index(&f.root);
+        let notice = f.lexical_notice(&[]);
+        let mut session = Mcp::start(&f, false);
+        let reply = session.tool(
+            "query",
+            query(&f.id, &["absentword"], &["bm25"], &[], false),
+        );
+        assert!(paths(&Mcp::canonical_result(&reply)["search"], &f.id).is_empty());
+        session.finish();
+        (notice, reply["result"]["content"].as_array().unwrap().len())
+    };
+    let open = observe(false, &[]);
+    let sensitive = observe(true, &[]);
+    let excluded = observe(false, &names);
+    assert!(open.0.contains("raw/"));
+    assert_eq!(open.1, 2);
+    assert_eq!(sensitive, (String::new(), 1));
+    assert_eq!(excluded, (String::new(), 1));
+}
+
+/// Only examples admitted by the request can be named or trigger overflow.
+#[test]
+fn required_tags_filter_unindexed_examples_before_the_limit() {
+    let f = Fixture::empty();
+    home::initialize(f.directory.path(), &[]);
+    let source = f.directory.path().join("selected.jsonl");
+    let body = "public entry\n".repeat(1500);
+    fs::write(&source, &body).unwrap();
+    let add = f
+        .command()
+        .arg("--root")
+        .arg(&f.root)
+        .args(["add", "--tag", "Selected"])
+        .arg(source)
+        .output()
+        .unwrap();
+    assert!(
+        add.status.success(),
+        "{}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+    f.index(&f.root);
+    let before = f.lexical_notice(&["--tag", "Selected"]);
+    for i in 0..5 {
+        fs::write(f.root.join(format!("raw/other{i}.jsonl")), &body).unwrap();
+    }
+    f.index(&f.root);
+    let selected = f.lexical_notice(&["--tag", "Selected"]);
+    assert!(f.lexical_notice(&["--tag", "Missing"]).is_empty());
+    assert!(selected.contains("raw/selected.jsonl"), "{selected}");
+    assert_eq!(selected, before);
+}
+
+/// Shared names stay qualified, and neither example count nor escaping can overflow the diagnostic.
+#[test]
+fn recursive_notices_bound_complete_escaped_examples() {
+    let f = Fixture::empty();
+    let child = f.root.join("nested");
+    let mut ids = Vec::new();
+    let relative = "raw/shared.jsonl";
+    let body = "privatepayload\n".repeat(1200);
+    for root in [&f.root, &child] {
+        ids.push(
+            KnowledgeBase::init(root, "Sample")
+                .unwrap()
+                .config
+                .library_id
+                .unwrap(),
+        );
+        fs::write(root.join(relative), &body).unwrap();
+    }
+    f.index(&child);
+    f.index(&f.root);
+    let both = f.lexical_notice(&["--recursive"]);
+    for i in 0..3 {
+        fs::write(f.root.join(format!("raw/extra{i}.jsonl")), &body).unwrap();
+    }
+    f.index(&f.root);
+    let short = f.lexical_notice(&["--recursive"]);
+
+    // Four individually valid paths exceed the byte budget after JSON escaping.
+    let long = Fixture::empty();
+    KnowledgeBase::init(&long.root, "Sample").unwrap();
+    let dir = format!("raw/{}", format!("{}/", "\"".repeat(155)).repeat(4));
+    fs::create_dir_all(long.root.join(&dir)).unwrap();
+    let mut names = Vec::new();
+    for i in 0..4 {
+        let name = format!("{dir}item{i}.jsonl");
+        fs::write(long.root.join(&name), &body).unwrap();
+        names.push(serde_json::to_string(&name).unwrap());
+    }
+    long.index(&long.root);
+    let escaped = long.lexical_notice(&[]);
+    for id in ids {
+        assert_eq!(
+            both.lines()
+                .filter(|line| line.contains(&id) && line.contains(relative))
+                .count(),
+            1,
+            "{both}"
+        );
+    }
+    assert_eq!(short.matches(".jsonl").count(), 4, "{short}");
+    let normal = other_lines(&both);
+    let shown = names
+        .iter()
+        .filter(|name| escaped.contains(name.as_str()))
+        .count();
+    assert!((1..4).contains(&shown));
+    assert_eq!(escaped.matches("raw/").count(), shown);
+    for notice in [&short, &escaped] {
+        assert!(notice.len() <= 4096);
+        let lines = other_lines(notice);
+        let extra = lines.difference(&normal).collect::<Vec<_>>();
+        assert_eq!(extra.len(), 1, "{notice}");
+        assert!(!extra[0].contains(|c: char| c.is_ascii_digit()), "{notice}");
+        assert!(!notice.contains("privatepayload") && !notice.contains("absentword"));
+    }
 }
 
 /// Approve one exact summary on a private terminal and return the registration receipt.
@@ -1064,7 +1379,7 @@ fn canonical_mcp_repeated_queries_preserve_keywords_errors_and_prior_results() {
     legacy.finish();
 }
 
-/// An actual output consumer that changes a winner after accepting only the first byte.
+/// An output consumer that can change a source after accepting only the first byte.
 struct BoundaryWriter {
     mutate: Option<PathBuf>,
     bytes: Vec<u8>,
@@ -1125,7 +1440,14 @@ impl Write for BoundaryWriter {
 
 /// Build requests only through the frozen public codec, preserving actual library selection.
 fn direct_request(id: &str, request_id: &str, keyword: &str) -> omni_service::Request {
-    let mut arguments = query(id, &[keyword], &["bm25"], &["AlphaTag"], false);
+    direct_query(
+        request_id,
+        query(id, &[keyword], &["bm25"], &["AlphaTag"], false),
+    )
+}
+
+/// Admit the exact requested filters through the public wire codec.
+fn direct_query(request_id: &str, mut arguments: Value) -> omni_service::Request {
     arguments
         .as_object_mut()
         .unwrap()
@@ -1332,9 +1654,64 @@ fn public_native_reply_rechecks_writes_and_collects_after_flush_failure() {
             baseline,
             "retry after flush retained actual native credit"
         );
+        // A source with no hit still owns its name until the notice is fully delivered.
+        let miss = direct_query(
+            "suffix",
+            query(id.as_str(), &["absentword"], &["literal"], &[], false),
+        );
+        let mut writer = BoundaryWriter {
+            mutate: Some(root.join("raw/events.jsonl")),
+            bytes: Vec::new(),
+            writes: 0,
+            flushes: 0,
+            fail_flush: false,
+        };
+        let result = host.with_query(&miss, |reply| {
+            assert!(!reply.is_error());
+            reply.write_mcp(&mut writer, &json!(1), false)
+        });
+        assert_eq!(writer.bytes.len(), 1);
+        assert!(result.is_err(), "changed non-hit was delivered");
+        assert_eq!(
+            Account::current()
+                .unwrap()
+                .status()
+                .unwrap()
+                .queue
+                .unsettled,
+            0
+        );
+        assert_eq!(account_reservation(), baseline);
+
+        // CLI diagnostics have a separate consumer after successful stdout delivery.
+        let mut stderr = Vec::new();
+        let result = host.with_query(&miss, |reply| {
+            let mut stdout = Vec::new();
+            reply.write_search(&mut stdout).unwrap();
+            let search: omni_service::SearchResult = serde_json::from_slice(&stdout).unwrap();
+            assert!(search.groups[0].files.is_empty());
+            fs::write(root.join("raw/second.jsonl"), "changed after stdout\n").unwrap();
+            reply.write_index_notice(&mut stderr)
+        });
+        assert!(result.is_err(), "notice no longer has a current source");
+        assert!(stderr.is_empty(), "stale source reached stderr");
+        assert_eq!(
+            Account::current()
+                .unwrap()
+                .status()
+                .unwrap()
+                .queue
+                .unsettled,
+            0
+        );
+        assert_eq!(account_reservation(), baseline);
         return;
     }
     let fixture = Fixture::new();
+    for path in ["raw/events.jsonl", "raw/second.jsonl"] {
+        fs::write(fixture.root.join(path), "entry\n".repeat(3000)).unwrap();
+    }
+    fixture.index(&fixture.root);
     let mut command = Command::new(std::env::current_exe().unwrap());
     fixture.environment(&mut command);
     let output = command

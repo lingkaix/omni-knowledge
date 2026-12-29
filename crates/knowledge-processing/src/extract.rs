@@ -124,7 +124,7 @@ pub fn extract_index_file_funded(
     } else {
         format
     };
-    let child_needed = opaque_mode(&detected) || matches!(detected.as_str(), "doc" | "rtf");
+    let child_needed = !uses_direct_text(&detected);
     let prefix = text_prefix
         .filter(|_| !child_needed)
         .map(|n| n.min(max_bytes));
@@ -359,6 +359,12 @@ fn classify(extension: &str) -> String {
         _ => "unknown",
     }
     .to_string()
+}
+
+/// Returns whether the detected extraction format uses original bytes, not a parser's output.
+/// Use the observed format, not the filename: PDF detection can override a text suffix.
+pub fn uses_direct_text(format: &str) -> bool {
+    !opaque_mode(format) && !matches!(format, "doc" | "rtf")
 }
 
 fn opaque_mode(format: &str) -> bool {

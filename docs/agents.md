@@ -45,6 +45,9 @@ See [direct stdio operations](specs/service.md#direct-stdio-knowledge-and-skills
 5. Search for candidates, then read original or extracted evidence.
 6. Write synthesis with source links and update navigation and history.
 
+If search reports unindexed bytes, the prefix set by `index_text_limit` can hide later entries; raise `max_bytes` for the listed extensions in `omni-knowledge.json` and run `omni index` again.
+The maximum is 8 MiB (8,388,608 bytes) per file, so split larger logs into smaller files if you need every entry searchable.
+
 The `list` tool returns compact metadata without document bodies.
 The legacy `list` and `status` tools use the same published index selection as their CLI commands.
 If a CLI list stops during the scan, it closes the JSON array of rows already emitted and returns a nonzero exit status.
