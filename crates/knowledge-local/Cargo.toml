@@ -5,6 +5,9 @@ edition = "2024"
 description = "Confined ordinary-local read adapter for one selected mount root"
 license = "Apache-2.0"
 
+[features]
+test-no-birth = []
+
 [dependencies]
 globset = "=0.4.20"
 regex = "1"

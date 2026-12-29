@@ -1,6 +1,89 @@
 //! Bounded streaming metadata enumeration; output history does not accumulate in working memory.
 use super::*;
+
+/// A successful listing can still omit names outside the selected scope.
+#[derive(Default)]
+pub struct CorpusCoverage {
+    /// Number of entries pruned by corpus rules, never by access policy.
+    pub excluded: u64,
+    /// True only if no user scope or unreadable folder could hide a moved source.
+    pub full: bool,
+}
+
+/// A no-follow sample for one recorded name. Compare obstruction identities only within this walk.
+#[derive(PartialEq, Eq)]
+pub enum TrackingName {
+    /// A policy, child marker or unreadable folder prevents any conclusion about this name.
+    Unobserved,
+    /// A name or its ancestor is absent.
+    Missing,
+    /// A directory, covering regular file or special node occupies the name or an ancestor.
+    Obstructed(u64, u64),
+    /// An actual regular file at the name, never authority to read it.
+    File(Box<StatSnapshot>),
+}
+
+/// Open the observed directory without following substitutions or crossing a library marker.
+/// Return no directory for a child library. Report all other failed probes to the caller.
+fn descend(
+    dir: &File,
+    name: &str,
+    observed: &native::Observed,
+) -> Result<Option<File>, BackendError> {
+    let child = native::open_directory(dir, name).map_err(map_native)?;
+    let actual = native::identity_of(&child).map_err(map_native)?;
+    if actual != (observed.device, observed.inode, native::NodeKind::Directory) {
+        return Err(BackendError::Unavailable(Unavailable::Changed));
+    }
+    match native::observe(&child, c"omni-knowledge.json") {
+        Ok(_) => Ok(None),
+        Err(native::NativeError::Os(rustix::io::Errno::NOENT)) => Ok(Some(child)),
+        Err(error) => Err(map_native(error)),
+    }
+}
+
 impl<P: LocalReadPolicy> LocalMount<P> {
+    /// Recheck a recorded name without following a link, inspecting child contents or reading bytes.
+    /// Unreliable metadata and changes to the selected root or policy refuse the observation.
+    pub fn tracking_name(&self, path: &RelativePath) -> Result<TrackingName, BackendError> {
+        let admission = match gate(&self.policy, &self.library_id, &self.mount_id, self.kind)? {
+            Gate::Proceed(a) => a,
+            Gate::Cancel => return Err(BackendError::Unavailable(Unavailable::Unknown)),
+            Gate::Refuse(e) => return Err(e),
+        };
+        if outside(path.as_str(), &admission.outside) || self.corpus_excludes(path.as_str()) {
+            return Ok(TrackingName::Unobserved);
+        }
+        let mut dir = self.root()?;
+        let mut parts = path.as_str().split('/').peekable();
+        while let Some(part) = parts.next() {
+            let name = CString::new(part).map_err(|_| BackendError::InvalidRequest)?;
+            let observed = match native::tracking_entry(&dir, &name).map_err(map_native) {
+                Ok(sample) => sample,
+                Err(BackendError::Unavailable(Unavailable::Deleted)) => {
+                    return Ok(TrackingName::Missing);
+                }
+                Err(e) => return Err(e),
+            };
+            if parts.peek().is_none() && observed.kind == native::NodeKind::File {
+                return Ok(TrackingName::File(Box::new(snapshot_from(
+                    self, path, &observed,
+                ))));
+            }
+            if parts.peek().is_none() || observed.kind != native::NodeKind::Directory {
+                return Ok(TrackingName::Obstructed(observed.device, observed.inode));
+            }
+            dir = match descend(&dir, part, &observed) {
+                Ok(Some(child)) => child,
+                Ok(None) | Err(BackendError::Unavailable(Unavailable::Denied)) => {
+                    return Ok(TrackingName::Unobserved);
+                }
+                Err(e) => return Err(e),
+            };
+        }
+        Err(BackendError::InvalidRequest)
+    }
+
     /// Observe the actual current selected native root identity; this data grants no read permission.
     pub fn root_identity(&self) -> Result<(u64, u64), BackendError> {
         let root = self.root()?;
@@ -25,8 +108,7 @@ impl<P: LocalReadPolicy> LocalMount<P> {
         holding: &knowledge_core::admission::Holding,
         mut consume: impl FnMut(ListedEntry) -> Result<(), BackendError>,
     ) -> Result<Enumeration, BackendError> {
-        self.visit_corpus(budget, holding, |entry, _| consume(entry))
-            .map(|(result, _)| result)
+        self.visit_entries(budget, holding, |entry, _| consume(entry), None)
     }
 
     /// Counts only pruned corpus exclusions encountered by this walk, including one per
@@ -38,10 +120,10 @@ impl<P: LocalReadPolicy> LocalMount<P> {
         budget: Budget,
         holding: &knowledge_core::admission::Holding,
         consume: impl FnMut(ListedEntry, (u64, u64)) -> Result<(), BackendError>,
-    ) -> Result<(Enumeration, u64), BackendError> {
-        let mut excluded = 0;
-        let result = self.visit_entries(budget, holding, consume, &mut excluded)?;
-        Ok((result, excluded))
+    ) -> Result<(Enumeration, CorpusCoverage), BackendError> {
+        let mut coverage = CorpusCoverage::default();
+        let result = self.visit_entries(budget, holding, consume, Some(&mut coverage))?;
+        Ok((result, coverage))
     }
 
     /// Streams the selected corpus and records each pruned entry before lookup or descent.
@@ -50,8 +132,11 @@ impl<P: LocalReadPolicy> LocalMount<P> {
         budget: Budget,
         holding: &knowledge_core::admission::Holding,
         mut consume: impl FnMut(ListedEntry, (u64, u64)) -> Result<(), BackendError>,
-        excluded: &mut u64,
+        tracking: Option<&mut CorpusCoverage>,
     ) -> Result<Enumeration, BackendError> {
+        let tolerant = tracking.is_some();
+        let mut unused = CorpusCoverage::default();
+        let coverage = tracking.unwrap_or(&mut unused);
         admitted_budget(holding, budget)?;
         let root = self.root()?;
         let started = Instant::now();
@@ -66,6 +151,8 @@ impl<P: LocalReadPolicy> LocalMount<P> {
             }
             Gate::Refuse(e) => return Err(e),
         };
+        coverage.full = self.corpus_fingerprint().is_none()
+            && a.outside.iter().all(|p| BOOKKEEPING.contains(&p.as_str()));
         if !budget_allows_start(budget) || budget.max_memory_bytes < FRAME_RESERVE {
             return Ok(partial(
                 vec![],
@@ -100,6 +187,14 @@ impl<P: LocalReadPolicy> LocalMount<P> {
                         },
                         &a,
                     );
+                }
+                FrameStep::Error(native::NativeError::Os(e))
+                    if tolerant
+                        && stack.len() > 1
+                        && map_errno(e) == BackendError::Unavailable(Unavailable::Denied) =>
+                {
+                    coverage.full = false;
+                    stack.pop();
                 }
                 FrameStep::Error(e) => {
                     return stop_or_err(vec![], examined, bytes_read, started, e);
@@ -146,20 +241,26 @@ impl<P: LocalReadPolicy> LocalMount<P> {
                     }
                     let matches_rule = self.corpus_excludes(path.as_str());
                     if matches_rule && !self.corpus.protects_descendants(path.as_str()) {
-                        *excluded += 1;
+                        coverage.excluded += 1;
                         continue;
                     }
-                    let observed = match native::observe(&frame.dir, &name) {
+                    let sample = if tolerant {
+                        native::tracking_entry
+                    } else {
+                        native::observe
+                    };
+                    let observed = match sample(&frame.dir, &name) {
                         Ok(o) => o,
                         Err(e) => return stop_or_err(vec![], examined, bytes_read, started, e),
                     };
                     if matches_rule && observed.kind != native::NodeKind::Directory {
-                        *excluded += 1;
+                        coverage.excluded += 1;
                         continue;
                     }
                     let kind = match observed.kind {
                         native::NodeKind::File => EntryKind::File,
                         native::NodeKind::Directory => EntryKind::Directory,
+                        native::NodeKind::Unsupported if tolerant => continue,
                         native::NodeKind::Unsupported => {
                             return Ok(stop(EnumerationStop::Unsupported, examined, bytes_read));
                         }
@@ -179,20 +280,23 @@ impl<P: LocalReadPolicy> LocalMount<P> {
                         return Ok(stop(EnumerationStop::BudgetExhausted, examined, bytes_read));
                     }
                     let child = if kind == EntryKind::Directory {
-                        let child = native::open_directory(&frame.dir, text).map_err(map_native)?;
-                        match native::observe(&child, c"omni-knowledge.json") {
-                            Ok(_) => continue,
-                            Err(native::NativeError::Os(e)) if e == rustix::io::Errno::NOENT => {}
-                            Err(e) => return stop_or_err(vec![], examined, bytes_read, started, e),
-                        }
-                        let (dev, ino, k) = native::identity_of(&child).map_err(map_native)?;
-                        if dev != observed.device
-                            || ino != observed.inode
-                            || k != native::NodeKind::Directory
-                        {
-                            return Ok(stop(EnumerationStop::Changed, examined, bytes_read));
-                        }
-                        let iter = native::read_dir(&child).map_err(map_native)?;
+                        let child = match descend(&frame.dir, text, &observed) {
+                            Ok(Some(child)) => child,
+                            Ok(None) => continue,
+                            Err(BackendError::Unavailable(Unavailable::Denied)) if tolerant => {
+                                coverage.full = false;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        };
+                        let iter = match native::read_dir(&child).map_err(map_native) {
+                            Ok(iter) => iter,
+                            Err(BackendError::Unavailable(Unavailable::Denied)) if tolerant => {
+                                coverage.full = false;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        };
                         Some(Frame {
                             iter,
                             prefix: path.as_str().to_owned(),

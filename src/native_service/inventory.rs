@@ -337,7 +337,7 @@ impl NativeLibraryService {
         hex::encode(Sha256::digest(format!("{generation}:{filter}:{limit}")))
     }
 
-    // One root/policy/copy-quote path for actual Refresh and actual readonly Query intent.
+    /// Bind Refresh and read-only Query to the same prepaid root and exclusion checks.
     fn inventory_bindings(
         &self,
         owner: &Owner,
@@ -407,7 +407,7 @@ impl NativeLibraryService {
                     .map(|p| knowledge_core::data::RelativePath::new(p.as_str()).map_err(refused))
                     .collect::<std::result::Result<Vec<_>, _>>()?;
                 // Canonical native bookkeeping is never original content or a source identity.
-                for path in [".omni", ".git", "journal", "sources"] {
+                for path in knowledge_local::BOOKKEEPING {
                     outside_scope
                         .push(knowledge_core::data::RelativePath::new(path).map_err(refused)?);
                 }
@@ -647,6 +647,14 @@ impl NativeLibraryService {
                 knowledge_core::backend::Unavailable::Changed
             )
         );
+        // Only this refresh inherits its own body refusals. Other callers may read the same
+        // state without inheriting this run's access rights, budget or failures.
+        for row in &mut view.records {
+            if let Some(error) = reconciled.body_refusal(&row.source_id) {
+                row.version = None;
+                row.verification = knowledge_storage::Verification::Failed(error);
+            }
+        }
         let scan = self.inventory_label(view.generation);
         let check_budget = Budget {
             max_files: 1,

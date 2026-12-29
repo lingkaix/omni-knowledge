@@ -226,8 +226,11 @@ Captured work binds the opened root and library identity; root replacement/remov
 
 Content digest identifies a byte version; source ID identifies an asset; file ID is move/rename evidence.
 Group hard-link names within the listing. Across listings, first match the same backend and inode with known matching birth time or generation. Device numbers are not file evidence.
-Then match unclaimed live records by an unchanged path. In a split prefer the first surviving name in sorted order. In a merge prefer the smallest eligible ID.
+Then match unclaimed live records by a surviving path. In a merge prefer the smallest eligible ID.
+An unobserved recorded link reserves its ID against a different visible file. Keep a linked file at its own unchanged name; never infer a move from size, time or an unqualified inode.
+If several different files compete at an entry's names without qualified file evidence, keep the ID only for the unique file whose size and modification time still match at its own name. If there is no unique survivor, none inherits the ID.
 An ordinary same-path save retains its ID unless the prior loss was observed or either file is identified elsewhere. Deletion and recreation between observations can be indistinguishable from a save.
+An editor that moves the original to a backup leaves the ID with the backup when file evidence identifies it there.
 Across mounts, preserve source identity only for an explicit transfer or confirmed association.
 Equal digests prove equal bytes, not that two duplicate files are the same asset.
 Give unmatched files new `ks_` UUIDv7 IDs. A copy followed by deletion without file evidence is not a rename.
@@ -238,8 +241,10 @@ Never reactivate a deleted ID.
 
 Storage owns one authoritative `journal/tracking.json` per library. It contains the format, library ID, generation and records sorted by ID, one per file or tombstone.
 Each record stores the first name in its stat, other sorted names, availability, verification and optional digest. Unavailable records do not own names.
+Store only verified or unknown digest status. A caller's refusal, budget or choice not to verify does not change the stored facts. Preserve the known digest across an unchanged stat and replace it only on new evidence.
 Serialize changes under the home lane. Replace a changed state as a whole after file sync, then sync the parent. Only the next writer reclaims interrupted scratch.
 Readers keep one immutable selection and detect replacement before continuing. A record ordinal belongs only to that selection.
+Locate a published source by ID and admitted path in the current selection before using a page position, even when the generation is unchanged.
 The native inventory label binds the selected generation to the index filter and text limits, so changing an index rule does not require a tracking write.
 An unchanged listing writes nothing. Initialize state before the first operation stream. Refuse a nonempty operation stream without state; there is no in-product conversion.
 
@@ -274,9 +279,11 @@ Coarse timestamps, unreliable IDs, and forced verification enter the hash-candid
 Offer full hash verification because restored-stat unobserved edits can defeat cheap freshness checks.
 Do not claim stat-only detection of a stat-preserved edit.
 
-Only complete relevant coverage and a final stat can retire an ID. Each of its names must be absent or occupied by a different revalidated winner.
-Incomplete, denied, excluded, offline or cancelled coverage cannot prove loss.
-Before installing into a known vacancy or deliberately removing a name, withdraw its claim durably under the same lane. Do not withdraw during the displacement phase of a save.
+Only full source coverage and final checks can retire an ID. Bookkeeping directories do not limit source coverage. Account and library exclusions do.
+A missing name, a directory instead of a file, a non-directory ancestor, a reliably identified special node or symbolic link, or another revalidated winner ends that name's claim. Never open or follow an obstruction.
+Keep unobserved names below an exclusion, a child library or an unreadable directory. Do not disclose them. Continue elsewhere. A failed deciding stat, an incomplete listing or drift cancels the update.
+If the last name is lost without full coverage, withdraw the entry. Only qualified file evidence can restore it. Delete it on a later full walk if that evidence is absent.
+Before installing into a known vacancy or deliberately removing a name, withdraw its claim durably under the same lane. For a removal, resolve intervening saves, moves and splits before withdrawing the actual held file. Do not withdraw during the displacement phase of a save.
 Keep other links live. The last withdrawn name is unavailable until reconciliation. Restore a failed removal only on proof of the unchanged original.
 After a stop between withdrawal and removal, file evidence recovers an untouched original. Without birth time or generation, issue a new ID and keep the old one deleted.
 Growing files and renamed temporary files remain `writing` until quiet/stable; retry a new version instead of indexing half a file.

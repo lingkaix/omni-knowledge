@@ -1,6 +1,5 @@
 //! Capture through the local owner's terminal and the existing confined Storage writer.
 
-use crate::annotations::IMPORT_BUDGET;
 use crate::mcp_native::{NativeQueryHost, holding};
 use knowledge_core::{
     backend::Budget,
@@ -11,6 +10,7 @@ use knowledge_core::{
 use knowledge_local::{
     CurrentAdmission, LocalMount, LocalReadPolicy, LocalityPremise, ReadDecision,
 };
+use knowledge_storage::ORIGINAL_BUDGET;
 use knowledge_storage::{Preflight, ReconcileOptions, Schedule, Store, WriteContext, WritePolicy};
 use omni_service::{ErrorCode, Id, RelativePath, authority::Permit};
 use rustix::{
@@ -261,7 +261,7 @@ impl ApprovedCapture<'_> {
                     .map(StoragePath::new)
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|_| ErrorCode::NotExposed)?;
-                for path in [".omni", ".git", "journal", "sources"] {
+                for path in knowledge_local::BOOKKEEPING {
                     outside.push(StoragePath::new(path).map_err(|_| ErrorCode::Internal)?);
                 }
                 Ok(CapturePolicy {
@@ -307,13 +307,13 @@ impl ApprovedCapture<'_> {
     /// Installs the exclusive raw file and completes its M1 pointer before issuing a receipt.
     fn install(self) -> Result<Value, ErrorCode> {
         let mut credit = holding(Reservation {
-            memory_bytes: IMPORT_BUDGET.max_memory_bytes,
+            memory_bytes: ORIGINAL_BUDGET.max_memory_bytes,
             temporary_bytes: 16 * 1024 * 1024,
         })
         .map_err(|_| ErrorCode::Busy)?;
         let preflight = Preflight {
             holding: &credit,
-            budget: IMPORT_BUDGET,
+            budget: ORIGINAL_BUDGET,
         };
         let result = self.install_with(&preflight);
         credit.finish().map_err(|_| ErrorCode::Indeterminate)?;

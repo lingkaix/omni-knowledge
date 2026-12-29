@@ -25,13 +25,15 @@ Each later call asks `LocalReadPolicy::decide` again. Constructing `CurrentAdmis
 `ReadDecision::Deny` returns `Unavailable::Denied`.
 
 `outside_scope` is the caller's union of exposure exclusions and child-owned scopes, including descendants.
-This adapter does not detect `omni-knowledge.json`, inner mounts, or which of those two categories a path belongs to.
+The public list and direct reads rely on that admission. The streaming walk and tracking name checks also stop at any child `omni-knowledge.json` marker.
 A path equal to an outside scope, or a descendant of one, is refused before lookup.
 A prefix that does not end on a path boundary is not an exclusion (`hidden` does not exclude `hidden-file`).
 
 The native consumer can bind the [library corpus filter](../../docs/specs/storage.md#library-corpus-exclusions) to its inventory view.
 The compiler refuses globs that overlap reserved paths and matches protected pages against the manifest's text root.
 `visit_corpus` counts matching entries it prunes before body verification. It descends through matching directories inside the text root.
+Its `CorpusCoverage` distinguishes a finished walk from proof that no file could have moved outside this caller's view.
+The tracking walk passes reliably identified special nodes without opening them. It skips unreadable child folders and marks coverage incomplete. A root failure or an unreliable deciding stat still refuses the walk.
 The filter contributes to the corpus scan identity. It conveys no read authority.
 
 ## Operations
@@ -53,7 +55,8 @@ A missing final node is an available observation of `Deleted`.
 A symlink or special node is an available observation of `Unsupported`.
 An excluded path is `Unavailable::Denied` before lookup, so denial is not an existence answer.
 `FileIdEvidence` carries the backend and inode only with actual birth time or generation. Device numbers do not qualify stored evidence. The live descriptor checks still enforce root containment.
-`listing_inode` groups names within one listing only. Use `tracking_visible` to filter stored metadata under actual read exclusions before exposing it.
+`visit_corpus` supplies the live device and inode for grouping links within one listing only. Use `tracking_name` to distinguish an unobserved name from a missing or obstructed one without following a link.
+The `test-no-birth` feature lets Storage tests omit qualified evidence on one real mount. It does not change the files or the matching code.
 Linux `statx` birth time is used when the kernel mask includes it. Linux generation is not observed.
 macOS uses `st_birthtime` and nonzero `st_gen`. Zero birth and zero generation stay `None`.
 `stable_file_id` stays false because an inode is not a reuse proof.

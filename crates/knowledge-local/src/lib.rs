@@ -15,6 +15,7 @@ mod monitor;
 pub use corpus_filter::{CorpusFilter, CorpusFilterError};
 mod native;
 mod stream;
+pub use stream::{CorpusCoverage, TrackingName};
 mod watch;
 pub use monitor::{Monitor, MonitorPolicy, TrackingMode, TrackingStatus};
 pub use watch::{HintState, HintWatch, NativeCursor, WatchError};
@@ -32,6 +33,9 @@ use std::fs::File;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+/// Home bookkeeping and authored pointers are not members of the native source namespace.
+pub const BOOKKEEPING: [&str; 4] = [".omni", ".git", "journal", "sources"];
 
 /// Capture the freshness witness for a cached original from its open descriptor.
 /// The inode, size, modification and change clocks and link count detect drift, not a move.
@@ -143,6 +147,8 @@ pub struct LocalMount<P: LocalReadPolicy> {
     library_id: String,
     mount_id: Option<String>,
     policy: P,
+    #[cfg(feature = "test-no-birth")]
+    omit_birth: bool,
     corpus: CorpusFilter,
     /// Actual selected native backend class, never inferred from path or portable declarations.
     kind: BackendKind,
@@ -172,6 +178,8 @@ impl<P: LocalReadPolicy> LocalMount<P> {
             device: bound.device,
             inode: bound.inode,
             held: bound.file,
+            #[cfg(feature = "test-no-birth")]
+            omit_birth: false,
             library_id,
             mount_id,
             policy,
@@ -204,6 +212,8 @@ impl<P: LocalReadPolicy> LocalMount<P> {
             device,
             inode,
             held: root,
+            #[cfg(feature = "test-no-birth")]
+            omit_birth: false,
             library_id,
             mount_id,
             policy,
@@ -213,6 +223,13 @@ impl<P: LocalReadPolicy> LocalMount<P> {
         selected.root().map_err(|_| LocalError::InvalidRoot)?;
         Ok(selected)
     }
+    /// Exercise real stat, enumeration and verification on a mount without a reuse discriminator.
+    #[cfg(feature = "test-no-birth")]
+    pub fn without_file_birth_for_test(mut self) -> Self {
+        self.omit_birth = true;
+        self
+    }
+
     /// Applies the library's corpus selection to this dedicated inventory and verification view.
     /// The application's ordinary direct-file views use their existing unfiltered mount.
     pub fn with_corpus_filter(mut self, filter: CorpusFilter) -> Self {
@@ -295,7 +312,7 @@ impl<P: LocalReadPolicy> LocalMount<P> {
             false,
         )?;
         let after = native::observe(&parent, &name).map_err(map_native)?;
-        if !same_content(&snapshot, &after) {
+        if after != observed {
             return Err(BackendError::Unavailable(Unavailable::Changed));
         }
         if live(self, &admission)? == Live::Cancelled {
@@ -427,16 +444,6 @@ impl<P: LocalReadPolicy> LocalMount<P> {
         }
         Ok(format!("{:x}", h.finalize()))
     }
-    /// Test a stored name against the current read exclusions without probing the source.
-    /// This filters metadata only and never authorizes reading bytes.
-    pub fn tracking_visible(&self, path: &str) -> Result<bool, BackendError> {
-        match gate(&self.policy, &self.library_id, &self.mount_id, self.kind)? {
-            Gate::Proceed(a) => Ok(!outside(path, &a.outside) && !self.corpus_excludes(path)),
-            Gate::Cancel => Err(BackendError::Unavailable(Unavailable::Unknown)),
-            Gate::Refuse(e) => Err(e),
-        }
-    }
-
     /// Measure owned qualifier-copy costs before a native consumer allocates its context projection.
     pub fn context_bytes(&self) -> Option<u64> {
         (self.library_id.len() as u64)
@@ -557,6 +564,7 @@ impl<P: LocalReadPolicy> MountBackend for LocalMount<P> {
         Ok(observation)
     }
 
+    /// Read only the requested range of a fully verified file and reject a changed live sample.
     fn open_range(
         &self,
         expected_version: &ExpectedVersion,
@@ -630,7 +638,7 @@ impl<P: LocalReadPolicy> MountBackend for LocalMount<P> {
             return Err(BackendError::Unavailable(Unavailable::Changed));
         }
         let after = native::observe(&parent, &name).map_err(map_native)?;
-        if !same_content(&snapshot, &after) {
+        if after != observed {
             return Err(BackendError::Unavailable(Unavailable::Changed));
         }
         if live(self, &admission)? == Live::Cancelled {
@@ -1185,14 +1193,18 @@ fn observation_from<P: LocalReadPolicy>(
     }
 }
 
+/// Qualify the no-follow observation for this mount and path without persisting a device number.
 fn snapshot_from<P: LocalReadPolicy>(
     mount: &LocalMount<P>,
     path: &RelativePath,
     observed: &native::Observed,
 ) -> StatSnapshot {
     let backend = mount.backend_identity();
+    let file_id = file_evidence(&backend, observed);
+    #[cfg(feature = "test-no-birth")]
+    let file_id = file_id.filter(|_| !mount.omit_birth);
     StatSnapshot {
-        file_id: file_evidence(&backend, observed),
+        file_id,
         backend,
         path: path.clone(),
         size_bytes: observed.size,
@@ -1302,13 +1314,6 @@ fn retains_file_id(observed: &native::Observed) -> bool {
 fn try_reserve(used: u64, charge: u64, ceiling: u64) -> Option<u64> {
     let next = used.checked_add(charge)?;
     (next <= ceiling).then_some(next)
-}
-
-fn same_content(snapshot: &StatSnapshot, observed: &native::Observed) -> bool {
-    snapshot.size_bytes == observed.size
-        && snapshot.modified_ns == observed.modified_ns
-        && snapshot.changed_ns == observed.changed_ns
-        && snapshot.file_id == file_evidence(&snapshot.backend, observed)
 }
 
 fn decimal_len(value: u64) -> u64 {

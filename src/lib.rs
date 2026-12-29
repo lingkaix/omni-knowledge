@@ -3029,7 +3029,22 @@ impl KnowledgeBase {
             .follow_links(false)
             .into_iter();
         while let Some(entry) = walker.next() {
-            let entry = entry?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                // A list denial below the selected root cannot block an unrelated source.
+                Err(error)
+                    if error.depth() > 0
+                        && error
+                            .io_error()
+                            .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+                        && error
+                            .path()
+                            .is_some_and(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
             let directory = entry.file_type().is_dir();
             if internal_index_entry(&self.root, &entry) {
                 if directory {
@@ -3052,11 +3067,20 @@ impl KnowledgeBase {
                 }
                 continue;
             }
-            if directory && storage::has_marker(entry.path())? {
-                walker.skip_current_dir();
-                continue;
-            }
-            if entry.file_type().is_file() {
+            if directory {
+                match storage::has_marker(entry.path()) {
+                    Ok(false) => (),
+                    Ok(true) => walker.skip_current_dir(),
+                    Err(error)
+                        if error
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied) =>
+                    {
+                        walker.skip_current_dir()
+                    }
+                    Err(error) => return Err(error),
+                }
+            } else if entry.file_type().is_file() {
                 visit(&entry, relative)?;
             }
         }

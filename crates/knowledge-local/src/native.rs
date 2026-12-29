@@ -28,7 +28,7 @@ pub(crate) struct Bound {
 }
 
 /// One no-follow metadata sample. Times that do not fit the signed-nanosecond field stay absent.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Observed {
     /// Ordinary directory, ordinary file, or rejected node.
     pub kind: NodeKind,
@@ -119,6 +119,17 @@ pub(crate) fn same_sample(file: &File, observed: &Observed) -> Result<bool, Nati
 pub(crate) fn observe(dir: &File, name: &std::ffi::CStr) -> Result<Observed, NativeError> {
     let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(NativeError::Os)?;
     finish_observe(dir, name, &stat)
+}
+
+/// For a tracking decision, distinguish a known special node from unrepresentable metadata.
+/// A bad size on an ordinary node must not become proof of its disappearance.
+pub(crate) fn tracking_entry(dir: &File, name: &std::ffi::CStr) -> Result<Observed, NativeError> {
+    let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(NativeError::Os)?;
+    let observed = finish_observe(dir, name, &stat)?;
+    if observed.kind != kind_of(&stat) {
+        return Err(NativeError::Unsupported);
+    }
+    Ok(observed)
 }
 
 /// Open a directory component without following a symlink.
