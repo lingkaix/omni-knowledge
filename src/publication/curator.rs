@@ -31,8 +31,6 @@ pub enum CuratorSaveOutcome {
         version: Oid,
         /// SHA-256 of the complete authored bytes, including any header.
         content_digest: String,
-        /// Whether this save made an accepted integration.
-        changed: bool,
     },
     /// Competing bytes were preserved. The caller still owns the submitted draft.
     Conflict {
@@ -194,21 +192,11 @@ impl CuratorSave {
             return Ok(CuratorSaveOutcome::Saved {
                 version: base.clone(),
                 content_digest: base_digest,
-                changed: false,
             });
         }
         if okf::authored_header(&base_body).is_none() {
             return Err(CuratorSaveError::NotAPage.into());
         }
-        let body = local.attribute_candidate(
-            path,
-            self.body,
-            base,
-            &okf::Actor::Human("curator".to_owned()),
-            okf::ReviewState::UserAuthored,
-            None,
-            scope,
-        )?;
         if body.len() > CANDIDATE_LIMIT {
             return Err(CuratorSaveError::BudgetExhausted.into());
         }
@@ -216,7 +204,6 @@ impl CuratorSave {
             return Ok(CuratorSaveOutcome::Saved {
                 version: base.clone(),
                 content_digest: base_digest,
-                changed: false,
             });
         }
 
@@ -277,7 +264,6 @@ impl CuratorSave {
                     Ok(CuratorSaveOutcome::Saved {
                         version,
                         content_digest: digest,
-                        changed: true,
                     })
                 }
                 Phase::Conflict => Err(Error::Conflict.into()),

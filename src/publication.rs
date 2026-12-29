@@ -341,19 +341,6 @@ impl LocalHistory {
             )?;
             return Ok(text);
         }
-        okf::attribute_page(
-            self.convention,
-            relative,
-            &text,
-            actor,
-            review_state,
-            previous.as_deref(),
-            timestamp.unwrap_or_else(time::OffsetDateTime::now_utc),
-        )
-        .map_err(|error| {
-            anyhow::Error::from(Error::Invalid)
-                .context(format!("candidate failed OKF attribution checks: {error}"))
-        })
     }
 
     /// Publish an isolated proposal under the caller's exact selected base and draft bytes.

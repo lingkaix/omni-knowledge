@@ -61,17 +61,6 @@ pub(super) fn save(library: &Library, value: &Value) -> String {
         return error_json(&Error::Publish(CuratorSaveError::OwnerRequired), "");
     };
     match approved.publish() {
-        Ok(CuratorSaveOutcome::Saved {
-            version,
-            content_digest,
-            changed,
-        }) => json!({
-            "op": "saveText",
-            "version": version.as_str(),
-            "content_digest": content_digest,
-            "changed": changed,
-        })
-        .to_string(),
         Ok(CuratorSaveOutcome::Conflict { current_version }) => json!({
             "op": "error",
             "code": "conflict",
