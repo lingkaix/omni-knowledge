@@ -483,6 +483,7 @@ fn changed_save_publishes_one_commit_and_exact_home_bytes() {
             approve(&mut bridge, &message);
             let reply = answer(&bridge, &message);
             let published = saved(&reply, true);
+            assert_eq!(reply["automatic_marks"], json!([]));
             assert_eq!(reply["content_digest"], digest(body.as_bytes()));
             let installed = fs::read(fixture.home.join(NESTED_PAGE_PATH)).unwrap();
             assert_eq!(installed, body.as_bytes());
@@ -594,7 +595,9 @@ fn unchanged_save_creates_no_commit() {
         let mut bridge = fixture.bridge();
         let message = fixture.message(PAGE, &fixture.base, &fixture.base_text);
         approve(&mut bridge, &message);
-        assert_eq!(saved(&answer(&bridge, &message), false), fixture.base);
+        let reply = answer(&bridge, &message);
+        assert_eq!(saved(&reply, false), fixture.base);
+        assert_eq!(reply["automatic_marks"], json!([]));
         assert_eq!(
             fixture.accepted("unchanged-head"),
             vec![fixture.base.clone()]
@@ -631,6 +634,7 @@ fn stale_save_reports_the_winning_version_and_retains_the_losing_draft() {
 
             let conflict = answer(&loser, &losing_request);
             refuses(&conflict, "conflict");
+            assert!(conflict.get("automatic_marks").is_none());
             assert_eq!(conflict["kind"], "version-conflict");
             assert_eq!(conflict["currentVersion"], winning_version.as_str());
             assert_eq!(conflict["draft"], losing_body);
@@ -1129,6 +1133,290 @@ fn corrupt_history_is_failed() {
         assert_eq!(reply["status"], "failed", "{reply}");
         assert_eq!(reply["entries"], json!([]), "{reply}");
     });
+}
+
+/// After accepting one byte, transfer the referring directory to a separate library.
+struct ShortDelivery {
+    directory: PathBuf,
+    received: Vec<u8>,
+}
+
+impl std::io::Write for ShortDelivery {
+    /// Accept one byte on the first nonempty write and retain any later disclosure for inspection.
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.received.is_empty() && !bytes.is_empty() {
+            self.received.push(bytes[0]);
+            omni_knowledge::KnowledgeBase::init(&self.directory, "Child").unwrap();
+            return Ok(1);
+        }
+        self.received.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    /// All accepted bytes are immediately observable.
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Stop a short JSON reply before another write can reveal a newly inaccessible referrer.
+#[test]
+fn backlink_delivery_stops_when_a_child_takes_the_source() {
+    isolated(
+        "backlink_delivery_stops_when_a_child_takes_the_source",
+        |fixture| {
+            use omni_knowledge::mcp_native::{NativeQueryHost, NotebookCommand};
+            let source = format!(
+                "{}\n[Target](../research/sources/cited.md)",
+                fixture.base_text
+            );
+            fixture.apply_native("link-target", Some(source));
+            let mut output = ShortDelivery {
+                directory: fixture.home.join("pages/notebook"),
+                received: Vec::new(),
+            };
+            let result = NativeQueryHost::write_notebook_cli(
+                omni_knowledge::KnowledgeBase::open(&fixture.home).unwrap(),
+                NotebookCommand::Read {
+                    page_id: NESTED_PAGE,
+                    revision: None,
+                    include_inactive: false,
+                },
+                true,
+                &mut output,
+            );
+            assert_eq!(
+                output.received.len(),
+                1,
+                "delivery continued after revocation"
+            );
+            assert!(result.is_err(), "revocation must stop the read");
+        },
+    );
+}
+
+/// Inactive inspection reports a real link to the successor, never the succession alone.
+#[test]
+fn inactive_successor_needs_an_authored_link() {
+    isolated("inactive_successor_needs_an_authored_link", |fixture| {
+        let workspace = okf::workspace_id(fixture.library.parse().unwrap());
+        let local =
+            |page: &str| page.replace("ws_d953712d-d6e7-56e6-ac64-f3b17f59f442", &workspace);
+        let target = local(include_str!(
+            "../../../tests/fixtures/okf-shared/pages/basis.md"
+        ));
+        let retired = local(include_str!(
+            "../../../tests/fixtures/okf-shared/pages/retired.md"
+        ))
+        .replace("rules/calibration.md", "basis.md");
+        let linked = format!("{retired}\n[Reference](basis.md)\n");
+        let initial =
+            fixture.adopt_profile(&[("pages/basis.md", &target), ("pages/retired.md", &retired)]);
+        let bridge = fixture.bridge();
+        let read = |path: &str| answer(&bridge, &json!({"op":"read", "path":path}));
+        let links = |revision: &Oid| {
+            let reply = read("pages/basis.md");
+            assert_eq!(reply["version"], revision.as_str(), "{reply}");
+            reply["facts"]["linked_from"].clone()
+        };
+        let source = read("pages/retired.md");
+        assert_eq!(
+            source["facts"]["superseded_by"],
+            json!(["basis"]),
+            "{source}"
+        );
+        assert_eq!(links(&initial), json!([]));
+        let added = fixture.publish("add-body-link", &[("pages/retired.md", &linked)]);
+        assert_eq!(
+            links(&added),
+            json!([{"page_id":"retired", "title":"Previous rule", "eligible":false}])
+        );
+        let removed = fixture.publish("remove-body-link", &[("pages/retired.md", &retired)]);
+        assert_eq!(links(&removed), json!([]));
+    });
+}
+
+impl Fixture {
+    /// Commit the supplied text changes through Storage and return the accepted candidate.
+    fn publish(&self, id: &str, edits: &[(&str, &str)]) -> Oid {
+        self.check(id, |history, store, scope| {
+            let request = Request {
+                operation_id: id.into(),
+                base: history.head(scope.claim).unwrap(),
+                destination: Destination::Accepted,
+                changes: edits
+                    .iter()
+                    .map(|&(path, text)| Change {
+                        path: path.into(),
+                        text: Some(text.into()),
+                    })
+                    .collect(),
+            };
+            let expected: Vec<_> = edits
+                .iter()
+                .map(|&(path, _)| Expected {
+                    path: path.into(),
+                    version: store.observe(path, scope).unwrap(),
+                })
+                .collect();
+            let result = store.apply(history, &request, &expected, scope).unwrap();
+            assert_eq!(result.phase, Phase::SavedLocal);
+            assert!(result.current_matches);
+            result.prepared.unwrap().candidate.unwrap()
+        })
+    }
+
+    /// Publish the OKF 0.3 marker, navigation and supplied pages in one accepted revision.
+    fn adopt_profile(&self, pages: &[(&str, &str)]) -> Oid {
+        let marker = "omni-knowledge.json";
+        let mut manifest: Value =
+            serde_json::from_slice(&fs::read(self.home.join(marker)).unwrap()).unwrap();
+        manifest["convention_version"] = json!("0.3");
+        let manifest = manifest.to_string();
+        let mut edits = vec![
+            (marker, manifest.as_str()),
+            (
+                "pages/index.md",
+                include_str!("../../../tests/fixtures/okf-shared/pages/index.md"),
+            ),
+        ];
+        edits.extend_from_slice(pages);
+        self.publish("adopt-profile", &edits)
+    }
+}
+
+/// A trusted save reports only actual substitutions and preserves every unrelated submitted byte.
+#[test]
+fn save_reports_installed_marks_and_owned_only_corrections() {
+    isolated(
+        "save_reports_installed_marks_and_owned_only_corrections",
+        |fixture| {
+            let workspace = okf::workspace_id(fixture.library.parse().unwrap());
+            let old = "2026-01-02T12:00:00Z";
+            let original = include_str!("../../../tests/fixtures/okf-shared/pages/basis.md")
+            .replace("ws_d953712d-d6e7-56e6-ac64-f3b17f59f442", &workspace)
+            .replace("generated: {by: \"process:omni\", at: \"2026-01-02T12:00:00Z\", x-lab: {batch: 7}}",
+                "generated:\n  by:  'process:omni' # original\n  at: '2026-01-02T12:00:00Z'\n  x-lab: {batch: 7, by: 'process:omni'}")
+            .replace("ten grams.\n", "ten grams.\r\nCafe\u{301}\rLast line");
+            let initial = fixture.adopt_profile(&[
+                (PAGE_PATH, &original),
+                (
+                    "schema/scope-schema.yaml",
+                    include_str!("../../../tests/fixtures/okf-shared/schema/scope-schema.yaml"),
+                ),
+            ]);
+            let mut bridge = fixture.bridge();
+            let mut submit = |base: &Oid, text: &str| {
+                let message = fixture.message(PAGE, base, text);
+                approve(&mut bridge, &message);
+                answer(&bridge, &message)
+            };
+            let comment = original.replace("# original", "# corrected");
+            let reply = submit(&initial, &comment);
+            let annotated = saved(&reply, true);
+            assert_eq!(fixture.home_bytes(), comment.as_bytes());
+            assert_eq!(reply["automatic_marks"], json!([]));
+            let draft = comment.replace("ten grams", "eleven grams");
+            let reply = submit(&annotated, &draft);
+            let published = saved(&reply, true);
+            let installed = String::from_utf8(fixture.home_bytes()).unwrap();
+            let at = installed
+                .split_once("\n  at: '")
+                .unwrap()
+                .1
+                .split_once('\'')
+                .unwrap()
+                .0;
+            assert_ne!(at, old);
+            let expected = draft
+                .replace("by:  'process:omni'", "by:  'human:curator'")
+                .replace(old, at)
+                .replace(
+                    "x-openkit-review-state: accepted",
+                    "x-openkit-review-state: user-authored",
+                );
+            assert_eq!(installed, expected);
+            assert_eq!(reply["content_digest"], digest(installed.as_bytes()));
+            let marks = reply["automatic_marks"].as_array().unwrap();
+            assert_eq!(marks.len(), 3);
+            for (field, submitted, saved) in [
+                ("generated.by", "process:omni", "human:curator"),
+                ("generated.at", old, at),
+                ("x-openkit-review-state", "accepted", "user-authored"),
+            ] {
+                assert!(
+                    marks.contains(&json!({"field":field, "submitted":submitted, "saved":saved})),
+                    "{marks:?}"
+                );
+            }
+            fixture.check("saved-mark-blob", |history, _, scope| {
+                assert_eq!(
+                    history
+                        .version_text(&published, PAGE_PATH, scope.claim)
+                        .unwrap(),
+                    installed
+                );
+            });
+            let corrected = submit(
+                &published,
+                &installed.replace("human:curator", "human:other"),
+            );
+            assert_eq!(saved(&corrected, false), published);
+            assert_eq!(corrected["content_digest"], reply["content_digest"]);
+            assert_eq!(
+                corrected["automatic_marks"],
+                json!([{"field":"generated.by", "submitted":"human:other", "saved":"human:curator"}])
+            );
+            assert_eq!(fixture.home_bytes(), installed.as_bytes());
+            assert_eq!(
+                fixture.accepted("no-correction-commit"),
+                vec![published.clone(), annotated, initial, fixture.base.clone()]
+            );
+
+            let next = installed
+                .replace(at, old)
+                .replace("eleven grams", "twelve grams");
+            let reply = submit(&published, &next);
+            let second = saved(&reply, true);
+            let second_text = String::from_utf8(fixture.home_bytes()).unwrap();
+            let time = second_text
+                .split_once("\n  at: '")
+                .unwrap()
+                .1
+                .split_once('\'')
+                .unwrap()
+                .0;
+            assert_ne!(time, old);
+            assert_eq!(second_text, next.replace(old, time));
+            assert_eq!(
+                reply["automatic_marks"],
+                json!([{"field":"generated.at", "submitted":old, "saved":time}])
+            );
+
+            let journal = fixture.journal();
+            let commits = fixture.accepted("before-unsafe");
+            let count = |id| {
+                fixture.check(id, |history, _, scope| {
+                    history
+                        .proposals(None, 12, scope.claim)
+                        .unwrap()
+                        .entries
+                        .len()
+                })
+            };
+            let proposals = count("before-unsafe-proposals");
+            let shared = second_text
+                .replace("by:  'human:curator'", "by:  &actor 'human:other'")
+                .replace("by: 'process:omni'", "by: *actor");
+            let failure = submit(&second, &shared);
+            refuses(&failure, "attribution_unsafe");
+            assert!(failure.get("automatic_marks").is_none());
+            assert_eq!(fixture.home_bytes(), second_text.as_bytes());
+            assert_eq!(fixture.journal(), journal);
+            assert_eq!(fixture.accepted("after-unsafe"), commits);
+            assert_eq!(count("after-unsafe-proposals"), proposals);
+        },
+    );
 }
 
 /// A multi-page commit never lists a sibling path that current exposure excludes.

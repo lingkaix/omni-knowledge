@@ -56,6 +56,7 @@ Inspect observes facts without replay; resume/install/publish are explicit opera
 The mechanism does not promise atomic multi-file/filesystem/Git publication or immutable behavior against a malicious same-UID directory mover.
 
 Published OKF inspection returns validated subject and supersession fields, normalized Markdown page links, and optional enforcement and review facts for the native corpus projection.
+The link checker shares one probe per local target across Markdown, source resources and succession, but returns only authored links and local page resources in `local_links`.
 Current access and cross-page conflict holds remain with the selected read owner.
 
 ## Current Native Owner And Costs

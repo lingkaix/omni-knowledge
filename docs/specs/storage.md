@@ -185,6 +185,9 @@ This opt-in leaves existing-page checks unchanged.
 A `sources` entry requires a resource and can carry a unique ID.
 A Markdown `[^id]` citation must match an ID in that page's `sources`.
 A Markdown link such as `/path.md` resolves from the bundle root, and `./path.md` resolves from the containing directory.
+Markdown links, local OKF 0.2 `sources` resources starting with `.` or `/`, and local OKF 0.3 `superseded_by` paths share one limit of 1,024 distinct normalized targets per document.
+Check each target once, but retain an authored link or resource even when a successor names the same target.
+A successor alone is not a link or citation.
 Missing in-bundle targets produce warnings.
 Paths that leave the bundle fail validation.
 Link checks use the selected library only and make no network requests.

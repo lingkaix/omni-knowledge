@@ -704,7 +704,18 @@ pub struct NotebookPageEntry {
     pub title: String,
 }
 
-/// Lifecycle and validity facts projected from the same admitted page bytes.
+/// One readable source of a link to the requested page at the selected notebook revision.
+#[derive(Debug, Serialize)]
+pub struct NotebookBacklink {
+    /// Logical source page ID without the bundle root or Markdown extension.
+    pub page_id: RelativePath,
+    /// Authored title of the linking page.
+    pub title: String,
+    /// Whether the linking page passes the default active selection.
+    pub eligible: bool,
+}
+
+/// Lifecycle, validity and link facts from the same admitted notebook revision.
 #[derive(Debug, Serialize)]
 pub struct NotebookPageFacts {
     /// Validated concept type.
@@ -746,6 +757,8 @@ pub struct NotebookPageFacts {
     pub supersedes: Vec<String>,
     /// Derived successor page IDs.
     pub superseded_by: Vec<String>,
+    /// Readable linking pages, once each in library-relative path order.
+    pub linked_from: Vec<NotebookBacklink>,
     /// Whether the page passes the current default eligibility gate.
     pub eligible: bool,
 }

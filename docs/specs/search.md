@@ -140,6 +140,20 @@ A multi-TB mount never implies all clips are embedded or a 200 ms whole-corpus e
 Service results cap distinct files at 10,000 and snippets at 500 Unicode characters; larger corpora use pagination/selection or truthful top-k coverage.
 The old result-record bound must not be confused with a complete corpus count or a maximum inventory size.
 
+## Notebook Backlinks
+
+A notebook page read reports the readable pages that link to the target in the selected accepted revision.
+Count local Markdown page links, local OKF 0.2 `sources` page resources and resolved page citations in the same library.
+Do not count succession alone, external links or references to raw originals.
+Return each source once in library-relative path order, including an authored self-link.
+
+Apply the read's active or authorized inactive selection to both endpoints.
+A withheld target fails the read.
+Omit withheld sources without names, counts or placeholders.
+For a pinned read, use the links, titles and eligibility from that revision, but require both pages to remain readable now.
+A later publication can remove a link without revoking access to the earlier link.
+Recheck current access to the returned pages and their evidence through delivery.
+
 ## Governed Rule Push and Health
 
 `omni rules --applies-to SUBJECT... --budget-bytes 4096 --json` assembles whole active, eligible Rule pages from one accepted publication.

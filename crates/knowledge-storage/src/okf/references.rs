@@ -3,7 +3,7 @@
 use super::{Convention, Report, Value, add_diagnostic, mapping_list, string};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use pulldown_cmark::{Event, Options, Parser, Tag};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::{Uuid, Variant};
 
 const URI_ESCAPES: &AsciiSet = &NON_ALPHANUMERIC
@@ -152,7 +152,8 @@ fn safe_segment(segment: &str) -> bool {
 }
 
 /// Validates source attribution and finds Markdown links without treating code examples as links.
-/// Targets are checked through the caller's selected bundle and never fetched remotely.
+/// Check local targets through the caller's bundle and report validation failures in `report`.
+/// Return normalized links and resources, not targets seen only in succession metadata.
 pub(super) fn links(
     convention: Convention,
     path: &str,
@@ -166,25 +167,39 @@ pub(super) fn links(
         path,
         target_exists,
         report,
-        checked: BTreeSet::new(),
+        checked: BTreeMap::new(),
     };
     let labels = match convention {
         Convention::V0_2 => checker.sources_v1(sources),
         Convention::V0_3 => checker.sources_v2(sources),
     };
     if let Some(target) = superseded_by {
-        checker.target(target, "superseded_by", false);
+        checker.target(target, LinkOrigin::Successor);
     }
     for event in Parser::new_ext(body, Options::ENABLE_OLD_FOOTNOTES) {
         match event {
             Event::FootnoteReference(label) if !labels.contains(label.as_ref()) => {
                 checker.report.error("okf.unknown_source_id", "sources");
             }
-            Event::Start(Tag::Link { dest_url, .. }) => checker.target(&dest_url, "body", true),
+            Event::Start(Tag::Link { dest_url, .. }) => checker.target(&dest_url, LinkOrigin::Body),
             _ => {}
         }
     }
-    checker.checked
+    checker
+        .checked
+        .into_iter()
+        .filter_map(|(path, linked)| linked.then_some(path))
+        .collect()
+}
+
+/// The part of the document that supplied a target determines its validation and link meaning.
+enum LinkOrigin {
+    /// Markdown link in the page body.
+    Body,
+    /// Local OKF 0.2 source resource.
+    Resource,
+    /// OKF 0.3 successor, checked but not itself a backlink.
+    Successor,
 }
 
 /// One document's link observations and shared bound on filesystem probes.
@@ -192,7 +207,8 @@ struct Links<'a, F> {
     path: &'a str,
     target_exists: &'a mut F,
     report: &'a mut Report,
-    checked: BTreeSet<String>,
+    /// Each normalized target spends one slot. True means a link or resource named it.
+    checked: BTreeMap<String, bool>,
 }
 
 impl<F: FnMut(&str) -> bool> Links<'_, F> {
@@ -213,7 +229,7 @@ impl<F: FnMut(&str) -> bool> Links<'_, F> {
             };
             if let Some(resource) = string(fields.get("resource")) {
                 if resource.starts_with(['/', '.']) {
-                    self.target(resource, "sources", false);
+                    self.target(resource, LinkOrigin::Resource);
                 }
             } else {
                 self.report.error("okf.invalid_source_resource", "sources");
@@ -248,24 +264,31 @@ impl<F: FnMut(&str) -> bool> Links<'_, F> {
         labels
     }
 
-    /// Validates a local link and records missing targets as non-fatal OKF observations.
-    fn target(&mut self, destination: &str, field: &'static str, markdown_only: bool) {
+    /// Check a local destination once and retain its link provenance across repeated origins.
+    /// Record invalid paths and limit violations as errors, and missing targets as warnings.
+    fn target(&mut self, destination: &str, origin: LinkOrigin) {
         let local = destination.split(['#', '?']).next().unwrap_or_default();
         if local.is_empty() || local.starts_with("//") || url::Url::parse(destination).is_ok() {
             return;
         }
-        if markdown_only
+        if matches!(origin, LinkOrigin::Body)
             && !percent_decode_str(local)
                 .decode_utf8()
                 .is_ok_and(|decoded| decoded.ends_with(".md"))
         {
             return;
         }
+        let (field, linked) = match origin {
+            LinkOrigin::Body => ("body", true),
+            LinkOrigin::Resource => ("sources", true),
+            LinkOrigin::Successor => ("superseded_by", false),
+        };
         let Some(target) = bundle_path(self.path, local) else {
             self.report.error("okf.link_outside_bundle", field);
             return;
         };
-        if self.checked.contains(&target) {
+        if let Some(previous) = self.checked.get_mut(&target) {
+            *previous |= linked;
             return;
         }
         if self.checked.len() >= MAX_LINK_CHECKS {
@@ -279,7 +302,7 @@ impl<F: FnMut(&str) -> bool> Links<'_, F> {
                 Some(field),
             );
         }
-        self.checked.insert(target);
+        self.checked.insert(target, linked);
     }
 }
 
