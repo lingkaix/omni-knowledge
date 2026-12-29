@@ -41,14 +41,15 @@ fn capped(part: &SourcePart, reader: &NativeTupleRead) -> bool {
     let Some(path) = part.document.locator.as_deref() else {
         return false;
     };
-    reader
-        .text_limit
-        .prefix(Path::new(path))
-        .is_some_and(|limit| {
-            part.document.size > limit as u64
-                && knowledge_processing::extract::uses_direct_text(&part.format)
-                && (part.status == "partial" || (limit == 0 && part.status == "metadata-only"))
-        })
+    let path = Path::new(path);
+    if reader.notice_restrictions.hides(path) {
+        return false;
+    }
+    reader.text_limit.prefix(path).is_some_and(|limit| {
+        part.document.size > limit as u64
+            && knowledge_processing::extract::uses_direct_text(&part.format)
+            && (part.status == "partial" || (limit == 0 && part.status == "metadata-only"))
+    })
 }
 
 /// One bounded set of live source dependencies, separate from ranking and enumeration.

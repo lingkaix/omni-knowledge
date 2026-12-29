@@ -3426,15 +3426,38 @@ pub mod native_service {
         }
         Ok(hash.finalize().into())
     }
-    /// Loads the locally authored index filter from the same selected marker used by the lease.
+    /// Restrictions on diagnostics, never a grant of local access or a change to the index.
+    #[derive(Default, Deserialize)]
+    struct NoticeRestrictions {
+        sensitive: bool,
+        excluded_paths: Vec<knowledge_core::data::RelativePath>,
+    }
+    impl NoticeRestrictions {
+        /// Reject a sensitive selection or the exact excluded component path and its descendants.
+        fn hides(&self, path: &Path) -> bool {
+            self.sensitive
+                || self
+                    .excluded_paths
+                    .iter()
+                    .any(|p| path.starts_with(p.as_str()))
+        }
+    }
+
+    /// Loads the index filter and notice restrictions from the marker bound to the live lease.
+    /// Keep the selection credit for retained filter state or excluded paths, never for access.
     fn selected_index_filter(
         root: &File,
         marker: &[u8; 32],
         config: &Config,
-    ) -> Result<(knowledge_local::CorpusFilter, Option<Work>)> {
+    ) -> Result<(
+        knowledge_local::CorpusFilter,
+        NoticeRestrictions,
+        Option<Work>,
+    )> {
         let holding = match Work::reserve(
             Reservation {
-                memory_bytes: knowledge_local::CorpusFilter::MEMORY_BYTES + 4 * 1024 * 1024,
+                // The bounded marker can also contain a vector of short excluded paths.
+                memory_bytes: knowledge_local::CorpusFilter::MEMORY_BYTES + 12 * 1024 * 1024,
                 temporary_bytes: 0,
             },
             Origin::BeforeVerification,
@@ -3452,6 +3475,8 @@ pub mod native_service {
             index_exclude: Vec<String>,
             #[serde(default)]
             index_text_limit: Option<IndexTextLimit>,
+            #[serde(default)]
+            exposure: NoticeRestrictions,
         }
         let mut bytes = Vec::new();
         open_marker(root)
@@ -3474,9 +3499,10 @@ pub mod native_service {
             &settings.index_exclude,
             config.corpus_text_root(),
         )?;
-        drop((settings, bytes));
-        let credit = filter.fingerprint().is_some().then_some(holding);
-        Ok((filter, credit))
+        let restrictions = settings.exposure;
+        let credit = (filter.fingerprint().is_some() || !restrictions.excluded_paths.is_empty())
+            .then_some(holding);
+        Ok((filter, restrictions, credit))
     }
 
     /// Actual native runtime plus real selected-library hostcalls, never an authority inferred from JSON.
@@ -3485,6 +3511,7 @@ pub mod native_service {
         selection: Selection,
         library: wire::Id,
         corpus_filter: knowledge_local::CorpusFilter,
+        notice_restrictions: std::sync::Arc<NoticeRestrictions>,
         index_text_limit: IndexTextLimit,
         runtime: Runtime,
         host: Mutex<LibraryHost>,
@@ -3534,7 +3561,7 @@ pub mod native_service {
             let selected_path = kb.root.clone();
             let marker = current_marker(&selected_root)
                 .map_err(|_| anyhow::anyhow!("native marker unavailable"))?;
-            let (corpus_filter, index_credit) =
+            let (corpus_filter, notice_restrictions, index_credit) =
                 selected_index_filter(&selected_root, &marker, &current.config)?;
             let selection = owner
                 .select_current(
@@ -3568,6 +3595,7 @@ pub mod native_service {
             };
             let service = Self {
                 corpus_filter,
+                notice_restrictions: std::sync::Arc::new(notice_restrictions),
                 index_text_limit: current.config.index_text_limit(),
                 runtime: Runtime::new(authority.clone()),
                 authority,
