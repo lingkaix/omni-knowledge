@@ -1,18 +1,24 @@
 //! History recovery and OKF 0.3 attribution through the Linux CLI and curator terminal.
 #![cfg(target_os = "linux")]
 
+#[path = "support/okf_home.rs"]
+mod home;
+
 use std::process::{Command, Stdio};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 /// Run one isolated publication journey and return the page it emits for YAML inspection.
 fn journey(action: &str) -> String {
+    let root = tempfile::tempdir().unwrap();
+    home::initialize(root.path());
     let result = Command::new("python3")
         .args([
             "-B",
             "tests/product_acceptance/okf_history_cli.py",
             env!("CARGO_BIN_EXE_omni"),
-            action,
         ])
+        .arg(root.path())
+        .arg(action)
         .stderr(Stdio::inherit())
         .output()
         .expect("start the History CLI journey");

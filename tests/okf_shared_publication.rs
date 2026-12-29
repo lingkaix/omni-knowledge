@@ -1,6 +1,9 @@
 //! History confirmation and Storage eligibility for the shared OKF 0.3 fixture on Linux.
 #![cfg(target_os = "linux")]
 
+#[path = "support/okf_home.rs"]
+mod home;
+
 use knowledge_storage::okf::{self, Convention, TrustTier};
 use omni_knowledge::{
     KnowledgeBase,
@@ -16,15 +19,16 @@ use shared::{LIBRARY, RULE, SCHEMA, WORKSPACE, fixture};
 
 /// The PTY journey owns the temporary roots and invokes native checks in its private environment.
 fn journey(action: &str) {
+    let root = tempfile::tempdir().unwrap();
+    home::initialize(root.path());
     let result = Command::new("python3")
         .args([
             "-B",
             "tests/product_acceptance/okf_shared_publication.py",
             env!("CARGO_BIN_EXE_omni"),
-            &LIBRARY.to_string(),
-            WORKSPACE,
-            action,
         ])
+        .arg(root.path())
+        .args([WORKSPACE, action])
         .arg(env::current_exe().unwrap())
         .status()
         .expect("start the public CLI and stdio journey");

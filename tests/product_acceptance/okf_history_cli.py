@@ -4,12 +4,10 @@ import json
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import time
 
 from okf_shared_publication import BUNDLE, RULE, SCHEMA, propose, publish_schema, shared_notebook
 
-LIBRARY = "018fd2fb-90e5-7000-8000-000000000321"
 PAGE = "rules/calibration"
 EDITS = 4100
 ORIGINAL = (BUNDLE / RULE).read_text()
@@ -131,7 +129,6 @@ def retry(j):
 
 
 if __name__ == "__main__":
-    binary, action = sys.argv[1:]
-    with tempfile.TemporaryDirectory(dir=Path.cwd()) as scratch:
-        notebook = shared_notebook(Path(binary), Path(scratch), LIBRARY)
-        {"history": history, "retry": retry}[action](notebook)
+    binary, root, action = sys.argv[1:]
+    notebook = shared_notebook(Path(binary), Path(root))
+    {"history": history, "retry": retry}[action](notebook)

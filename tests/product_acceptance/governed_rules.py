@@ -128,8 +128,8 @@ def exercise(journey, ruling, text_root="pages"):
 class Journey:
     """Run CLI operations with a private native cache and external History repository."""
 
-    def __init__(self, binary, root, text_root):
-        """Initialize a fresh selected library and a restricted child environment."""
+    def __init__(self, binary, root, text_root, *, initialized=False):
+        """Select a prepared library or initialize a new one in a restricted child environment."""
         self.binary = binary.resolve()
         self.home = root / "library"
         self.text_root = text_root
@@ -140,7 +140,8 @@ class Journey:
             "GIT_AUTHOR_EMAIL": "fixture@example.invalid", "GIT_COMMITTER_NAME": "Fixture",
             "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
         }
-        self.call("init", str(self.home))
+        if not initialized:
+            self.call("init", str(self.home))
         marker = self.home / "omni-knowledge.json"
         config = json.loads(marker.read_bytes())
         if config["text_root"] != text_root:

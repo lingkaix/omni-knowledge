@@ -77,5 +77,5 @@ def exercise(j, action):
 
 
 if __name__ == "__main__":
-    binary, root, library, case = sys.argv[1:]
-    exercise(shared_notebook(Path(binary), Path(root), library), case)
+    binary, root, case = sys.argv[1:]
+    exercise(shared_notebook(Path(binary), Path(root)), case)

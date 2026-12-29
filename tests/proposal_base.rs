@@ -2,28 +2,24 @@
 #![cfg(target_os = "linux")]
 
 use knowledge_core::{
-    admission::{Account, Configuration, Scheduling},
+    admission::Account,
     backend::Budget,
     data::ContentDigest,
     jobs::{Key, Outcome, Priority, Submission},
 };
 use knowledge_history::{Confirmation, History, Oid};
-use knowledge_storage::{Phase, Scope, Store, WriteContext, WritePolicy};
+use knowledge_storage::{Phase, Scope, Store};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{
-    fs::{self, File, Permissions},
-    os::unix::fs::PermissionsExt,
-    path::Path,
-    process::Command,
-    time::Instant,
-};
+use std::{fs, path::Path, process::Command, time::Instant};
 
-/// Native identity of the shared OKF 0.3 notebook.
-const LIBRARY: &str = "018fd2fb-90e5-7000-8000-000000000321";
+#[path = "support/okf_home.rs"]
+mod home;
+use home::{LIBRARY, Policy};
 
 /// Bind and publish through the same terminal journey as the shared OKF publication tests.
 fn journey(root: &Path, case: &str) -> Vec<u8> {
+    home::initialize(root);
     let result = Command::new("python3")
         .args([
             "-B",
@@ -31,7 +27,7 @@ fn journey(root: &Path, case: &str) -> Vec<u8> {
             env!("CARGO_BIN_EXE_omni"),
         ])
         .arg(root)
-        .args([LIBRARY, case])
+        .arg(case)
         .output()
         .unwrap();
     assert!(
@@ -54,45 +50,14 @@ fn reinspection_does_not_renew_curator_authority() {
     journey(tempfile::tempdir().unwrap().path(), "publish");
 }
 
-/// Allow writes only to the selected disposable library.
-struct Policy;
-
-impl WritePolicy for Policy {
-    /// Match the native selection used to publish the completed operation.
-    fn current(&self) -> Result<WriteContext, knowledge_storage::Error> {
-        Ok(WriteContext {
-            library_id: LIBRARY.into(),
-            revision: 0,
-            text_root: "pages".into(),
-            writable: true,
-            raw_original_writes: false,
-            outside_scope: vec![],
-        })
-    }
-}
-
 /// History and Storage both reject fresh approval while honoring an existing completed operation.
 #[test]
 fn native_confirmation_distinguishes_replay_from_an_obsolete_draft() {
     let dir = tempfile::tempdir().unwrap();
-    fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
     let evidence: Value = serde_json::from_slice(&journey(dir.path(), "native")).unwrap();
     let home = dir.path().join("library");
     let repo = dir.path().join("history").join(LIBRARY);
-    let account = Account::start(
-        File::open(dir.path()).unwrap(),
-        Configuration {
-            memory_bytes: Some(512 << 20),
-            storage_bytes: None,
-        },
-        Scheduling {
-            max_pending: 8,
-            max_records: 8,
-            max_descriptor_bytes: 64 << 10,
-            per_mount: 1,
-        },
-    )
-    .unwrap();
+    let account = Account::current().unwrap();
     let digest = ContentDigest::new(hex::encode(Sha256::digest(LIBRARY.as_bytes()))).unwrap();
     let key = Key {
         context: "proposal-base-test",

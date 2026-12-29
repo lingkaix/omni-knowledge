@@ -7,7 +7,6 @@ import shlex
 import shutil
 import subprocess
 import sys
-import tempfile
 
 from governed_rules import Journey, SCHEMA
 from governed_search_capacity import (
@@ -21,15 +20,9 @@ TERM_EDIT = "batchquartz"
 ACTOR = "agent:calibration"
 
 
-def shared_notebook(binary, root, library):
-    """Install only the shared fixtures under their portable library ID before binding History."""
-    j = Journey(binary, root, "pages")
-    marker = j.home / "omni-knowledge.json"
-    config = json.loads(marker.read_bytes())
-    config.update(library_id=library, convention_version="0.3")
-    marker.write_text(json.dumps(config))
-    j.repo = j.repo.rename(j.repo.with_name(library))
-    (j.home / "pages").rename(root / "init-pages")
+def shared_notebook(binary, root):
+    """Use the portable library selected by Storage before binding History."""
+    j = Journey(binary, root, "pages", initialized=True)
     shutil.copytree(BUNDLE / "pages", j.home / "pages")
     return j
 
@@ -206,20 +199,19 @@ def previous_review(j):
 
 def exercise():
     """Dispatch a single test. Native inspection inherits only this journey's disposable roots."""
-    binary, library, workspace, action, harness = sys.argv[1:]
-    with tempfile.TemporaryDirectory(dir=Path.cwd()) as scratch:
-        j = shared_notebook(Path(binary), Path(scratch), library)
-        j.workspace = workspace
-        if action == "capacity":
-            capacity(j)
-            return
-        if action == "shared_rule_authorship":
-            revision = previous_review(j)
-        else:
-            revision, accepted = publish_edit(j, workspace)
-            check_recall(j, revision, accepted, workspace)
-        env = {**j.env, "OMNI_SHARED_REVISION": revision, "OMNI_SHARED_HOME": str(j.home)}
-        subprocess.run([harness, "--exact", action], env=env, stdout=sys.stderr, timeout=90, check=True)
+    binary, root, workspace, action, harness = sys.argv[1:]
+    j = shared_notebook(Path(binary), Path(root))
+    j.workspace = workspace
+    if action == "capacity":
+        capacity(j)
+        return
+    if action == "shared_rule_authorship":
+        revision = previous_review(j)
+    else:
+        revision, accepted = publish_edit(j, workspace)
+        check_recall(j, revision, accepted, workspace)
+    env = {**j.env, "OMNI_SHARED_REVISION": revision, "OMNI_SHARED_HOME": str(j.home)}
+    subprocess.run([harness, "--exact", action], env=env, stdout=sys.stderr, timeout=90, check=True)
 
 
 if __name__ == "__main__":
