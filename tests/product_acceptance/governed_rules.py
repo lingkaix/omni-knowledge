@@ -286,7 +286,42 @@ class Journey:
                             "--operation-id", operation)["commit_id"]
 
 
-if __name__ == "__main__":
+def direct_publications(binary, root, harness, case):
+    """Run the stdio consumer across two confirmed 0.3 publications and a child takeover."""
+    from okf_shared_publication import RULE, propose, publish_schema, shared_notebook
+
+    journey = shared_notebook(Path(binary), Path(root))
+    target = journey.home / RULE
+    first = target.read_text().replace('"task:calibrate"', '"task:calibrate", "path:src/a"')
+    target.write_text(first)
+    # Both the JSON text and structured form must fit. A quoted page fits on its own.
+    large = (journey.home / "pages/basis.md").read_text().replace("Reference weight", "Large page")
+    (journey.home / "pages/large.md").write_text(large + ('"' * 300_000))
+    (journey.home / "raw/loose.md").write_text("before each syntheticrawonly")
+    initial = publish_schema(journey)
+
+    def check(revision, *, denied=False):
+        """Start a fresh client with only the selected temporary paths and proven revisions."""
+        env = {**journey.env, "OMNI_RULES_HOME": str(journey.home), "OMNI_RULES_INITIAL": initial,
+               "OMNI_RULES_CURRENT": revision, "OMNI_RULES_DENIED": str(int(denied))}
+        subprocess.run([harness, "--exact", case, "--nocapture"], env=env, stdout=sys.stderr,
+                       timeout=180, check=True)
+        if not denied:
+            assert journey.call("health")["pending_proposals"] == 0
+
+    check(initial)
+    change = propose(journey, initial, "new-guidance", first.replace("each batch", "each revised batch"))
+    assert change.returncode == 0, change.stderr
+    current = journey.publish(journey.call("proposal-diff", "new-guidance"), "publish-new-guidance")
+    assert current != initial
+    check(current)
+    journey.call("init", str(target.parent))
+    check(current, denied=True)
+
+
+if __name__ == "__main__" and sys.argv[1] == "--direct":
+    direct_publications(*sys.argv[2:])
+elif __name__ == "__main__":
     for text_root in ("pages", "wiki"):
         with tempfile.TemporaryDirectory(prefix="governed-rules-", dir=Path.cwd()) as directory:
             journey = Journey(Path(sys.argv[1]), Path(directory), text_root)
