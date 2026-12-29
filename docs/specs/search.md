@@ -138,6 +138,7 @@ Their identity belongs to the generation. A generation built with other rules ca
 If the [library text limit](storage.md#library-index-text-limit) shortened an eligible direct-text source, ordinary local BM25, literal and regex searches report a notice even without a hit.
 For each example, give the library ID, relative path and original byte count minus the actual retained UTF-8 byte count.
 A zero limit omits all bytes of a nonempty direct-text source.
+The notice covers limits of zero or at least four bytes, but a 1–3 byte limit that splits the first UTF-8 character can go unreported.
 Do not infer a byte gap from the decoded length of a parsed document.
 The notice does not indicate a match or change ranking, coverage counters or enumeration status.
 

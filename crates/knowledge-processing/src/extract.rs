@@ -226,6 +226,7 @@ fn parse_text_prefix(
     bytes: &[u8],
     limit: usize,
 ) -> Result<Extraction> {
+    let warning = format!("Indexed text was limited to the first {limit} bytes");
     if limit == 0 {
         return Ok(metadata_only(format, warning));
     }
@@ -362,7 +363,7 @@ fn classify(extension: &str) -> String {
 
 /// Returns whether the detected extraction format uses original bytes, not a parser's output.
 /// Use the observed format, not the filename: PDF detection can override a text suffix.
-fn uses_direct_text(format: &str) -> bool {
+pub fn uses_direct_text(format: &str) -> bool {
     !opaque_mode(format) && !matches!(format, "doc" | "rtf")
 }
 

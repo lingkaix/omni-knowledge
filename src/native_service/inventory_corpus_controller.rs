@@ -47,6 +47,8 @@ fn capped(part: &SourcePart, reader: &NativeTupleRead) -> bool {
     }
     reader.text_limit.prefix(path).is_some_and(|limit| {
         part.document.size > limit as u64
+            && knowledge_processing::extract::uses_direct_text(&part.format)
+            && (part.status == "partial" || (limit == 0 && part.status == "metadata-only"))
     })
 }
 
