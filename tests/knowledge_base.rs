@@ -1169,6 +1169,35 @@ fn public_add_above_64_mib_writes_one_pointer() {
     assert_eq!(pointer_paths(&root).len(), 1);
 }
 
+/// An explicit add completes the copy and its annotation among more than a thousand originals.
+#[test]
+fn public_add_completes_in_a_populated_library() {
+    let home = tempfile::tempdir().unwrap();
+    let root = init_public(home.path());
+    let raw = root.join("raw");
+    for index in 0..1_001 {
+        fs::write(raw.join(format!("item-{index}.txt")), "existing").unwrap();
+    }
+    let source = home.path().join("arrival.txt");
+    fs::write(&source, "incoming").unwrap();
+    let added = omni(home.path())
+        .arg("--root")
+        .arg(&root)
+        .arg("add")
+        .arg(&source)
+        .args(["--tag", "Incoming", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        added.status.success(),
+        "add: {}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+    assert_eq!(fs::read(raw.join("arrival.txt")).unwrap(), b"incoming");
+    let (_, annotation) = canonical::pointer(&root);
+    assert_eq!(annotation["tags"][0], "Incoming");
+}
+
 /// A blocked annotation directory refuses before any original is published, and retry completes.
 #[test]
 fn public_add_retries_after_pointer_obstruction() {
