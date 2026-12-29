@@ -176,6 +176,22 @@ A missing accepted publication or a corpus read failure returns an error.
 Excluded targets do not contribute to the count.
 The governed corpus refresh derives subject, reverse supersession, and links from published bytes each time, including when running `omni index`.
 
+## Scoped Guidance
+
+`omni --root LIBRARY rules view --path src/a/new.rs --role builder --type repair --phase derive --json` and direct `knowledge_rules` use one accepted notebook revision and the same subject index as exact Rule push.
+Require at least one normalized relative target, a nonblank role and work type, and an explicit `derive` or `apply` phase. Repeat `--path` for multiple targets, including both ends of a move.
+A target need not exist. It selects labels only and grants no access to the cited repository.
+
+Take the case-sensitive union of `global`, `role:builder`, `type:repair` and `path:` labels for the requested values and targets. A path matches itself or a descendant starting at a component boundary. `path:src/a` does not match `src/ab`.
+Use only eligible, reviewed Rules and Lessons admitted by the publication's schema. OKF 0.2 uses `applies_to` and OKF 0.3 uses `x-openkit-applies-to`.
+A Lesson with the exact tag `exemplar` is an example. In `derive`, exclude that entire row before producing the inventory, pointers or budget, even for a global match. In `apply`, include matching examples.
+
+Every successful result names `library_id` and `notebook_revision` and lists all admitted matches once in `items`, in published path order. Failure to enumerate or deliver the result is an error, not an empty success.
+Each entry gives its logical `page_id`, `kind` (`rule`, `lesson` or `exemplar`), sorted unique `matched` labels and `content_digest` of the full published bytes.
+`--budget-bytes` defaults to 4096 and counts only raw UTF-8 page bodies. Include whole `content` values in order until the next body does not fit. Keep pointers for that entry and all subsequent entries. `complete` is true exactly when no bodies were omitted.
+Read missing content with `omni read PAGE --revision OID --json` or `knowledge_notebook-read` in the same library and verify its digest. The pin does not establish currency after publication advances. Ask again for current guidance.
+A page can cite a repository, path and commit as authored text. The view neither reads a checkout nor certifies that the cited commit is current.
+
 ## Disk-Backed Vectors And Generations
 
 `VectorStore` exposes immutable-generation build, open, query, pin, and retire operations.

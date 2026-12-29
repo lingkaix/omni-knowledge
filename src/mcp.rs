@@ -420,7 +420,7 @@ fn selected_root(arguments: &Value, default_root: &Path) -> Result<PathBuf> {
 }
 
 /// Local must-not-miss instructions. Individual tools may refuse when their owner is unavailable.
-const STDIO_INSTRUCTIONS: &str = "Before assuming, search governed pages with knowledge_retrieval and obtain applicable rules using applies_to. Rely on active, valid pages. Treat draft, ungoverned_source, and stale_review evidence as caveats. State when a governed owner or required rule is unavailable. Cite page@revision with content_digest and cite raw provenance as source:ks_<id>@sha256:<hex>. Submit page changes with knowledge_proposal-draft when its owner is available. The curator publishes accepted pages. Discover Skills with catalog_skill-list and read exact files with catalog_skill-content-read and the listed openkit-tree-v1 digest. ENG-CAPTURE-1204: At the end of an important design or architecture discussion, and before compaction or session end, summarize decisions, reasons, rejected options, changed positions, open items, and key facts. Show the summary to the user and let them veto with ‘do not record this’. With native owner confirmation, register only that summary as a raw source with knowledge_source-register for knowledge curation. Preserve the source receipt.";
+const STDIO_INSTRUCTIONS: &str = "Search active accepted pages with knowledge_retrieval. Use knowledge_rules for applies_to guidance: derive excludes examples, apply includes them. Repeat after compaction, scope changes or publication advances. Fetch omitted content with knowledge_notebook-read at notebook_revision and verify content_digest. Treat draft, ungoverned_source, and stale_review evidence as caveats. State when a governed owner or required rule is unavailable. Cite page@revision with content_digest and cite raw provenance as source:ks_<id>@sha256:<hex>. knowledge_proposal-draft is unavailable here. With authorization use omni propose. The curator publishes accepted pages. Discover Skills with catalog_skill-list and read exact files with catalog_skill-content-read and the listed openkit-tree-v1 digest. ENG-CAPTURE-1204: At the end of an important design or architecture discussion, and before compaction or session end, summarize decisions, reasons, rejected options, changed positions, open items, and key facts. Show the summary to the user and let them veto with ‘do not record this’. With native owner confirmation, register only that summary as a raw source with knowledge_source-register for knowledge curation. Preserve the source receipt.";
 
 /// Serve the canonical MCP revision through the same foreground read/write loop and native owners.
 /// No daemon Response seam can detach the real query controller from its final consumer.
@@ -555,6 +555,86 @@ fn write_json(output: &mut impl Write, value: &Value) -> Result<()> {
     output.flush()?;
     Ok(())
 }
+/// Encode trusted native JSON once as structured content and once as escaped text.
+/// Refuse an oversized final frame before the transport sees any of it.
+fn tool_frame(id: &Value, payload: &[u8], is_error: bool) -> Result<Vec<u8>> {
+    use omni_service::{ErrorCode, MAX_CONTROL_FRAME_BYTES};
+    let payload = payload.strip_suffix(b"\n").unwrap_or(payload);
+    if payload.len() > MAX_CONTROL_FRAME_BYTES / 2 {
+        return Err(crate::mcp_native::refusal(ErrorCode::BudgetExhausted));
+    }
+    let mut bytes = br#"{"jsonrpc":"2.0","id":"#.to_vec();
+    serde_json::to_writer(&mut bytes, id)?;
+    bytes.extend_from_slice(br#","result":{"content":[{"type":"text","text":"#);
+    serde_json::to_writer(&mut bytes, std::str::from_utf8(payload)?)?;
+    bytes.extend_from_slice(br#"}],"structuredContent":"#);
+    bytes.extend_from_slice(payload);
+    bytes.extend_from_slice(br#","isError":"#);
+    serde_json::to_writer(&mut bytes, &is_error)?;
+    bytes.extend_from_slice(b"}}\n");
+    if bytes.len() > MAX_CONTROL_FRAME_BYTES {
+        return Err(crate::mcp_native::refusal(ErrorCode::BudgetExhausted));
+    }
+    Ok(bytes)
+}
+
+/// Decode one active-page read without permitting paths, access overrides or inactive inspection.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PageRead {
+    page_id: omni_service::RelativePath,
+    revision: Option<String>,
+}
+
+/// Use only the selected host's governed owners. Reject unknown arguments before dispatch.
+fn governed_read(
+    host: &NativeQueryHost,
+    tool: StdioTool,
+    request: &Value,
+    mut arguments: Value,
+    deliver: &mut crate::native_service::governed_query::Deliver<'_>,
+) -> Result<()> {
+    use crate::mcp_native::{GovernedOperation, NotebookCommand, refusal};
+    use omni_service::ErrorCode;
+    let invalid = || refusal(ErrorCode::InvalidRequest);
+    if !host.has_notebook() {
+        return Err(refusal(ErrorCode::Unsupported));
+    }
+    if tool == StdioTool::KnowledgeRetrieval {
+        let command = canonical_command(request, "query").map_err(|_| invalid())?;
+        return host.retrieval(&command, deliver);
+    }
+    let fields = arguments.as_object_mut().ok_or_else(invalid)?;
+    let library = serde_json::from_value(fields.remove("library_id").ok_or_else(invalid)?)
+        .map_err(|_| invalid())?;
+    match tool {
+        StdioTool::NotebookList if fields.is_empty() => host.notebook(
+            &library,
+            NotebookCommand::List {
+                include_inactive: false,
+            },
+            deliver,
+        ),
+        StdioTool::NotebookRead => {
+            let page: PageRead = serde_json::from_value(arguments).map_err(|_| invalid())?;
+            host.notebook(
+                &library,
+                NotebookCommand::Read {
+                    page_id: page.page_id.as_str(),
+                    revision: page.revision.as_deref(),
+                    include_inactive: false,
+                },
+                deliver,
+            )
+        }
+        StdioTool::Rules => {
+            let scope = serde_json::from_value(arguments).map_err(|_| invalid())?;
+            host.governed_operation(&library, GovernedOperation::View(&scope), deliver)
+        }
+        _ => Err(invalid()),
+    }
+}
+
 /// Adapts a native canonical tool to the existing structured success/error MCP projection.
 fn write_stdio_tool(
     output: &mut impl Write,
@@ -582,6 +662,25 @@ fn write_stdio_tool(
         StdioTool::SourceRegister => serde_json::from_value(arguments)
             .map_err(|_| CaptureError::from(ErrorCode::InvalidRequest))
             .and_then(|input| crate::mcp_capture::register(host, input)),
+        StdioTool::KnowledgeRetrieval
+        | StdioTool::NotebookList
+        | StdioTool::NotebookRead
+        | StdioTool::Rules => {
+            let mut sending = false;
+            let result = governed_read(host, tool, request, arguments, &mut |payload, check| {
+                let frame = tool_frame(id, payload, false)?;
+                check()?;
+                sending = true;
+                crate::mcp_native::write_admitted(output, &frame, check)
+            });
+            match result {
+                Ok(()) => return Ok(()),
+                // Never append an error envelope to a partial response.
+                Err(error) if sending => return Err(error),
+                Err(error) => Err(crate::mcp_native::notebook_error_code(&error).into()),
+            }
+        }
+        StdioTool::ProposalDraft => Err(ErrorCode::Unsupported.into()),
         StdioTool::Wire(_) => Err(ErrorCode::InvalidRequest.into()),
     };
     let (payload, is_error, permit) = match reply {
@@ -595,6 +694,7 @@ fn write_stdio_tool(
                 error.operation_id = operation_id;
                 error.message = match code {
                     ErrorCode::ConfirmationRequired => "Native owner confirmation is required",
+                    ErrorCode::Unsupported if tool == StdioTool::ProposalDraft => "Drafting is unavailable here. With authorization use omni propose.",
                     ErrorCode::Unsupported => "The governed owner is unavailable",
                     ErrorCode::Indeterminate => "The capture may have been saved. Inspect the local Storage receipt before retrying.",
                     _ => "The local stdio operation was refused",
@@ -604,34 +704,13 @@ fn write_stdio_tool(
             (serde_json::to_value(response)?, true, permit)
         }
     };
-    let result = json!({
-        "jsonrpc":"2.0","id":id,"result":{
-            "content":[{"type":"text","text":serde_json::to_string(&payload)?}],
-            "structuredContent":payload,"isError":is_error
+    let encoded = tool_frame(id, &serde_json::to_vec(&payload)?, is_error)?;
+    crate::mcp_native::write_admitted(output, &encoded, &|| {
+        if let Some(permit) = &permit {
+            permit.check().map_err(crate::mcp_native::refusal)?;
         }
-    });
-    match permit {
-        Some(permit) => {
-            let mut encoded = serde_json::to_vec(&result)?;
-            encoded.push(b'\n');
-            anyhow::ensure!(
-                encoded.len() <= omni_service::MAX_CONTROL_FRAME_BYTES,
-                "native stdio response exceeds its frame bound"
-            );
-            for part in encoded.chunks(16 * 1024) {
-                permit
-                    .check()
-                    .map_err(|code| anyhow::anyhow!("native stdio delivery refused: {code:?}"))?;
-                output.write_all(part)?;
-            }
-            permit
-                .check()
-                .map_err(|code| anyhow::anyhow!("native stdio delivery refused: {code:?}"))?;
-            output.flush()?;
-            Ok(())
-        }
-        None => write_json(output, &result),
-    }
+        Ok(())
+    })
 }
 
 /// Derives an ordinary wire request identifier from a JSON-RPC ID.

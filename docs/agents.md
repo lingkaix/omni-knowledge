@@ -27,6 +27,11 @@ No HTTP listener or remote account is required.
 
 Run `omni --root LIBRARY serve --stdio` for the direct MCP 2025-11-25 face.
 Read `InitializeResult.instructions` and discover the current tools with `tools/list`.
+Select one `library_id` from `library_list`. Use `knowledge_notebook-list` to list its accepted active pages or `knowledge_retrieval` with one library in `query` to search them.
+For [scoped guidance](specs/search.md#scoped-guidance), call `knowledge_rules` with `{"library_id":"example","paths":["src/a/new.rs"],"role":"builder","type":"repair","phase":"derive"}`. Use `apply` to include matching examples.
+Pass `library_id`, `page_id` and the returned `notebook_revision` as `revision` to `knowledge_notebook-read` for each omitted body. Verify its digest. Repeat the scoped call after compaction, a scope change or a new publication.
+`knowledge_proposal-draft` is unavailable here. Use `omni propose` only with authorization.
+
 Use `catalog_skill-list` to find the installed KM Skill.
 Pass its ID and exact tree digest with `path: "SKILL.md"` to `catalog_skill-content-read` and decode `contentBase64`.
 

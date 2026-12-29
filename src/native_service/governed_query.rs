@@ -19,7 +19,7 @@ use knowledge_retrieval::{
 use knowledge_storage::{AcceptedSnapshot, Scope, okf};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{ErrorKind, Read, Write},
+    io::{Read, Write},
     sync::Arc,
     time::Instant,
 };
@@ -650,7 +650,7 @@ fn refresh_pages(
         .collect();
     for (index, (path, row)) in view.pages.iter_mut().enumerate() {
         let facts = &mut row.facts;
-        if facts.is_rule && facts.eligible(now, false) {
+        if (facts.is_rule || facts.kind == "Lesson") && facts.eligible(now, false) {
             for subject in std::mem::take(&mut facts.applies_to) {
                 view.applies_to.entry(subject).or_default().insert(index);
             }
@@ -1047,6 +1047,47 @@ struct NotebookOutput {
     reference_paths: BTreeSet<String>,
 }
 
+/// Receive already encoded bytes and recheck the live owner before each write and flush.
+pub(crate) type Deliver<'a> = dyn FnMut(&[u8], &dyn Fn() -> Result<()>) -> Result<()> + 'a;
+
+impl NotebookOutput {
+    /// Keep the job, selection, page dependencies and current head live through delivery.
+    fn deliver(
+        &self,
+        job: &PublishedJob,
+        history: &LocalHistory,
+        current: &AcceptedSnapshot<'_, LocalHistoryPolicy>,
+        permit: &Permit,
+        library: &wire::Id,
+        deliver: &mut Deliver<'_>,
+    ) -> Result<()> {
+        let scope = job.scope();
+        deliver(&self.bytes, &|| {
+            job.check()?;
+            permit.check().map_err(refused_error)?;
+            current.check()?;
+            history.check_published_path(okf::SCHEMA_PATH, &scope)?;
+            for path in &self.paths {
+                history.check_published_path(path, &scope)?;
+                permit
+                    .check_path(
+                        library,
+                        &wire::RelativePath::new(path.as_str())
+                            .map_err(|_| refused_error(wire::ErrorCode::InvalidRequest))?,
+                    )
+                    .map_err(refused_error)?;
+            }
+            for path in &self.reference_paths {
+                history.check_published_path(path, &scope)?;
+            }
+            if !history.check_accepted_head(&scope, current.revision())? {
+                return Err(refused_error(wire::ErrorCode::Changed));
+            }
+            Ok(())
+        })
+    }
+}
+
 /// Encode the current eligible notebook listing in path order.
 fn notebook_listing(
     view: PublishedProjection,
@@ -1276,7 +1317,7 @@ pub(crate) fn write_notebook(
     library: &wire::Id,
     command: NotebookCommand<'_>,
     json: bool,
-    output: &mut impl Write,
+    deliver: &mut Deliver<'_>,
 ) -> Result<()> {
     let mut job = PublishedJob::submit(
         library,
@@ -1298,7 +1339,6 @@ pub(crate) fn write_notebook(
         let current = history
             .accepted_snapshot(&scope)?
             .ok_or_else(|| refused_error(wire::ErrorCode::NotFound))?;
-        let current_revision = current.revision().clone();
         let now = time::OffsetDateTime::now_utc();
         let mut spend = InputSpend::default();
         let inspect_inactive = match &command {
@@ -1385,44 +1425,7 @@ pub(crate) fn write_notebook(
                 }
             }
         };
-        let check = |snapshot: &AcceptedSnapshot<'_, LocalHistoryPolicy>| {
-            job.check()?;
-            permit.check().map_err(refused_error)?;
-            snapshot.check()?;
-            history.check_published_path(okf::SCHEMA_PATH, &scope)?;
-            for path in &response.paths {
-                history.check_published_path(path, &scope)?;
-                permit
-                    .check_path(
-                        library,
-                        &wire::RelativePath::new(path.as_str())
-                            .map_err(|_| refused_error(wire::ErrorCode::InvalidRequest))?,
-                    )
-                    .map_err(refused_error)?;
-            }
-            for path in &response.reference_paths {
-                history.check_published_path(path, &scope)?;
-            }
-            if !history.check_accepted_head(&scope, &current_revision)? {
-                return Err(refused_error(wire::ErrorCode::Changed));
-            }
-            Ok(())
-        };
-        // A short write can change the admitted namespace before the next attempt.
-        for mut chunk in response.bytes.chunks(64 * 1024) {
-            while !chunk.is_empty() {
-                check(&current)?;
-                match output.write(chunk) {
-                    Ok(0) => return Err(std::io::Error::from(ErrorKind::WriteZero).into()),
-                    Ok(written) => chunk = &chunk[written..],
-                    Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                    Err(error) => return Err(error.into()),
-                }
-            }
-        }
-        check(&current)?;
-        output.flush()?;
-        Ok(())
+        response.deliver(&job, &history, &current, permit, library, deliver)
     })();
     if let Err(error) = &result {
         collect_history_error(error);

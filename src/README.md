@@ -8,7 +8,8 @@ The library provides knowledge-base lifecycle and shared search for the CLI and 
 `local_rg.rs` runs pinned ripgrep over selected local originals, with temporary ignores derived from the storage validator and a native count of hidden matches.
 Extraction, EPUB packaging, embedding requests, and media segmentation each have a separate module.
 `mcp.rs` routes version-2 legacy MCP reads through `mcp_native.rs` and the same native Query annotation owner used by search.
-Direct stdio uses the daemon's catalog projection for tool names.
+Direct stdio uses the daemon's catalog projection for names and argument schemas.
+`mcp_native.rs` binds retrieval, notebook reads and scoped rules to the selected native owners. `mcp.rs` checks the final encoded frame size before delivery under those owners.
 `mcp_skills.rs` reads versioned Skill bytes under the selected library, and `mcp_capture.rs` binds a terminal-confirmed summary to the existing Storage and M1 owners.
 A private exact-path predicate selects preview metadata before top-K retention without adding a wire option or read authority.
 The preview borrows Query's typed Source and an admitted extraction from the confined native descriptor through checked output; unknown parser errors retain the exact input in the existing foreground collection owner.

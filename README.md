@@ -209,6 +209,8 @@ Current access restrictions still apply to both pages.
 
 Run `omni --root LIBRARY rules --applies-to SUBJECT... --budget-bytes 4096 --json` to retrieve whole applicable Rules from the accepted publication.
 Start the brief only when the command succeeds and returns `complete: true`.
+For [scoped guidance](docs/specs/search.md#scoped-guidance), run `omni --root LIBRARY rules view --path src/a/new.rs --role builder --type repair --phase derive --json`. Use `apply` to include matching examples.
+Read omitted bodies with `omni --root LIBRARY read PAGE --revision OID --json` at the returned notebook revision and verify their digests.
 Use `omni --root LIBRARY health --json` to inspect maintenance counts.
 See the [rule push and health contract](docs/specs/search.md#governed-rule-push-and-health).
 

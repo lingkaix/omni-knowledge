@@ -224,5 +224,8 @@ Page citations, Markdown link targets, and supersession targets use library-rela
 Notebook JSON reads use `linked_from` to return [backlinks](../../docs/specs/search.md#notebook-backlinks) from the same admitted projection as the target.
 The delivery checks cover each returned source path and the evidence used for both current and pinned visibility.
 
-`governed_rules.rs` assembles whole rules, measures the compact JSON rule array, and reports every omitted page ID.
+`governed_rules.rs` selects applicable pages from the shared Rule and Lesson subject index.
+Exact push includes only Rules, measures the compact JSON array and reports every omitted page ID.
+[Scoped guidance](../../docs/specs/search.md#scoped-guidance) filters examples by phase before it budgets raw bodies. It retains a revision-bound pointer for every match.
+Both modes keep the same live delivery checks as notebook reads.
 It also combines corpus counters with the History owner's bounded enumeration of pending proposals.
