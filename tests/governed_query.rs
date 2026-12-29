@@ -514,6 +514,108 @@ fn governed_hits_carry_page_evidence() {
     assert!(successor.get("stale_review").is_none());
 }
 
+/// A JSON target read lists one visible source per accepted link, including local resources and citations.
+#[test]
+fn accepted_page_links_follow_publication() {
+    let f = Fixture::new();
+    let target = f.page("Target", json!({}));
+    let request = |id: &str| {
+        f.command("history")
+            .env_remove("OMNI_NATIVE_TRACE")
+            .args(["--json", "read", id])
+            .output()
+            .unwrap()
+    };
+    let read = |id: &str| {
+        let output = request(id);
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    f.publish(&[
+        (SCHEMA_PATH, SCHEMA),
+        ("pages/target.md", &target),
+        ("pages/other.md", &f.page("Other", json!({}))),
+        (
+            "pages/hidden-origin.md",
+            &f.page(
+                "[link](target.md)",
+                json!({"title":"Withheld title", "sensitivity":"confidential"}),
+            ),
+        ),
+        (
+            "pages/retired.md",
+            &f.page("[link](target.md)", json!({"openkit_status":"archived"})),
+        ),
+    ]);
+    let empty = read("target");
+    assert_eq!(empty["facts"]["linked_from"], json!([]), "{empty}");
+    assert!(!empty.to_string().contains("Withheld title"));
+
+    let source = |body: &str| f.page(body, json!({"title":"Team note"}));
+    let path = "pages/team/note.md";
+    f.publish(&[
+        (
+            path,
+            &source("[first](../target.md) [again](../target.md#section)"),
+        ),
+        (
+            "pages/resource.md",
+            &f.page(
+                "Resource",
+                json!({"title":"Manual", "sources":[{"resource":"./target.md"}]}),
+            ),
+        ),
+        (
+            "pages/citation.md",
+            &f.page(
+                "Citation",
+                json!({"title":"Evidence", "source_refs":[f.page_ref("target")]}),
+            ),
+        ),
+    ]);
+    let note = json!({"page_id":"team/note", "title":"Team note", "eligible":true});
+    let manual = json!({"page_id":"resource", "title":"Manual", "eligible":true});
+    let evidence = json!({"page_id":"citation", "title":"Evidence", "eligible":true});
+    let linked = read("target");
+    for hidden in ["hidden-origin", "Withheld title"] {
+        assert!(!linked.to_string().contains(hidden), "{linked}");
+    }
+    let rows = linked["facts"]["linked_from"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{linked}");
+    for expected in [&note, &manual, &evidence] {
+        assert!(rows.contains(expected), "{linked}");
+    }
+    f.publish(&[(path, &source("[replacement](../other.md)"))]);
+    let updated = read("target");
+    let rows = updated["facts"]["linked_from"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.contains(&manual) && rows.contains(&evidence));
+    assert_eq!(read("other")["facts"]["linked_from"], json!([note]));
+    f.publish(&[(
+        "pages/other.md",
+        &f.page("Withheld target", json!({"sensitivity":"confidential"})),
+    )]);
+    assert_eq!(
+        read("team/note")["content"],
+        source("[replacement](../other.md)")
+    );
+    let denied = request("other");
+    assert!(
+        !denied.status.success() && denied.stdout.is_empty(),
+        "{denied:?}"
+    );
+    let error: Value = serde_json::from_slice(&denied.stderr).unwrap();
+    assert_eq!(error["code"], "not_exposed");
+    for hidden in ["Withheld target", "team/note", "Team note", "linked_from"] {
+        assert!(!error.to_string().contains(hidden), "{error}");
+    }
+    f.publish(&[
+        ("pages/other.md", &f.page("Other", json!({}))),
+        (path, &source("No link")),
+    ]);
+    assert_eq!(read("other")["facts"]["linked_from"], json!([]));
+}
+
 /// A version-specific unresolved subject matches the accepted bytes even when the directive is hidden.
 #[test]
 fn pinned_observation_releases_a_changed_published_target() {

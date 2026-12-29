@@ -313,10 +313,12 @@ fn publish(
     result.prepared.unwrap().candidate.unwrap()
 }
 
-/// A historical page cannot use a citation to a currently revoked page.
-#[test]
-fn historical_citation_respects_current_reference_revocation() {
-    if run_isolated("historical_citation_respects_current_reference_revocation") {
+/// Run a revision check with a published target and settle its native owner claim on success.
+fn with_published_target(
+    test: &str,
+    check: impl FnOnce(&Fixture, &Store<FixturePolicy>, &History, &Scope<'_>, Oid, &str),
+) {
+    if run_isolated(test) {
         return;
     }
     let fixture = Fixture::new();
@@ -397,6 +399,34 @@ fn historical_citation_respects_current_reference_revocation() {
             change(LINKED_PATH, &linked),
         ],
     );
+    check(&fixture, &store, &history, &scope, base, &linked);
+    drop((history, store));
+    account
+        .queue()
+        .settle(&claim, key, Outcome::Completed)
+        .unwrap();
+    account.queue().retire(claim.job(), key).unwrap();
+}
+
+/// A historical page cannot use a citation to a currently revoked page.
+#[test]
+fn historical_citation_respects_current_reference_revocation() {
+    with_published_target(
+        "historical_citation_respects_current_reference_revocation",
+        check_reference_revocation,
+    );
+}
+
+/// Publish a pinned citation against the supplied baseline and check that current revocation wins.
+fn check_reference_revocation(
+    fixture: &Fixture,
+    store: &Store<FixturePolicy>,
+    history: &History,
+    scope: &Scope<'_>,
+    base: Oid,
+    linked: &str,
+) {
+    let workspace = okf::workspace_id(fixture.library.parse().unwrap());
     let source_ref = format!(
         "openkit:page/workspace/{workspace}/kb_018fd2fb-90e5-7000-8000-000000000001/{LINKED}@sha256:{}",
         sha(linked.as_bytes()),
@@ -411,13 +441,13 @@ fn historical_citation_respects_current_reference_revocation() {
         &references,
     );
     let pending = propose(
-        &history,
-        &claim,
+        history,
+        scope.claim,
         "cite",
         &base,
         vec![change(CITED_PATH, &accepted)],
     );
-    let earlier = publish(&store, &history, &scope, &pending);
+    let earlier = publish(store, history, scope, &pending);
     let control = fixture.json(&["--json", "read", CITED, "--revision", earlier.as_str()]);
     assert_eq!(control["content"], accepted);
 
@@ -445,8 +475,8 @@ fn historical_citation_respects_current_reference_revocation() {
         "source_refs: []\n",
     );
     let pending = propose(
-        &history,
-        &claim,
+        history,
+        scope.claim,
         "revoke-evidence",
         &earlier,
         vec![
@@ -454,7 +484,7 @@ fn historical_citation_respects_current_reference_revocation() {
             change(LINKED_PATH, &revoked),
         ],
     );
-    let latest = publish(&store, &history, &scope, &pending);
+    let latest = publish(store, history, scope, &pending);
     let current = fixture.json(&["--json", "read", CITED]);
     assert_eq!(current["notebook_revision"], latest.as_str());
     assert_eq!(current["content"], current_bytes);
@@ -472,12 +502,73 @@ fn historical_citation_respects_current_reference_revocation() {
     let error: Value = serde_json::from_slice(&historic.stderr).unwrap();
     assert_eq!(error["code"], "not_exposed");
     assert!(historic.stdout.is_empty());
-    drop((history, store));
-    account
-        .queue()
-        .settle(&claim, key, Outcome::Completed)
-        .unwrap();
-    account.queue().retire(claim.job(), key).unwrap();
+}
+
+/// A pin preserves the old edge and title, but cannot restore access to either endpoint.
+#[test]
+fn pinned_backlinks_use_historical_edges_and_current_access() {
+    with_published_target(
+        "pinned_backlinks_use_historical_edges_and_current_access",
+        |fixture, store, history, scope, base, target| {
+            let workspace = okf::workspace_id(fixture.library.parse().unwrap());
+            let source =
+                |title, link| decision(&workspace, title, link, "normal", "source_refs: []\n");
+            let first = source("Earlier title", "[target](linked.md)");
+            let pending = propose(
+                history,
+                scope.claim,
+                "link",
+                &base,
+                vec![change(CITED_PATH, &first)],
+            );
+            let current = || fixture.json(&["--json", "read", LINKED]);
+            assert_eq!(current()["facts"]["linked_from"], serde_json::json!([]));
+            let earlier = publish(store, history, scope, &pending);
+            let updated = source("Later title", "[other](restricted.md)");
+            let latest = apply_changes(
+                store,
+                history,
+                scope,
+                "retarget",
+                Some(earlier.clone()),
+                vec![
+                    change(CITED_PATH, &updated),
+                    change(RESTRICTED_PATH, target),
+                ],
+            );
+            let pinned =
+                || fixture.json(&["--json", "read", LINKED, "--revision", earlier.as_str()]);
+            assert_eq!(current()["facts"]["linked_from"], serde_json::json!([]));
+            let old = pinned();
+            assert_eq!(old["notebook_revision"], earlier.as_str());
+            assert_eq!(
+                old["facts"]["linked_from"],
+                serde_json::json!([{"page_id":CITED, "title":"Earlier title", "eligible":true}])
+            );
+            let restricted =
+                |text: &str| text.replace("sensitivity: normal", "sensitivity: confidential");
+            let hidden = apply_changes(
+                store,
+                history,
+                scope,
+                "hide-source",
+                Some(latest),
+                vec![change(CITED_PATH, &restricted(&updated))],
+            );
+            let redacted = pinned();
+            assert_eq!(redacted["facts"]["linked_from"], serde_json::json!([]));
+            assert!(!redacted.to_string().contains("Earlier title"));
+            apply_changes(
+                store,
+                history,
+                scope,
+                "hide-target",
+                Some(hidden),
+                vec![change(LINKED_PATH, &restricted(target))],
+            );
+            fixture.refuses_read(LINKED, &earlier, "not_exposed");
+        },
+    );
 }
 
 /// Reading a pinned OKF 0.2 revision after converting a library to OKF 0.3 uses the pinned

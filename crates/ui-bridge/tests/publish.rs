@@ -1131,6 +1131,148 @@ fn corrupt_history_is_failed() {
     });
 }
 
+/// After accepting one byte, transfer the referring directory to a separate library.
+struct ShortDelivery {
+    directory: PathBuf,
+    received: Vec<u8>,
+}
+
+impl std::io::Write for ShortDelivery {
+    /// Accept one byte on the first nonempty write and retain any later disclosure for inspection.
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.received.is_empty() && !bytes.is_empty() {
+            self.received.push(bytes[0]);
+            omni_knowledge::KnowledgeBase::init(&self.directory, "Child").unwrap();
+            return Ok(1);
+        }
+        self.received.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    /// All accepted bytes are immediately observable.
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Stop a short JSON reply before another write can reveal a newly inaccessible referrer.
+#[test]
+fn backlink_delivery_stops_when_a_child_takes_the_source() {
+    isolated(
+        "backlink_delivery_stops_when_a_child_takes_the_source",
+        |fixture| {
+            use omni_knowledge::mcp_native::{NativeQueryHost, NotebookCommand};
+            let source = format!(
+                "{}\n[Target](../research/sources/cited.md)",
+                fixture.base_text
+            );
+            fixture.apply_native("link-target", Some(source));
+            let mut output = ShortDelivery {
+                directory: fixture.home.join("pages/notebook"),
+                received: Vec::new(),
+            };
+            let result = NativeQueryHost::write_notebook_cli(
+                omni_knowledge::KnowledgeBase::open(&fixture.home).unwrap(),
+                NotebookCommand::Read {
+                    page_id: NESTED_PAGE,
+                    revision: None,
+                    include_inactive: false,
+                },
+                true,
+                &mut output,
+            );
+            assert_eq!(
+                output.received.len(),
+                1,
+                "delivery continued after revocation"
+            );
+            assert!(result.is_err(), "revocation must stop the read");
+        },
+    );
+}
+
+/// Inactive inspection reports a real link to the successor, never the succession alone.
+#[test]
+fn inactive_successor_needs_an_authored_link() {
+    isolated("inactive_successor_needs_an_authored_link", |fixture| {
+        let workspace = okf::workspace_id(fixture.library.parse().unwrap());
+        let local =
+            |page: &str| page.replace("ws_d953712d-d6e7-56e6-ac64-f3b17f59f442", &workspace);
+        let target = local(include_str!(
+            "../../../tests/fixtures/okf-shared/pages/basis.md"
+        ));
+        let retired = local(include_str!(
+            "../../../tests/fixtures/okf-shared/pages/retired.md"
+        ))
+        .replace("rules/calibration.md", "basis.md");
+        let linked = format!("{retired}\n[Reference](basis.md)\n");
+        let marker = "omni-knowledge.json";
+        let mut manifest: Value =
+            serde_json::from_slice(&fs::read(fixture.home.join(marker)).unwrap()).unwrap();
+        manifest["convention_version"] = json!("0.3");
+        let publish = |id: &str, edits: &[(&str, &str)]| {
+            fixture.check(id, |history, store, scope| {
+                let request = Request {
+                    operation_id: id.into(),
+                    base: history.head(scope.claim).unwrap(),
+                    destination: Destination::Accepted,
+                    changes: edits
+                        .iter()
+                        .map(|&(path, text)| Change {
+                            path: path.into(),
+                            text: Some(text.into()),
+                        })
+                        .collect(),
+                };
+                let expected: Vec<_> = edits
+                    .iter()
+                    .map(|&(path, _)| Expected {
+                        path: path.into(),
+                        version: store.observe(path, scope).unwrap(),
+                    })
+                    .collect();
+                let result = store.apply(history, &request, &expected, scope).unwrap();
+                assert_eq!(result.phase, Phase::SavedLocal);
+                assert!(result.current_matches);
+                result.prepared.unwrap().candidate.unwrap()
+            })
+        };
+        let initial = publish(
+            "adopt-profile",
+            &[
+                (marker, &manifest.to_string()),
+                (
+                    "pages/index.md",
+                    include_str!("../../../tests/fixtures/okf-shared/pages/index.md"),
+                ),
+                ("pages/basis.md", &target),
+                ("pages/retired.md", &retired),
+            ],
+        );
+        let bridge = fixture.bridge();
+        let read = |path: &str| answer(&bridge, &json!({"op":"read", "path":path}));
+        let links = |revision: &Oid| {
+            let reply = read("pages/basis.md");
+            assert_eq!(reply["version"], revision.as_str(), "{reply}");
+            reply["facts"]["linked_from"].clone()
+        };
+        let source = read("pages/retired.md");
+        assert_eq!(
+            source["facts"]["superseded_by"],
+            json!(["basis"]),
+            "{source}"
+        );
+        assert_eq!(links(&initial), json!([]));
+        let added = publish("add-body-link", &[("pages/retired.md", &linked)]);
+        assert_eq!(
+            links(&added),
+            json!([{"page_id":"retired", "title":"Previous rule", "eligible":false}])
+        );
+        let removed = publish("remove-body-link", &[("pages/retired.md", &retired)]);
+        assert_eq!(links(&removed), json!([]));
+    });
+}
+
 /// A multi-page commit never lists a sibling path that current exposure excludes.
 #[test]
 fn history_drops_sibling_paths_the_reader_cannot_see() {
