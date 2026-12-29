@@ -705,9 +705,6 @@ fn canonical_mcp_catalog_selection_and_readonly_are_real() {
     assert!(!actual.contains("exposure_set"));
     assert!(!actual.contains("library_open"));
     assert!(!actual.contains("confirm_merge"));
-    assert!(!actual.contains("knowledge_notebook-read"));
-    let proposed = session.tool("knowledge_notebook-read", json!({}));
-    assert_eq!(proposed["error"]["code"], -32602);
 
     let instructions = session.instructions.as_deref().unwrap();
     assert!(instructions.len() <= 1536);

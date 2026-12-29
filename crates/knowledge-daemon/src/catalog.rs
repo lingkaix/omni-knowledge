@@ -213,7 +213,6 @@ impl StdioTool {
 }
 
 /// Returns the direct stdio catalog in discovery order.
-/// The proposed pinned notebook read has no published entry or routing alias.
 pub fn stdio_tools() -> impl Iterator<Item = StdioTool> {
     [
         StdioTool::KnowledgeRetrieval,

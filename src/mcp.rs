@@ -582,11 +582,6 @@ fn write_stdio_tool(
         StdioTool::SourceRegister => serde_json::from_value(arguments)
             .map_err(|_| CaptureError::from(ErrorCode::InvalidRequest))
             .and_then(|input| crate::mcp_capture::register(host, input)),
-        // These names describe the governed owner interfaces. Live generic Query/Browse and
-        // EditText cannot serve as an accepted notebook or proposal.
-        StdioTool::KnowledgeRetrieval | StdioTool::NotebookList | StdioTool::ProposalDraft => {
-            Err(ErrorCode::Unsupported.into())
-        }
         StdioTool::Wire(_) => Err(ErrorCode::InvalidRequest.into()),
     };
     let (payload, is_error, permit) = match reply {

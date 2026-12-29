@@ -466,7 +466,6 @@ The direct initialize result includes up to 1.5 KiB of instructions for governed
 | `knowledge_source-register` | Present an exact raw summary registration intention to the local owner |
 
 The first three operations return `unsupported` when their governed owners are absent.
-The proposed `knowledge_notebook-read` has no catalog entry or dispatch route.
 The frozen `query` tool remains available for its ordinary source search behavior.
 
 Skill discovery returns each `skillId`, `digest`, and `digestFormat` in `skills`.
