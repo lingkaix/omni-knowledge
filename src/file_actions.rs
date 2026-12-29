@@ -1020,6 +1020,9 @@ mod tests {
         let host = NativeQueryHost::open(vec![KnowledgeBase::open(root)?], true)?;
         let request = legacy_request(&host, "actiontoken", "grep", &[], 8, false, false)?;
         host.with_query(&request, |reply| {
+            if let Some(cause) = reply.error_cause() {
+                bail!("native query refused: {cause:#}");
+            }
             let mut bytes = Vec::new();
             reply.write_search(&mut bytes)?;
             let result: omni_service::SearchResult = serde_json::from_slice(&bytes)?;
@@ -1068,6 +1071,28 @@ mod tests {
         }
 
         let directory = tempfile::tempdir()?;
+        let mut child = Command::new(std::env::current_exe()?);
+        child
+            .args([
+                "--exact",
+                "file_actions::tests::trash_and_recreation_keep_annotations_with_the_original",
+            ])
+            .env("OMNI_CACHE_DIR", directory.path().join("cache"))
+            .env("XDG_CACHE_HOME", directory.path().join("xdg"));
+
+        // The foreground query refuses when another test has an unsettled job in this process.
+        const OWNER: &str = "OMNI_TRASH_TEST_OWNER";
+        if std::env::var_os(OWNER).is_none() {
+            let output = child.env(OWNER, "1").output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            ensure!(
+                output.status.success() && stdout.contains("running 1 test"),
+                "isolated Trash journey: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+
         let kb = KnowledgeBase::init(&directory.path().join("library"), "Actions")?;
         let external = directory.path().join("source.txt");
         fs::write(&external, "actiontoken original")?;
@@ -1081,15 +1106,7 @@ mod tests {
         assert_eq!(kept.tags, before.tags);
 
         let outside = directory.path().join("removed.txt");
-        let mut child = Command::new(std::env::current_exe()?);
-        child
-            .args([
-                "--exact",
-                "file_actions::tests::trash_and_recreation_keep_annotations_with_the_original",
-            ])
-            .env(ROOT, directory.path())
-            .env("OMNI_CACHE_DIR", directory.path().join("cache"))
-            .env("XDG_CACHE_HOME", directory.path().join("xdg"));
+        child.env(ROOT, directory.path());
 
         // An ordinary editor save changes the file evidence before any intervening scan.
         let source = kb.root.join(&relative);
