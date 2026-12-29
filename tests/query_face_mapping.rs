@@ -33,6 +33,35 @@ impl Fixture {
             id: String::new(),
         }
     }
+    /// Initialize one text policy and its exposure through the Storage owner.
+    fn with_limit(extension: &str, limit: usize, sensitive: bool, excluded: &[String]) -> Self {
+        let mut f = Self::empty();
+        f.id = home::LIBRARY.into();
+        fs::create_dir(&f.root).unwrap();
+        let marker = serde_json::to_vec(&json!({
+            "version":2,"name":"Example","library_id":home::LIBRARY,
+            "text_root":"pages","mounts":[],"convention_version":"0.3",
+            "exposure":{"mode":"off","sensitive":sensitive,"excluded_paths":excluded,"transports":[]},
+            "index_text_limit":{"max_bytes":limit,"extensions":[extension]}
+        }))
+        .unwrap();
+        let store =
+            knowledge_storage::Store::open(&f.root, home::LIBRARY, "setup", home::Policy).unwrap();
+        home::with_preflight(|pre| {
+            store
+                .initialize(
+                    "setup",
+                    &[knowledge_storage::Seed {
+                        path: CONFIG_FILE,
+                        bytes: &marker,
+                    }],
+                    pre,
+                )
+                .unwrap();
+        });
+        fs::create_dir(f.root.join("raw")).unwrap();
+        f
+    }
     /// Seed through the actual CLI init, then reconcile the static native corpus once.
     fn new() -> Self {
         let mut fixture = Self::empty();
@@ -666,30 +695,7 @@ fn lexical_misses_report_the_unindexed_suffix() {
 fn omitted_bytes_use_the_entire_direct_representation() {
     let body = "ordinary line\n".repeat(90_000);
     let notices = [0, 1_100_000].map(|limit| {
-        let f = Fixture::empty();
-        fs::create_dir(&f.root).unwrap();
-        let marker = serde_json::to_vec(&json!({
-            "version":2,"name":"Example","library_id":home::LIBRARY,
-            "text_root":"pages","mounts":[],"convention_version":"0.3",
-            "exposure":{"mode":"off","sensitive":false,"excluded_paths":[],"transports":[]},
-            "index_text_limit":{"max_bytes":limit,"extensions":["ndjson"]}
-        }))
-        .unwrap();
-        let store =
-            knowledge_storage::Store::open(&f.root, home::LIBRARY, "setup", home::Policy).unwrap();
-        home::with_preflight(|pre| {
-            store
-                .initialize(
-                    "setup",
-                    &[knowledge_storage::Seed {
-                        path: CONFIG_FILE,
-                        bytes: &marker,
-                    }],
-                    pre,
-                )
-                .unwrap();
-        });
-        fs::create_dir(f.root.join("raw")).unwrap();
+        let f = Fixture::with_limit("ndjson", limit, false, &[]);
         fs::write(f.root.join("raw/log.ndjson"), &body).unwrap();
         fs::write(f.root.join("raw/complete.txt"), "ordinary line").unwrap();
         fs::write(f.root.join("raw/opaque.ndjson"), b"%PDF-1.7\n\0").unwrap();
@@ -703,6 +709,47 @@ fn omitted_bytes_use_the_entire_direct_representation() {
             "{notice}"
         );
     }
+}
+
+/// A positive byte limit can leave the entire first character outside the searchable prefix.
+#[test]
+fn an_incomplete_first_character_leaves_the_entire_text_unindexed() {
+    let f = Fixture::with_limit("txt", 1, false, &[]);
+    fs::write(f.root.join("raw/note.txt"), "éx").unwrap();
+    fs::write(f.root.join("raw/invalid.txt"), b"\xffxx").unwrap();
+    f.index(&f.root);
+    let notice = f.lexical_notice(&[]);
+    assert!(!notice.contains("invalid.txt"), "{notice}");
+    check_omission(&notice, "raw/note.txt", 3);
+}
+
+/// Current exposure bounds both named examples and any indication of additional examples.
+#[test]
+fn exposure_limits_lexical_notices() {
+    let names: Vec<_> = (0..5).map(|i| format!("raw/event{i}.jsonl")).collect();
+    let observe = |sensitive, excluded: &[String]| {
+        let f = Fixture::with_limit("jsonl", 16_384, sensitive, excluded);
+        for name in &names {
+            fs::write(f.root.join(name), "{}\n".repeat(6000)).unwrap();
+        }
+        f.index(&f.root);
+        let notice = f.lexical_notice(&[]);
+        let mut session = Mcp::start(&f, false);
+        let reply = session.tool(
+            "query",
+            query(&f.id, &["absentword"], &["bm25"], &[], false),
+        );
+        assert!(paths(&Mcp::canonical_result(&reply)["search"], &f.id).is_empty());
+        session.finish();
+        (notice, reply["result"]["content"].as_array().unwrap().len())
+    };
+    let open = observe(false, &[]);
+    let sensitive = observe(true, &[]);
+    let excluded = observe(false, &names);
+    assert!(open.0.contains("raw/"));
+    assert_eq!(open.1, 2);
+    assert_eq!(sensitive, (String::new(), 1));
+    assert_eq!(excluded, (String::new(), 1));
 }
 
 /// Only examples admitted by the request can be named or trigger overflow.
