@@ -831,6 +831,12 @@ fn actual_corpus_m3_persists_and_publishes_all_sources_without_resident_body_or_
             &source_root,
             &query_inventory,
         );
+        query_job::run_frontmatter_byte_boundary(
+            &service,
+            &owner,
+            &session,
+            query_inventory.scan(),
+        );
         query_job::run_delivery_controls(
             &service,
             &owner,
@@ -839,6 +845,9 @@ fn actual_corpus_m3_persists_and_publishes_all_sources_without_resident_body_or_
             query_inventory.scan(),
         );
     }
+    drop(query_inventory);
+    drop(source_permit);
+    query_scratch.finish().unwrap();
     // A real same-inode edit followed by actual stat-first M1 discovery leaves no verified
     // new digest. The opaque producer FD version must reject it without a query-time rehash.
     {
@@ -852,7 +861,7 @@ fn actual_corpus_m3_persists_and_publishes_all_sources_without_resident_body_or_
     let stat_command=wire::decode_request(&serde_json::to_vec(&serde_json::json!({"wire_version":1,"request_id":"actual-stat-first-current","command":{"op":"refresh","library_id":service.library_id().as_str(),"mount_ids":[],"verification":"stat_first","embeddings":false,"budget":{"max_files":1000,"max_bytes":"67108864","max_millis":60000,"max_memory_bytes":"536870912"},"operation_id":"actual-stat-first-current"}})).unwrap()).unwrap().command;
     let stat_permit = service.native_scope(&session, &stat_command, None).unwrap();
     let mut stat_scratch = holding(4 * 1024 * 1024, 16 * 1024 * 1024);
-    let (stat_inventory, stat_report) = service
+    let (mut current_inventory, stat_report) = service
         .reconcile_inventory(
             &owner,
             stat_permit,
@@ -870,7 +879,7 @@ fn actual_corpus_m3_persists_and_publishes_all_sources_without_resident_body_or_
         )
         .unwrap();
     assert!(stat_report.complete);
-    let current = observed(&stat_inventory, &first_path);
+    let current = observed(&current_inventory, &first_path);
     assert_eq!(
         current.source_id(),
         original_id,
@@ -916,7 +925,7 @@ fn actual_corpus_m3_persists_and_publishes_all_sources_without_resident_body_or_
             &service,
             &owner,
             &session,
-            reopened["scan"].as_str().unwrap(),
+            current_inventory.scan(),
             model
                 .as_ref()
                 .expect("vectors mode keeps the contract model"),
@@ -926,25 +935,24 @@ fn actual_corpus_m3_persists_and_publishes_all_sources_without_resident_body_or_
             &owner,
             &session,
             &source_root,
-            reopened["scan"].as_str().unwrap(),
+            current_inventory.scan(),
             model
                 .as_ref()
                 .expect("vectors mode keeps the contract model"),
         );
     }
     if mode == "normal" {
-        query_job::run_canonical_metadata_controls(
+        current_inventory = query_job::run_canonical_metadata_controls(
             &service,
             &owner,
             &session,
             &source_root,
-            &query_inventory,
-            &stat_inventory,
+            &current_inventory,
         );
     }
     // Renaming even an equal-byte source changes its version. Wait until the earlier
     // stat-first metadata controls have used their still-current observation.
-    let missing = observed(&stat_inventory, &first_path);
+    let missing = observed(&current_inventory, &first_path);
     let missing_query = service
         .native_scope(&session, &query_command, None)
         .unwrap();
@@ -973,8 +981,6 @@ fn actual_corpus_m3_persists_and_publishes_all_sources_without_resident_body_or_
     assert_eq!(NativeSource::test_hash_read_calls(), before_missing_hash);
     drop(missing_query);
     drop(reader);
-    drop(stat_inventory);
-    stat_scratch.finish().unwrap();
     // Bind a still-current original immediately before the aggregate-header replacement.
     let header_query = service
         .native_scope(&session, &query_command, None)
@@ -992,7 +998,7 @@ fn actual_corpus_m3_persists_and_publishes_all_sources_without_resident_body_or_
         "raw/page-004.md"
     };
     let (witness_offset, _) = reader.test_source_partition(witness_path).unwrap();
-    let witness = observed(&query_inventory, witness_path);
+    let witness = observed(&current_inventory, witness_path);
     let (cached_source, _) = reader
         .current_source_at(&service, &header_query, witness, witness_offset)
         .unwrap()
@@ -1050,10 +1056,9 @@ fn actual_corpus_m3_persists_and_publishes_all_sources_without_resident_body_or_
         "current Query source must retain aggregate metadata dependency checks"
     );
     drop(cached_source);
-    drop(query_inventory);
-    drop(source_permit);
+    drop(current_inventory);
+    stat_scratch.finish().unwrap();
     drop(first_path);
-    query_scratch.finish().unwrap();
     drop(replacement);
     drop(original);
     drop(equal);
