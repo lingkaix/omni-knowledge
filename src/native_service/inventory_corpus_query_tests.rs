@@ -1464,20 +1464,93 @@ pub(super) fn run_semantic_tag_exclusion(
     drop(query);
     scratch.finish().unwrap();
 }
+/// Check the byte refusal on the same selection that supplied the first frontmatter cost.
+pub(super) fn run_frontmatter_byte_boundary(
+    service: &NativeLibraryService,
+    owner: &Owner,
+    session: &Session,
+    scan: &str,
+) {
+    let bytes_before_frontmatter = NativeMetadataRun::test_bytes_before_frontmatter();
+    assert!(NativeMetadataRun::test_frontmatter_entries() >= 1);
+    let frontmatter_entries = NativeMetadataRun::test_frontmatter_entries();
+    let frontmatter_read = NativeMetadataRun::test_frontmatter_max_read();
+    let frontmatter_io = NativeMetadataRun::test_frontmatter_io_bytes();
+    let live = open_live(
+        service,
+        owner,
+        session,
+        scan,
+        LiveQueryOptions {
+            keywords: &[],
+            methods: &["files", "tags"],
+            required_tags: &[],
+            case_sensitive: false,
+            limit: 10,
+            max_files: 1000,
+            max_bytes: bytes_before_frontmatter + 1,
+            max_millis: 120000,
+            bm25: false,
+            job: "canonical-frontmatter-byte-boundary",
+        },
+    );
+    let mut run = live.query.start_metadata(live.claim.clone(), 0).unwrap();
+    loop {
+        let step = run.step(service);
+        if step.is_failed() {
+            break;
+        }
+        assert!(
+            !step.is_complete(),
+            "frontmatter byte ceiling completed before the reader refused"
+        );
+    }
+    assert!(
+        run.budget_exhausted(),
+        "frontmatter byte boundary: {:?}",
+        run.failure()
+    );
+    assert!(NativeMetadataRun::test_frontmatter_entries() > frontmatter_entries);
+    assert_eq!(
+        NativeMetadataRun::test_frontmatter_io_bytes(),
+        frontmatter_io,
+        "refused frontmatter attempt performed IO"
+    );
+    assert_eq!(
+        NativeMetadataRun::test_frontmatter_last_read(),
+        0,
+        "refused frontmatter admission performed IO"
+    );
+    assert!(
+        NativeMetadataRun::test_frontmatter_max_read().saturating_sub(frontmatter_read) < 65536,
+        "refused frontmatter read jumped by {}",
+        NativeMetadataRun::test_frontmatter_max_read().saturating_sub(frontmatter_read)
+    );
+    assert!(
+        run.bytes_admitted() < bytes_before_frontmatter + 65536,
+        "refused frontmatter call admitted {}",
+        run.bytes_admitted()
+    );
+    let (query, claim) = run
+        .finish()
+        .unwrap_or_else(|_| panic!("frontmatter byte boundary finish retained a scope"));
+    drop((query, claim));
+    live.finish();
+}
+/// Exercise metadata against the stat selection and return the selection after the title edit.
 pub(super) fn run_canonical_metadata_controls(
     service: &NativeLibraryService,
     owner: &Owner,
     session: &Session,
     source_root: &std::path::Path,
-    query_inventory: &NativeInventory,
     stat_inventory: &NativeInventory,
-) {
+) -> NativeInventory {
     let _cleanup = MetadataFixtureCleanup(source_root);
-    let scan = query_inventory.scan();
-    let llm_wiki_id = observed(query_inventory, "pages/sources/llm-wiki.md")
+    let scan = stat_inventory.scan();
+    let llm_wiki_id = observed(stat_inventory, "pages/sources/llm-wiki.md")
         .source_id()
         .to_owned();
-    let page_001_id = observed(query_inventory, "raw/page-001.md")
+    let page_001_id = observed(stat_inventory, "raw/page-001.md")
         .source_id()
         .to_owned();
     let sources = source_root.join("sources");
@@ -1547,73 +1620,8 @@ pub(super) fn run_canonical_metadata_controls(
     assert_eq!(hit.digest_state, wire::DigestState::Verified);
     assert_eq!(hit.availability, wire::Availability::Available);
     assert!(!hit.tags.iter().any(|tag| tag == "hidden-sidecar-tag"));
-    let bytes_before_frontmatter = NativeMetadataRun::test_bytes_before_frontmatter();
     let objects_before_pointer = NativeMetadataRun::test_objects_before_pointer();
-    assert!(NativeMetadataRun::test_frontmatter_entries() >= 1);
     assert!(NativeMetadataRun::test_pointer_entries() >= 1);
-    let frontmatter_entries = NativeMetadataRun::test_frontmatter_entries();
-    let frontmatter_read = NativeMetadataRun::test_frontmatter_max_read();
-    let frontmatter_io = NativeMetadataRun::test_frontmatter_io_bytes();
-    let live = open_live(
-        service,
-        owner,
-        session,
-        scan,
-        LiveQueryOptions {
-            keywords: &[],
-            methods: &["files", "tags"],
-            required_tags: &[],
-            case_sensitive: false,
-            limit: 10,
-            max_files: 1000,
-            max_bytes: bytes_before_frontmatter + 1,
-            max_millis: 120000,
-            bm25: false,
-            job: "canonical-frontmatter-byte-boundary",
-        },
-    );
-    let mut run = live.query.start_metadata(live.claim.clone(), 0).unwrap();
-    loop {
-        let step = run.step(service);
-        if step.is_failed() {
-            break;
-        }
-        assert!(
-            !step.is_complete(),
-            "frontmatter byte ceiling completed before the reader refused"
-        );
-    }
-    assert!(
-        run.budget_exhausted(),
-        "frontmatter byte boundary: {:?}",
-        run.failure()
-    );
-    assert!(NativeMetadataRun::test_frontmatter_entries() > frontmatter_entries);
-    assert_eq!(
-        NativeMetadataRun::test_frontmatter_io_bytes(),
-        frontmatter_io,
-        "refused frontmatter attempt performed IO"
-    );
-    assert_eq!(
-        NativeMetadataRun::test_frontmatter_last_read(),
-        0,
-        "refused frontmatter admission performed IO"
-    );
-    assert!(
-        NativeMetadataRun::test_frontmatter_max_read().saturating_sub(frontmatter_read) < 65536,
-        "refused frontmatter read jumped by {}",
-        NativeMetadataRun::test_frontmatter_max_read().saturating_sub(frontmatter_read)
-    );
-    assert!(
-        run.bytes_admitted() < bytes_before_frontmatter + 65536,
-        "refused frontmatter call admitted {}",
-        run.bytes_admitted()
-    );
-    let (query, claim) = run
-        .finish()
-        .unwrap_or_else(|_| panic!("frontmatter byte boundary finish retained a scope"));
-    drop((query, claim));
-    live.finish();
     let pointer_entries = NativeMetadataRun::test_pointer_entries();
     let pointer_read = NativeMetadataRun::test_pointer_read_bytes();
     let live = open_live(
@@ -1871,7 +1879,7 @@ pub(super) fn run_canonical_metadata_controls(
         service,
         owner,
         session,
-        stat_inventory.scan(),
+        scan,
         LiveQueryOptions {
             keywords: &[],
             methods: &["files", "tags"],
@@ -1908,7 +1916,7 @@ pub(super) fn run_canonical_metadata_controls(
     let bound_description = "First\n  indented\nFirst";
     let bound_path = source_root.join("raw/page-002.md");
     let original_page = fs::read(&bound_path).unwrap();
-    let bound_id = observed(query_inventory, "raw/page-002.md")
+    let bound_id = observed(stat_inventory, "raw/page-002.md")
         .source_id()
         .to_owned();
     let live = open_live(
@@ -2083,13 +2091,11 @@ pub(super) fn run_canonical_metadata_controls(
     assert!(NativeMetadataRun::test_frontmatter_entries() >= 1);
     assert_eq!(NativeMetadataRun::test_frontmatter_max_read(), 65536);
     assert_eq!(NativeMetadataRun::test_frontmatter_max_admitted(), 65536);
-    drop(refreshed);
-    fs::write(&bound_path, original_page).unwrap();
     let live = open_live(
         service,
         owner,
         session,
-        scan,
+        edited_scan,
         LiveQueryOptions {
             keywords: &[],
             methods: &["files", "tags"],
@@ -2111,6 +2117,8 @@ pub(super) fn run_canonical_metadata_controls(
         .unwrap_or_else(|_| panic!("deadline metadata finish retained a scope"));
     drop((query, claim));
     live.finish();
+    fs::write(&bound_path, original_page).unwrap();
+    refreshed
 }
 /// Prove that an evicted source releases its replay page while the next candidate remains pinned.
 pub(super) fn run_metadata_reclamation_controls(
