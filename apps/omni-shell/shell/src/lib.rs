@@ -415,8 +415,8 @@ fn respond(root: &Path, request: &str) -> Option<Value> {
     let result =
         ui_settings::answer(&library, request).or_else(|| ui_bridge::answer(&library, request))?;
     let mut reply: Value = serde_json::from_str(&result).ok()?;
-    if reply["op"] == "read" {
-        // DESIGN §9.6 requires byte-preserving attribution before native Save can be enabled.
+    if reply["op"] == "read" && !editor() {
+        // Only the editor may advertise the writer's verified current selection.
         reply["editable"] = json!(false);
     }
     Some(reply)

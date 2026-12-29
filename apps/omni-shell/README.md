@@ -43,8 +43,8 @@ The downloaded reader has no Edit or Import control.
 A separate editor build uses a native file picker to copy one bounded file into `raw/` through the existing import owner.
 A collision leaves the existing original intact. A successful copy opens the actual parent. Indexing is separate.
 
-The native host must advertise a complete eligible page and a byte-preserving writer before the editor can offer Edit.
-The shell keeps native Edit disabled pending that writer integration under [the Save contract](../../DESIGN.md#96-edit-and-conflict-omni).
+The editor offers **Edit** only on a complete eligible current page when the native writer recognizes the selected owner, library and path.
+The [Save contract](../../DESIGN.md#96-edit-and-conflict-omni) requires preservation of every unrelated byte.
 The editor stages the exact draft and accepted base. Only the native Save control or its menu shortcut can authorize publication.
 The same selected bridge library binds and consumes that command once. Incoming page messages cannot approve a write.
 A conflict retains the draft. Compare the winning revision before reconciling.
