@@ -27,7 +27,7 @@ Change methods and task decomposition within accepted intent. Changes to intent,
 
 When progress stops, inspect the premise before repeating the method. Obtain a fresh independent view when context loss, repeated failure, or a changed direction makes the current reasoning unreliable.
 
-For material long-running work, obtain a fresh independent direction check after a reframe, long pause and resume, or primary replacement before renewed material investment. When the primary has compacted since its last independent direction check, obtain one before a direction-bearing commitment. Such commitments include changed scope or accepted design, substantial investment in a new route, strict external effects, or materially changed closure. An ordinary commit within an examined route is not itself a trigger. A meaningful evidence or stage trigger may be selected for the next independent direction check; once selected, reaching it requires that check before dependent work continues, even when the primary sees no drift. Do not add timers or activity quotas. Self-rereading does not establish independent recovery.
+For material long-running work, obtain a fresh independent direction check before renewed investment after a reframe, a long pause or a primary change. After context compaction since the last check, repeat it before changing scope, design or closure, substantially investing in a new route or making strict external effects. An ordinary commit on the reviewed route is not a trigger. Honor any agreed evidence or stage trigger before dependent work continues, even without apparent drift. Do not use timers, quotas or self-review as substitutes.
 
 If a useful probe or independent intervention leaves no credible route, ask the engineer. State the unresolved choice, evidence, alternatives, and a recommendation when supported. Pause only dependent work.
 
@@ -44,9 +44,9 @@ Plan by responsibility, not by file. Identify the owner, all callers and the ret
 
 The primary owns integration and progress. Assign different people or agents to build, author tests and review. Follow the [role contracts](roles/README.md).
 
-Dispatch along module or document ownership boundaries. State the task, source intent, accepted owners, exact inputs, writable paths, prohibited effects, completion evidence, and return format. Assign one writer per path. Stop the old writer before transferring ownership.
+Serialize changes to a shared fact and work that depends on its new meaning, even across files. Only independent work on settled contracts can run in parallel. Dispatch by owner with intent, inputs, paths, prohibited effects, evidence and return format. Stop the previous writer before transferring a path.
 
-Name interfaces that cross owners. The test author derives checks from the public contracts on both sides. The reviewer reports all blockers together, with the obligation, scenario and consequence. Review the corrected parts and affected interfaces again. A second rejection on one premise requires a fresh independent derivation before further repair.
+Check both owners at each interface. Report all blockers together with obligation, scenario and consequence. Recheck only changed parts and affected interfaces. After a second rejection of one premise, stop repairs. A fresh agent from another model family challenges the premise using only the contract and failure facts, then runs the cheapest decisive check.
 
 Use a model capable of the assigned judgment. A reviewer must be at least as capable as the producer. Use runtime restrictions where available; a prompt restriction alone is not containment. Keep model identifiers and machine-specific settings outside general engineering rules.
 

@@ -8,9 +8,9 @@ For a feature or bug fix, normally write the lowest sufficient regression before
 
 If the failure, environment, or expected result is unknown, run a probe first. For a behavior change without a regression, record why another direct proof is stronger. A setup, permission, or collection failure proves no product defect.
 
-Choose the lowest sufficient public proof boundary under [test strategy](specs/test-strategy.md#choose-a-proof-boundary). A content check does not become product-runtime evidence merely because it passed.
+Choose the [lowest sufficient public proof boundary](specs/test-strategy.md#choose-a-proof-boundary). Content checks do not prove runtime behavior.
 
-For untested behavior that must remain stable, add a characterization test before refactoring. For a documentation-only change, inspect meaning, references, and consistency. A content check does not need a product runtime test.
+Characterize untested behavior that must stay stable before refactoring. Add the test first except in [cleanup](change-execution.md#replace-or-retire-a-path): observe first, then follow deletion order for new tests. Check content-only edits for meaning, links and consistency, not runtime behavior.
 
 ## Choose The Lowest Sufficient Observation
 

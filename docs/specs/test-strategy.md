@@ -42,11 +42,11 @@ The independent test author decides each case before changing setup or assertion
 
 A test-caused failure is cleanup, not permission to copy more private setup. Follow [deletion order](../change-execution.md#replace-or-retire-a-path), including its sole-witness exception. Report cases deleted, rewritten and ported. Do not require paired runs to retire internal coupling or add a replacement where no public obligation remains.
 
-For intended behavior changes, observe a specification-derived failure before implementation and success for the same reason afterward. Before refactoring uncovered behavior, characterize the public result and report conflicts with accepted intent separately. Never freeze a conflict as a new requirement or weaken a check to obtain a pass.
+For a behavior change, observe the specification-derived failure before implementation and success afterward. Observe uncovered public behavior before refactoring. For cleanup, apply deletion order to any new test. Report conflicts separately; never adopt them as requirements or weaken a check for a pass.
 
 ## Reach State Through Shared Builders
 
-Outside an owner's own tests, reach state through owner operations or shared test-support builders over those operations. Do not write another owner's raw storage, use private setters, or fabricate durable records and receipts. When an owner changes setup, change the shared builder once instead of hand-writing setup in every file. A valid state no owner can produce is a missing operation or an impossible state; report it. Deliberate corruption or interruption after valid setup remains allowed when it proves a required refusal or recovery.
+In every test, including an owner's own tests, reach valid state through owner operations or shared builders over them. Do not plant raw storage, call private setters or fabricate receipts. Change shared setup once. Report a state no owner can produce. Deliberate damage or interruption after valid setup can prove required refusal or recovery.
 
 Use disposable roots, fake secret markers, dynamic ports, deterministic inputs, and state-based waits. Do not depend on user libraries, persistent application data, existing profiles, or real credentials in the ordinary suite. Close files and stores, remove owned temporary directories, and settle child processes on success and failure. A killed process may require separately authorized temporary-storage reclamation. Real models, subscriptions, external networks, and quota-consuming tests remain explicit opt-ins. Once selected, a test fails when a prerequisite is missing; a runtime error is not permission to skip.
 
