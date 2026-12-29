@@ -242,7 +242,6 @@ fn canonical_inventory_asset_rename_and_actual_refresh_embedding_use_the_held_de
     let metadata_asset = metadata_source.source_id().to_owned();
     drop(metadata_source);
     drop(metadata_inventory);
-    drop(metadata_result);
     scratch.finish().unwrap();
     assert_eq!(server.accepted.load(Ordering::SeqCst), 0);
     // Reusing the SAME admitted Refresh frame must neither recursively reenter nor form a pin cycle.
