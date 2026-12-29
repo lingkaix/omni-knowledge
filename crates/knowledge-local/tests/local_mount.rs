@@ -558,7 +558,6 @@ fn non_utf8_name_stops_the_listing() {
 #[test]
 fn socket_is_unsupported() {
     let fixture = Fixture::new();
-    let _listener = UnixListener::bind(fixture.path().join("sock")).unwrap();
     let mount = bind(
         fixture.path(),
         Caller::new(grant(LIBRARY, Some(MOUNT), 1, &[])),
