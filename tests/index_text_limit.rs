@@ -12,6 +12,11 @@ const MIB: u64 = 1024 * 1024;
 
 /// Runs the real CLI with an isolated generated directory and returns structured output.
 fn cli(directory: &Path, args: &[&str]) -> Value {
+    cli_output(directory, args).0
+}
+
+/// Keep the diagnostic separate from the machine-readable answer.
+fn cli_output(directory: &Path, args: &[&str]) -> (Value, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_omni"))
         .args(["--json", "--root"])
         .arg(directory.join("library"))
@@ -24,7 +29,10 @@ fn cli(directory: &Path, args: &[&str]) -> Value {
         "{args:?}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    serde_json::from_slice(&output.stdout).unwrap()
+    (
+        serde_json::from_slice(&output.stdout).unwrap(),
+        String::from_utf8(output.stderr).unwrap(),
+    )
 }
 
 /// Reads both legacy MCP metadata tools from the CLI fixture's published index.
@@ -65,9 +73,9 @@ fn mcp_metadata(directory: &Path) -> Vec<Value> {
         .collect()
 }
 
-/// Returns whether native search found the exact path, including for metadata-only searches.
-fn finds(directory: &Path, mode: &str, query: &str, path: &str) -> bool {
-    let answer = cli(
+/// Check the exact omitted extent independently of whether the path was a hit.
+fn finds(directory: &Path, mode: &str, query: &str, path: &str, omitted: usize) -> bool {
+    let (answer, notice) = cli_output(
         directory,
         &[
             "search",
@@ -80,6 +88,17 @@ fn finds(directory: &Path, mode: &str, query: &str, path: &str) -> bool {
         ],
     );
     assert_eq!(answer["applied"]["budget"]["max_bytes"], "2147483648");
+    if omitted == 0 {
+        assert!(!notice.contains(path), "{notice}");
+    } else {
+        assert_eq!(notice.matches(path).count(), 1, "{notice}");
+        assert!(
+            notice
+                .split(|c: char| !c.is_ascii_digit())
+                .any(|s| s.parse::<usize>() == Ok(omitted)),
+            "{notice}"
+        );
+    }
     answer["groups"][0]["files"]
         .as_array()
         .unwrap()
@@ -121,11 +140,13 @@ fn capped_text_remains_listed_and_searchable_by_path() {
     let status = cli(directory.path(), &["status"]);
     assert_eq!(status["files"], index[0]["report"]["files"]);
     assert_eq!(mcp_metadata(directory.path()), [listed, status]);
+    let omitted = original.len() - prefix.len();
+    let search = |mode, query, gap| finds(directory.path(), mode, query, relative, gap);
     for mode in ["bm25", "grep"] {
-        assert!(finds(directory.path(), mode, "prefixcapprobe", relative));
-        assert!(!finds(directory.path(), mode, "tailcapprobe", relative));
+        assert!(search(mode, "prefixcapprobe", omitted));
+        assert!(!search(mode, "tailcapprobe", omitted));
     }
-    assert!(finds(directory.path(), "files", "dumpcapprobe", relative));
+    assert!(search("files", "dumpcapprobe", 0));
 
     let marker = root.join(CONFIG_FILE);
     let mut config: Value = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
@@ -133,7 +154,7 @@ fn capped_text_remains_listed_and_searchable_by_path() {
     fs::write(marker, serde_json::to_vec(&config).unwrap()).unwrap();
     // The explicit writer must rebuild even when all original file versions are unchanged.
     cli(directory.path(), &["index"]);
-    assert!(finds(directory.path(), "bm25", "tailcapprobe", relative));
+    assert!(search("bm25", "tailcapprobe", 0));
     assert_eq!(fs::read_to_string(root.join(relative)).unwrap(), original);
 }
 
