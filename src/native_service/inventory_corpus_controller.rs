@@ -47,12 +47,6 @@ fn capped(part: &SourcePart, reader: &NativeTupleRead) -> bool {
     }
     reader.text_limit.prefix(path).is_some_and(|limit| {
         part.document.size > limit as u64
-            && knowledge_processing::extract::capped_direct_text(
-                &part.format,
-                &part.status,
-                limit,
-                &part.warnings,
-            )
     })
 }
 

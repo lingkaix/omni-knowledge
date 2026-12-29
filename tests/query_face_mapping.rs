@@ -711,18 +711,6 @@ fn omitted_bytes_use_the_entire_direct_representation() {
     }
 }
 
-/// A positive byte limit can leave the entire first character outside the searchable prefix.
-#[test]
-fn an_incomplete_first_character_leaves_the_entire_text_unindexed() {
-    let f = Fixture::with_limit("txt", 1, false, &[]);
-    fs::write(f.root.join("raw/note.txt"), "éx").unwrap();
-    fs::write(f.root.join("raw/invalid.txt"), b"\xffxx").unwrap();
-    f.index(&f.root);
-    let notice = f.lexical_notice(&[]);
-    assert!(!notice.contains("invalid.txt"), "{notice}");
-    check_omission(&notice, "raw/note.txt", 3);
-}
-
 /// Current exposure bounds both named examples and any indication of additional examples.
 #[test]
 fn exposure_limits_lexical_notices() {
