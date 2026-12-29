@@ -435,6 +435,9 @@ CLI cancellation uses the same operation/job IDs; diagnostics go to bounded stde
 MCP uses the JSON-RPC lifecycle and `tools/list` and `tools/call`.
 Frozen service tool names equal permitted `Command.op` values, and their arguments are the command fields excluding `op`.
 Tool results carry the `Response` as structured content and equivalent JSON text, with `isError` true only for `result.type: "error"`.
+For an [unindexed text notice](search.md#unindexed-text-notice), CLI search writes the notice to stderr without changing stdout, including in canonical and legacy JSON modes.
+Direct stdio MCP `query` and legacy `search` append the notice as a second text item in `content`.
+The first text item, `structuredContent` when present, and `isError` stay unchanged.
 MCP protocol errors concern framing/lifecycle; domain failures use `ServiceError` rather than fabricated successful empty content.
 MCP negotiates protocol revision `2025-11-25`; unsupported revisions and transport semantics are refused explicitly.
 Legacy `serve-mcp` can remain an alias for selected-root stdio, but cannot preserve root override, self-confirmation, or unrestricted write behavior.
