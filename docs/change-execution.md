@@ -23,7 +23,7 @@ A record is evidence. It cannot supply missing design authority. On resume, reco
 
 Before a costly, delegated, repeated, or effectful action, state what artifact, belief, or decision should change. Name the observation that would defeat the route. Afterward, record what happened.
 
-Methods, test order, and task decomposition may change within accepted intent. Changes to intent, architecture, governing trade-offs, strict risk, or reserved gates need the engineer.
+Change methods and task decomposition within accepted intent. Changes to intent, architecture, governing trade-offs, strict risk or reserved gates need the engineer.
 
 When progress stops, inspect the premise before repeating the method. Obtain a fresh independent view when context loss, repeated failure, or a changed direction makes the current reasoning unreliable.
 
@@ -31,13 +31,22 @@ For material long-running work, obtain a fresh independent direction check after
 
 If a useful probe or independent intervention leaves no credible route, ask the engineer. State the unresolved choice, evidence, alternatives, and a recommendation when supported. Pause only dependent work.
 
+## Replace Or Retire A Path
+
+Plan by responsibility, not by file. Identify the owner, all callers and the retired code, tests, setup patterns and documentation. Use one mechanism and one responsible module for each kind of work.
+
+1. Apply [test value and disposition](specs/test-strategy.md#test-authority-and-lifecycle) first. Record each deletion, the contract it served and the remaining witness or the reason for retirement in a ledger. Only the sole witness of a safety, permission, recovery or deletion guarantee needs its new public contract test before deletion.
+2. Make the first cleanup commit deletion only, including retired production and test paths. Never keep both paths for migration later.
+3. Observe compile failures and failing tests. Build only what a current contract or a failure against it requires. Change the owner and every caller together. Refactor after the checks pass.
+4. Add one repository check for the retired files or unique symbols. Do not invent a pattern for setup without a unique identifier.
+
 ## Delegate By Responsibility
 
-The primary agent owns integration and progress. Use the [role contracts](roles/README.md) when a separate context adds capacity or needed independence. Roles are capabilities, not a required sequence.
+The primary owns integration and progress. Assign different people or agents to build, author tests and review. Follow the [role contracts](roles/README.md).
 
 Dispatch along module or document ownership boundaries. State the task, source intent, accepted owners, exact inputs, writable paths, prohibited effects, completion evidence, and return format. Assign one writer per path. Stop the old writer before transferring ownership.
 
-Name interfaces that cross owners. For representation changes, derive checks from both sides of the boundary and assign an independent test author who reads both owners. As a stronger local addition, important implementation work needs an independent test author working from the specification and public interface, not the candidate implementation. [Testing lifecycle](specs/test-strategy.md#test-authority-and-lifecycle) governs failure triage, setup-only migration, test defects, and retirement. Builders may migrate setup mechanically without per-case oracle requests only when all stated scenario and assertion semantics remain unchanged.
+Name interfaces that cross owners. The test author derives checks from the public contracts on both sides. The reviewer reports all blockers together, with the obligation, scenario and consequence. Review the corrected parts and affected interfaces again. A second rejection on one premise requires a fresh independent derivation before further repair.
 
 Use a model capable of the assigned judgment. A reviewer must be at least as capable as the producer. Use runtime restrictions where available; a prompt restriction alone is not containment. Keep model identifiers and machine-specific settings outside general engineering rules.
 
@@ -45,7 +54,7 @@ Never prescribe a passing verdict, conceal objections, or replace a disagreeing 
 
 ## Land And Check The Final Head
 
-Keep each landing coherent and small enough for focused proof. As a local addition, run changed tests and directly related tests at each code landing, then run the complete suite in accounted batches where needed. The accounting invariants in [test strategy](specs/test-strategy.md#keep-coverage-and-cost-honest) derive from the source's release-gate rules; this generic worker cadence and application to local batches are local additions, not ports of that cadence. For documentation-only work, inspect meaning, retained criteria, and local references; run the applicable documentation and format checks. Do not require product runtime evidence for a content-only change or claim that content checks prove product behavior.
+Land one coherent change with its changed and directly related tests. Run the complete suite in [accounted batches](specs/test-strategy.md#keep-coverage-and-cost-honest) where needed. For content-only work, check meaning, retained criteria, local references and format. Do not require or claim runtime proof from a documentation check.
 
 Recompute the gate from the actual final diff after integration and rebase. As a local addition, before pushing, gate the final HEAD, including the repository-wide check required by the changed surface. Record the reviewed base after integration and run `git diff --check <reviewed-base>..HEAD` over that committed range. Check staged changes with `git diff --cached --check` and unstaged changes with `git diff --check` separately; neither substitutes for the committed-range check. Any subsequent content change, conflict resolution, or rebase invalidates the affected evidence and requires that gate again. Retain exact HEAD identity, commands, outcomes, exclusions, and blocked checks. [Toolchain](toolchain.md) lists Cargo and documentation commands; no earlier head's green result substitutes for this gate.
 
@@ -55,13 +64,15 @@ Local additions: prefer fast, forward landings after sufficient evidence, not re
 
 Put current rules in their owners. Put durable decisions and reasons in `docs/decisions/` when there is a real decision to preserve. Do not create empty document collections in advance.
 
-For an unresolved finding, record its impact, evidence, owner, next action, and current status. A deferred finding needs a receiver and an activation condition. A closed finding needs closure evidence.
+Record each finding's impact, evidence, owner, next action and status. Deferred work needs a receiver and activation condition. Closure requires evidence.
+
+At each release, clear known technical debt and retire integrated branches and worktrees with authorization. Verify integration, uncommitted work and other writers first. Report unresolved debt, active work or missing cleanup authority before release; never discard unrelated work.
 
 Keep raw output and experiments under untracked `temp/`. Before a pause or closeout, move useful conclusions into the appropriate owner or change record. Remove credentials and private data first. Untracked does not mean safe to delete without authority.
 
 ## Close With Evidence
 
-Recompute verification from the final diff. Report changed behavior or documents, exact commands and results, review findings, external effects, cleanup, and remaining uncertainty. Report changed test and production lines, files and owners touched, and any concepts, registries, or parallel copies added. Use raw numbers as explanatory signals, never targets or line limits. For maintenance, register the simplification hypothesis and compare old and new behavior with the same observation before accepting removal. Keep behavior-preserving maintenance separate from behavior changes.
+Report the final diff's behavior or documentation changes, owners, files, test and production line counts, new concepts, exact checks and results, findings, effects, cleanup and uncertainty. Explain numbers rather than treating them as targets. Separate maintenance from behavior changes and state the simplification and surviving obligations.
 
 Inspect actual files or named execution output before acceptance. A producer can repair its work but cannot provide independent acceptance of its own governing document or consequential result. Use a separate reviewer for that judgment.
 
@@ -69,8 +80,6 @@ Keep records accurate: planned, active, blocked, and complete describe actual wo
 
 ## Risk-Based Review
 
-The engineer direction of 2026-11-05 01:05 adopts process-review rules R1, R4, and R5 for this repository and overrides the broader ordinary-review chain above where they conflict.
-
-Independent review remains required for durability, including no-clobber apply, recovery, and Git transactions; for the hostile ZIP parser; for MCP or HTTP authority and exposure; and for the admission or reservation seam. Ordinary implementation, test correction, and documentation use builder tests, the maintained gate, and a forward landing. A separate test-author agent, an OLD/NEW frozen carrier, and another review round are not required for that ordinary work. A newly unexplained relevant failure still blocks its slice.
+Scale review depth, not independence, to consequence. Inspect durability, no-clobber apply, recovery, Git transactions, hostile ZIP parsing, MCP or HTTP authority and exposure, admission and reservations directly when affected. A newly unexplained relevant failure blocks its slice.
 
 A coordinator is required only for an ownership conflict or abandoned claim, a change outside agreed scope or to a shared contract, extra hosted budget or another scarce shared resource, or an unresolved relevant failure that needs an exception. Routine promotion and permission relays are not required. Ordinary reports stay within six lines. The coordinator cannot waive a security, durability, or retained-format guarantee.

@@ -36,9 +36,11 @@ Apply [engineering principles](docs/engineering-principles.md). Use [change exec
 
 Before asking for a factual answer, run the cheapest safe probe that could change the decision. Stop repeating a method when evidence defeats its premise.
 
-Use the lowest sufficient regression through the module's public interface. [Test strategy](docs/specs/test-strategy.md) owns test authority, independent test authorship, fixture setup, failure triage, and test retirement. Tests project accepted owners; they do not authorize production changes. An independent test author decides a disputed test's disposition under the lifecycle's separate rules for behavior-preserving replacement, intended behavior changes, and internal-mechanism retirement. [Verification](docs/verification.md) owns oracle quality, harness admission, evidence limits, and justified exceptions. Never weaken, delete, skip, or bypass a contract-derived failing check to obtain a pass.
+Use [test strategy](docs/specs/test-strategy.md) to keep only tests that guard current contracts. Separate the builder, test author and reviewer. Never weaken or bypass a contract-derived failure to obtain a pass. Apply [verification](docs/verification.md) for oracle quality, harness admission, evidence limits and exceptions.
 
-Inspect the actual diff and affected callers after implementation. Check correctness, simplicity, cohesion, duplication, ownership, and direct evidence. Use independent judgment when consequence, uncertainty, or producer bias makes self-review insufficient. Before pushing, follow the [final-head gate](docs/change-execution.md#land-and-check-the-final-head), including the applicable repository-wide check.
+Use one mechanism and one owner module per responsibility. For replacement or cleanup, [delete first](docs/change-execution.md#replace-or-retire-a-path), record the ledger and change all callers together. Clear branches, worktrees and known debt at each release under the same safety rules.
+
+Inspect the diff, callers and direct evidence for correctness, simplicity, cohesion and ownership. Before pushing, apply the [final-head gate](docs/change-execution.md#land-and-check-the-final-head), including the applicable repository-wide check.
 
 ## Communication And Documentation
 

@@ -6,7 +6,9 @@ This specification owns test boundaries, test authority and lifecycle, fixture h
 
 Tests project accepted owners and have no authority of their own. Derive expected values from the specification and public behavior, not the candidate implementation, constants, or helper output. Cite the owner clause for a production behavior change; a passing test is evidence, never the reason for that change. Return a check-contract conflict to its owner instead of bending production to an unsupported expectation.
 
-As a stronger local addition, for important implementation work, assign a test author independent of the builder. The author reads the specification and public surface rather than using the candidate as the oracle. For a representation crossing, the author reads the owner on each side. Fix expectations before the candidate exists when the intended behavior is known. If the failure, environment, or oracle is unknown, probe first and then write the lowest sufficient lasting regression.
+Test value comes first. Name the current obligation, a reachable failure and the observation that distinguishes failure from success. Do not preserve a retired mechanism, duplicate coverage or unreachable setup. Put a new case in the existing test file for that fact and name it by the behavior.
+
+The test author works independently of the builder and reviewer. Read both owners for a representation crossing. Establish the expectation before implementation. If the failure, environment or oracle is unknown, probe first.
 
 Normally give each invariant one primary regression at the lowest sufficient boundary. Add at most one higher-layer check for a distinct integration risk, not another copy of the same assertion. Inspect existing coverage before adding a check; extend or replace an existing primary regression when it proves the same invariant.
 
@@ -30,25 +32,17 @@ Exercise encoding, identity, ordering, chunk splitting, or durable handoff where
 
 ## Test Authority And Lifecycle
 
-Before migrating any failing test, classify its failure:
+The independent test author decides each case before changing setup or assertions. The builder must not change existing expectations, bounds or helper assertions, retire a test or generate an oracle from the implementation.
 
-| Class | Meaning | Action |
-| --- | --- | --- |
-| Setup-only | The route to the same valid scenario moved. | The builder may migrate setup mechanically and run focused checks. |
-| Test defect | The test pins a replaced internal mechanism or contradicts an accepted owner. | An independent test author decides its disposition. |
-| Product defect | The product violates accepted behavior. | Fix the product with its own lowest sufficient regression. |
+| Disposition | Decision and action |
+| --- | --- |
+| FINDING | The product violates a current contract. Keep the failure visible. Fix the product, not the expectation. |
+| KEEP | A required scenario needs different setup or a different boundary. Rewrite through public or owner interfaces. Preserve the preconditions, real subject, injected faults and deciding assertions for unchanged behavior. Show that the assertions execute. |
+| DELETE | The case protects a retired mechanism, conflicts with the accepted owner, cannot occur or duplicates a passing check at an equal or lower sufficient boundary. Record the reason and the surviving check or ended obligation. |
 
-Setup-only migration preserves the scenario, relevant preconditions, injected faults, real subject, public boundary, and every assertion's semantics. Helper assertions, expected values, bounds, and test-name meaning also stay unchanged. Show that the deciding assertions still run. This migration needs neither a per-case oracle request nor a separate test-author or review round. A change to expectations is not setup-only, even when a helper hides it.
+A test-caused failure is cleanup, not permission to copy more private setup. Follow [deletion order](../change-execution.md#replace-or-retire-a-path), including its sole-witness exception. Report cases deleted, rewritten and ported. Do not require paired runs to retire internal coupling or add a replacement where no public obligation remains.
 
-An independent test author may rewrite or retire a test when it pins a removed mechanism, contradicts an accepted owner, or duplicates an existing passing check at an equal or lower sufficient boundary that proves the same owner clause. Record each disposition with its owner clause and covering check, or the retired mechanism and accepted reason. The builder whose change fails a test cannot decide its retirement or change its existing assertions, expected values, or bounds. Never weaken, delete, skip, or bypass a contract-derived failure to obtain green. Never regenerate a replacement oracle from the candidate implementation.
-
-Local addition: when replacing a coupled test for still-required behavior during a behavior-preserving change, delete the old test only after an independently authored public-interface replacement passes on both OLD and NEW. Retain both code identities, exact commands, deciding assertions, results, and the disposition. This two-pass proof preserves required behavior without preserving internal coupling; it does not govern the distinct cases below.
-
-For an intended behavior change, use a specification-first regression that fails on OLD and passes on NEW for the intended reason, instead of requiring two passes. An accepted removal of behavior records the ended owner requirement and the independent disposition; do not claim unchanged-behavior proof for intentionally incompatible semantics.
-
-For pure internal-mechanism retirement, the independent author's disposition and coverage accounting are sufficient. Record the retired mechanism, accepted reason, and which passing checks cover any still-required owner clauses; state explicitly when no public requirement remains. Do not invent a public requirement or add a duplicate test merely to obtain two green runs. Existing untouched tests need no speculative whole-suite rewrite.
-
-Before refactoring uncovered behavior, characterize its current public behavior. Report a conflict with accepted intent separately; do not silently fix it or freeze it as the intended contract.
+For intended behavior changes, observe a specification-derived failure before implementation and success for the same reason afterward. Before refactoring uncovered behavior, characterize the public result and report conflicts with accepted intent separately. Never freeze a conflict as a new requirement or weaken a check to obtain a pass.
 
 ## Reach State Through Shared Builders
 
@@ -80,6 +74,4 @@ Authorization, credentials, containment, data loss, durable authority, and irrev
 
 A suite's value is fault detection, not test count or line coverage. Coverage thresholds do not justify meaningless tests around generated output or forwarding glue. Report changed test and production lines; explain a test-to-production ratio above three to one. This ratio is a review signal, not a target or gate. For documentation-only work, report both code counts as zero rather than inventing a ratio.
 
-Source-derived accounting invariants: partitions must be disjoint and their union must cover the intended inventory. Missing, uncollected, failed, or undeclared-skipped suites fail the gate. When coverage is partitioned, merge actual observations and apply the original whole-suite thresholds without weakening them. These invariants already exist in OpenKit's release-gate context; they are not missing upstream doctrine.
-
-Local addition: apply those invariants to local complete-suite batches, accounting for every selected case, its exact code identity, result, and declared opt-in exclusions. Do not call partial or mixed-commit evidence a complete passing gate. The generic changed-plus-related-test cadence at each landing and this extension to local batches are local additions. [Change execution](../change-execution.md) owns per-landing selection, final-head gates, and fix-forward handling.
+For complete suites, including local batches, use disjoint partitions that cover the inventory. Account for each case, code identity, result and declared opt-in exclusion. Missing, uncollected, failed or undeclared-skipped suites fail the gate. Merge actual observations under the original whole-suite thresholds. Partial or mixed-commit evidence is not a complete pass. [Change execution](../change-execution.md) owns landing checks and fix-forward handling.

@@ -8,7 +8,7 @@ This role judges the actual artifact for correctness, completeness, simplicity, 
 4. Ask what a caller must know: internal steps, flags, ordering, and compensation.
 5. Ask which required behavior would fail if each new mechanism were removed.
 6. For changed tests, inspect internal doubles, fabricated setup, unowned exact assertions, and changes to existing expectations by the production author.
-7. Check failure triage, independent retirement dispositions, and the required old/new evidence.
+7. Check triage, independent dispositions, deletion ledgers and contract coverage.
 8. Ask whether each production hunk would exist without the failing check and which owner requires it.
 9. For documentation, compare all retained criteria against the old text and the writer's mapping.
 10. Report raw observations, exact checks, and findings ordered by severity; do not score or sum quality signals.
