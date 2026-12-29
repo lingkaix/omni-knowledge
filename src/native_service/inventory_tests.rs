@@ -71,7 +71,6 @@ fn reconcile(service: &NativeLibraryService, owner: &Owner, permit: Permit) -> N
         .unwrap();
     assert!(result.complete);
     assert!(result.verified > 0);
-    drop(result);
     scratch.finish().unwrap(); // Actual synchronous report/scratch died; Holding::drop is not release.
     inventory
 }
