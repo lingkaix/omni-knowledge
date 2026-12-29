@@ -942,6 +942,7 @@ fn include_sources_distinguishes_complete_input_projection_and_access_failure() 
     expect(&small, &["pages/active.md"], &["raw/small.md"]);
     let small_legacy = f
         .command("history")
+        .env_remove("OMNI_NATIVE_TRACE")
         .args([
             "search",
             term,
@@ -952,10 +953,11 @@ fn include_sources_distinguishes_complete_input_projection_and_access_failure() 
         ])
         .output()
         .unwrap();
-    assert!(small_legacy.status.success());
+    let stderr = String::from_utf8(small_legacy.stderr).unwrap();
+    assert!(small_legacy.status.success(), "{stderr:?}");
     assert!(
-        String::from_utf8(small_legacy.stderr).unwrap().is_empty(),
-        "complete legacy scan should not emit incomplete notice"
+        stderr.is_empty(),
+        "unexpected stderr for a complete legacy scan: {stderr:?}"
     );
 
     // Input byte capacity (> 8 MiB read spend) keeps admitted work and marks budget_exhausted.

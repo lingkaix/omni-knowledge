@@ -558,6 +558,10 @@ fn non_utf8_name_stops_the_listing() {
 #[test]
 fn socket_is_unsupported() {
     let fixture = Fixture::new();
+    // A long TMPDIR can exceed the Unix socket address limit.
+    let directory = File::open(fixture.path()).unwrap();
+    let _listener =
+        UnixListener::bind(format!("/proc/self/fd/{}/sock", directory.as_raw_fd())).unwrap();
     let mount = bind(
         fixture.path(),
         Caller::new(grant(LIBRARY, Some(MOUNT), 1, &[])),
