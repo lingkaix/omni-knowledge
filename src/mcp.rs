@@ -738,3 +738,98 @@ fn canonical_command(request: &Value, name: &str) -> Result<omni_service::Reques
     )?)
     .map_err(Into::into)
 }
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+    use crate::native_service::governed_query::tests::seed_published_library;
+
+    /// Withdraw the real selected path on the first attempt, with or without progress.
+    struct Withdraw {
+        schema: Option<PathBuf>,
+        interrupt: bool,
+        bytes: Vec<u8>,
+    }
+
+    impl Write for Withdraw {
+        /// A first Interrupted accepts nothing. A short write exposes exactly one byte.
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            if let Some(schema) = self.schema.take() {
+                KnowledgeBase::init(&schema, "Nested owner").unwrap();
+                if self.interrupt {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                self.bytes.push(data[0]);
+                return Ok(1);
+            }
+            self.bytes.write(data)
+        }
+
+        /// The byte vector already contains every accepted byte.
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Direct reads can still report refusal before progress, never after a partial frame.
+    #[test]
+    fn interrupted_read_refuses_before_progress_and_stops_after_one_byte() {
+        const MODE: &str = "OMNI_TEST_NOTEBOOK_WRITE_PROGRESS";
+        let Ok(mode) = std::env::var(MODE) else {
+            for mode in ["interrupted", "one-byte"] {
+                use std::os::unix::fs::PermissionsExt;
+                let mut private = tempfile::Builder::new();
+                private.permissions(std::fs::Permissions::from_mode(0o700));
+                let dir = private.tempdir().unwrap();
+                let cache = private.tempdir_in(dir.path()).unwrap();
+                let history = private.tempdir_in(dir.path()).unwrap();
+                let result = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "mcp::delivery_tests::interrupted_read_refuses_before_progress_and_stops_after_one_byte",
+                        "--nocapture",
+                    ])
+                    .env(MODE, mode)
+                    .env("OMNI_CACHE_DIR", cache.path())
+                    .env("OMNI_HISTORY_ROOT", history.path())
+                    .env("TMPDIR", dir.path())
+                    .output()
+                    .unwrap();
+                assert!(result.status.success(), "{mode}: {result:?}");
+                assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+            }
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let history = PathBuf::from(std::env::var_os("OMNI_HISTORY_ROOT").unwrap());
+        let kb = seed_published_library(&dir.path().join("library"), &history);
+        let request = json!({"id":1,"params":{"arguments":{
+            "library_id":kb.config.library_id,"page_id":"active"
+        }}});
+        let mut output = Withdraw {
+            schema: Some(kb.root.join("schema")),
+            interrupt: mode == "interrupted",
+            bytes: Vec::new(),
+        };
+        let host = NativeQueryHost::open(vec![kb], true).unwrap();
+        let read = StdioTool::NotebookRead;
+        let mut positive = Vec::new();
+        write_stdio_tool(&mut positive, &host, read, &request, &json!(1)).unwrap();
+        let baseline: Value = serde_json::from_slice(&positive).unwrap();
+        assert_eq!(baseline["result"]["isError"], false);
+        assert!(baseline.to_string().contains("driftprobequartz"));
+        let result = write_stdio_tool(&mut output, &host, read, &request, &json!(1));
+        assert!(output.schema.is_none());
+        if output.interrupt {
+            result.unwrap();
+            let reply: Value = serde_json::from_slice(&output.bytes).unwrap();
+            let error = &reply["result"]["structuredContent"];
+            assert_eq!(reply["result"]["isError"], true);
+            assert_eq!(error["result"]["error"]["code"], "not_exposed");
+            assert!(!reply.to_string().contains("driftprobequartz"));
+        } else {
+            assert!(result.is_err());
+            assert_eq!(output.bytes, &positive[..1]);
+        }
+    }
+}

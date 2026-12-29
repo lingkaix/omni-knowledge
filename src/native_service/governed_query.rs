@@ -2315,7 +2315,7 @@ fn metadata_matches(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::process::Command;
 
@@ -2335,7 +2335,7 @@ mod tests {
     }
 
     /// Publish one active governed page through the real History and Storage apply path.
-    fn seed_published_library(
+    pub(crate) fn seed_published_library(
         root: &std::path::Path,
         history_root: &std::path::Path,
     ) -> KnowledgeBase {
