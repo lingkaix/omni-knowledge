@@ -42,8 +42,13 @@ const PROPOSED_PATH: &str = "pages/proposals/retained.md";
 /// Use a separate test process for each case because Core owns one account per process.
 /// Set the native cache and History roots on the child command without changing the test runner's environment.
 fn isolated(test: &str, exercise: impl FnOnce(Fixture)) {
+    isolated_at(test, "pages", exercise);
+}
+
+/// Run a publication case with the selected authored root under the same private process policy.
+fn isolated_at(test: &str, text_root: &'static str, exercise: impl FnOnce(Fixture)) {
     if let Some(root) = std::env::var_os(FIXTURE_ENV) {
-        exercise(Fixture::new(Path::new(&root)));
+        exercise(Fixture::new(Path::new(&root), text_root));
         return;
     }
     let directory = tempfile::tempdir().unwrap();
@@ -75,7 +80,7 @@ fn isolated(test: &str, exercise: impl FnOnce(Fixture)) {
 }
 
 /// Authorize fixture bootstrap and verification under this one synthetic library.
-struct SelectedFixture(String);
+struct SelectedFixture(String, &'static str);
 
 impl WritePolicy for SelectedFixture {
     /// Select the same library identity and text root as the actual bridge fixture.
@@ -83,7 +88,7 @@ impl WritePolicy for SelectedFixture {
         Ok(WriteContext {
             library_id: self.0.clone(),
             revision: 0,
-            text_root: "pages".into(),
+            text_root: self.1.into(),
             writable: true,
             raw_original_writes: false,
             outside_scope: Vec::new(),
@@ -96,6 +101,7 @@ struct Fixture {
     home: PathBuf,
     repo: PathBuf,
     library: String,
+    text_root: &'static str,
     account: &'static Account,
     owner: OwnerContext,
     base: Oid,
@@ -104,7 +110,7 @@ struct Fixture {
 
 impl Fixture {
     /// Publish the baseline through native Storage, including actual History and a saved journal proof.
-    fn new(root: &Path) -> Self {
+    fn new(root: &Path, text_root: &'static str) -> Self {
         let home = root.join("library");
         let kb = omni_knowledge::KnowledgeBase::init(&home, "UI publish fixture").unwrap();
         let library = kb.config.library_id.unwrap();
@@ -141,19 +147,24 @@ impl Fixture {
              source_refs: []\nx-fixture: unchanged extension\n---\n# Section\r\n\r\nOriginal café",
         );
         let base = with_claim(account, &library, "bridge-bootstrap", |scope| {
-            let history = History::init(&repo, &home, "pages", owner.clone(), scope.claim).unwrap();
+            let history = History::init(&repo, &home, text_root, owner.clone(), scope.claim).unwrap();
             fs::set_permissions(&repo, fs::Permissions::from_mode(0o700)).unwrap();
-            let store = open_store(&home, &library);
-            let files = [
-                (PAGE_PATH, base_text.as_str()),
-                (NESTED_PAGE_PATH, base_text.as_str()),
-            ];
-            let expected: Vec<_> = files
-                .into_iter()
-                .chain(NAVIGATION)
-                .map(|(path, _)| Expected {
-                    path: path.into(),
-                    version: store.observe(path, scope).unwrap(),
+            let store = open_store(&home, &library, text_root);
+            let mut changes: Vec<_> = [(PAGE_PATH, base_text.as_str()), (NESTED_PAGE_PATH, base_text.as_str())]
+                .into_iter().chain(NAVIGATION).map(|(path, text)| Change {
+                    path: path.replacen("pages", text_root, 1),
+                    text: Some(text.to_owned()),
+                }).collect();
+            if text_root == "wiki" {
+                let path = "omni-knowledge.json";
+                let mut marker: Value = serde_json::from_slice(&fs::read(home.join(path)).unwrap()).unwrap();
+                marker["text_root"] = json!(text_root);
+                changes.push(Change { path: path.into(), text: Some(marker.to_string()) });
+            }
+            let expected: Vec<_> = changes.iter()
+                .map(|change| Expected {
+                    path: change.path.clone(),
+                    version: store.observe(&change.path, scope).unwrap(),
                 })
                 .collect();
             let result = store
@@ -163,14 +174,7 @@ impl Fixture {
                         operation_id: "bridge-baseline".into(),
                         base: None,
                         destination: Destination::Accepted,
-                        changes: files
-                            .into_iter()
-                            .chain(NAVIGATION)
-                            .map(|(path, text)| Change {
-                                path: path.into(),
-                                text: Some(text.to_owned()),
-                            })
-                            .collect(),
+                        changes,
                     },
                     &expected,
                     scope,
@@ -184,6 +188,7 @@ impl Fixture {
             home,
             repo,
             library,
+            text_root,
             account,
             owner,
             base,
@@ -201,12 +206,12 @@ impl Fixture {
             let history = History::open(
                 &self.repo,
                 &self.home,
-                "pages",
+                self.text_root,
                 self.owner.clone(),
                 scope.claim,
             )
             .unwrap();
-            inspect(&history, &open_store(&self.home, &self.library), scope)
+            inspect(&history, &open_store(&self.home, &self.library, self.text_root), scope)
         })
     }
 
@@ -314,12 +319,12 @@ fn exclude_page(home: &Path, path: &str) {
 }
 
 /// Exercise public Storage with the same selected writer lane as the bridge.
-fn open_store(home: &Path, library: &str) -> Store<SelectedFixture> {
+fn open_store(home: &Path, library: &str, text_root: &'static str) -> Store<SelectedFixture> {
     Store::open(
         home,
         library,
         "history",
-        SelectedFixture(library.to_owned()),
+        SelectedFixture(library.to_owned(), text_root),
     )
     .unwrap()
 }
@@ -403,6 +408,31 @@ fn refuses(reply: &Value, code: &str) {
     assert_eq!(reply["code"], code, "unexpected save reply {reply}");
 }
 
+/// The declared wiki remains browsable and readable, but the pages-only writer cannot edit it.
+#[test]
+fn mapped_wiki_reads_the_accepted_page_without_edit() {
+    isolated_at("mapped_wiki_reads_the_accepted_page_without_edit", "wiki", |fixture| {
+        let bridge = fixture.bridge();
+        let path = "wiki/notebook/cited.md";
+        let root = answer(&bridge, &json!({"op":"browse", "path":""}));
+        assert_eq!(root["text_root"], "wiki");
+        assert!(root["entries"].as_array().unwrap().iter().any(|entry| entry["path"] == "wiki"));
+        let folder = answer(&bridge, &json!({"op":"browse", "path":"wiki/notebook"}));
+        assert_eq!(folder["entries"], json!([{"path":path,"kind":"governed"}]));
+        let page = answer(&bridge, &json!({"op":"read", "path":path}));
+        assert_eq!(page["label"], "accepted", "{page}");
+        assert_eq!(page["text_root"], "wiki");
+        assert_eq!(page["path"], path);
+        assert_eq!(page["page_id"], PAGE);
+        assert_eq!(page["library_id"], fixture.library);
+        assert_eq!(page["version"], fixture.base.as_str());
+        assert_eq!(page["text"], fixture.base_text);
+        assert_eq!(page["facts"]["eligible"], true);
+        assert_eq!(page["truncated"], false);
+        assert_eq!(page["editable"], false);
+    });
+}
+
 /// Only trusted native binding authorizes the exact library, logical page, base and full Markdown.
 #[test]
 fn save_requires_a_native_session_bound_to_the_exact_request() {
@@ -413,6 +443,8 @@ fn save_requires_a_native_session_bound_to_the_exact_request() {
             let draft = format!("{}!", fixture.base_text);
             let message = fixture.message(PAGE, &fixture.base, &draft);
             let before = fixture.journal();
+            let current = answer(&bridge, &json!({"op":"read", "path":PAGE_PATH}));
+            assert_eq!(current["editable"], true);
             // A capability probe cannot approve a save or change accepted state.
             use omni_knowledge::publication::CuratorSave;
             let foreign = "018fd2fb-90e5-7000-8000-000000000001";
