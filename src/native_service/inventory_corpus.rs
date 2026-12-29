@@ -389,6 +389,7 @@ impl NativeCorpusDraft {
             .or(self.shared_claim.as_deref())
             .context("actual corpus Claim unavailable")
     }
+    /// Check the original refresh deadline and selected destination while the draft owns the claim.
     fn check(&self) -> Result<()> {
         self.job.cause.check()?;
         self.job.permit.check().map_err(refused_error)?;
@@ -1686,6 +1687,7 @@ struct DirectoryInputs {
     target: TargetLease,
 }
 impl DirectoryInputs {
+    /// Stop before a directory input step on expiry, cancellation or a changed destination.
     fn check(&self) -> Result<()> {
         self.job.cause.check()?;
         self.target.check()?;

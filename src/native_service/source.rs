@@ -201,6 +201,7 @@ impl NativeSource {
         source.check()?;
         Ok(source)
     }
+    /// Bind a source through the actual processing claim and enforce its original wall deadline.
     pub(super) fn open_claim(
         library: &wire::Id,
         path: &wire::RelativePath,

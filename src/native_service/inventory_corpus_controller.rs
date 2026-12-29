@@ -446,29 +446,6 @@ impl NativeBm25Run {
             }
         }
     }
-    fn read_inventory_page(&mut self, offset: u64) -> Result<NativeInventoryPage> {
-        let budget = self.claim.budget();
-        let funding = Account::current()?.split_claim(
-            &self.claim,
-            self.query.key(),
-            Reservation {
-                memory_bytes: PAGE_MEMORY + 128 * 1024,
-                temporary_bytes: 0,
-            },
-        )?;
-        self.query.page_refusing_truncated(
-            &self.claim,
-            self.library,
-            offset,
-            Budget {
-                max_files: query_page_size(budget),
-                max_bytes: budget.max_bytes,
-                max_millis: budget.max_millis,
-                max_memory_bytes: PAGE_MEMORY,
-            },
-            funding,
-        )
-    }
     fn release_page(&mut self) -> Result<()> {
         let data = self.data.as_mut().expect("actual owner");
         if let Some((_, page)) = data.page.take() {
@@ -511,7 +488,9 @@ impl NativeBm25Run {
             .is_none_or(|(start, _)| *start != offset)
         {
             self.release_page()?;
-            let page = self.read_inventory_page(offset)?;
+            let page = self
+                .query
+                .inventory_page(&self.claim, self.library, offset, true)?;
             self.data.as_mut().expect("actual owner").page = Some((offset, page));
         }
         Ok(&self
@@ -523,6 +502,7 @@ impl NativeBm25Run {
             .expect("actual page")
             .1)
     }
+    /// Reuse shard statistics only when all sources still bind to this page and version.
     fn published_fast_path(&self, shard: &Shard) -> Result<bool> {
         if shard.parts.is_empty() {
             return Ok(false);
@@ -641,6 +621,7 @@ impl NativeBm25Run {
         }
         Ok(())
     }
+    /// Score one BM25 shard against the current library. Return true at the verified catalog end.
     fn advance(&mut self, library_id: &wire::Id) -> Result<bool> {
         self.check()?;
         let library = &self.query.cause.libraries[self.library];
@@ -1640,29 +1621,6 @@ impl NativeMetadataRun {
         }
         Ok((self.query, self.claim))
     }
-    fn read_inventory_page(&mut self, offset: u64) -> Result<NativeInventoryPage> {
-        let budget = self.claim.budget();
-        let funding = Account::current()?.split_claim(
-            &self.claim,
-            self.query.key(),
-            Reservation {
-                memory_bytes: PAGE_MEMORY + 128 * 1024,
-                temporary_bytes: 0,
-            },
-        )?;
-        self.query.page(
-            &self.claim,
-            self.library,
-            offset,
-            Budget {
-                max_files: query_page_size(budget),
-                max_bytes: budget.max_bytes,
-                max_millis: budget.max_millis,
-                max_memory_bytes: PAGE_MEMORY,
-            },
-            funding,
-        )
-    }
     fn release_page(&mut self) -> Result<()> {
         let data = self.data.as_mut().expect("actual owner");
         if let Some(page) = data.page.take() {
@@ -1760,7 +1718,9 @@ impl NativeMetadataRun {
         let offset = self.data.as_ref().expect("actual owner").offset;
         self.release_page()?;
         self.collect_pages()?;
-        let page = self.read_inventory_page(offset)?;
+        let page = self
+            .query
+            .inventory_page(&self.claim, self.library, offset, false)?;
         let observations: Vec<_> = page.observations().collect();
         let complete = page.complete();
         let next_offset = page.next_offset();
@@ -2620,29 +2580,6 @@ impl NativeScanRun {
             }
         }
     }
-    fn read_inventory_page(&mut self, offset: u64) -> Result<NativeInventoryPage> {
-        let budget = self.claim.budget();
-        let funding = Account::current()?.split_claim(
-            &self.claim,
-            self.query.key(),
-            Reservation {
-                memory_bytes: PAGE_MEMORY + 128 * 1024,
-                temporary_bytes: 0,
-            },
-        )?;
-        self.query.page(
-            &self.claim,
-            self.library,
-            offset,
-            Budget {
-                max_files: query_page_size(budget),
-                max_bytes: budget.max_bytes,
-                max_millis: budget.max_millis,
-                max_memory_bytes: PAGE_MEMORY,
-            },
-            funding,
-        )
-    }
     fn release_page(&mut self) -> Result<()> {
         let data = self.data.as_mut().expect("actual owner");
         if let Some((_, page)) = data.page.take() {
@@ -2699,6 +2636,7 @@ impl NativeScanRun {
             Err(wire::authority::ScopeRejoinError::Released(code)) => Err(refused_error(code)),
         }
     }
+    /// Scan one shard with current source bindings. Return true at the verified catalog end.
     fn advance(&mut self, library_id: &wire::Id) -> Result<bool> {
         self.check()?;
         let library = &self.query.cause.libraries[self.library];
@@ -2788,7 +2726,9 @@ impl NativeScanRun {
                 .is_none_or(|(start, _)| *start != offset)
             {
                 self.release_page()?;
-                let page = self.read_inventory_page(offset)?;
+                let page = self
+                    .query
+                    .inventory_page(&self.claim, self.library, offset, true)?;
                 self.data.as_mut().expect("actual owner").page = Some((offset, page));
             }
             let observed = self

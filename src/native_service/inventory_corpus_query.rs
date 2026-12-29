@@ -709,20 +709,38 @@ impl NativeTupleQuery {
     ) -> Result<NativeInventoryPage> {
         self.page_with(claim, library, offset, budget, funding, false)
     }
-    /// Same page as [`Self::page`], except a page clamped below the requested
-    /// file allowance is a budget refusal. BM25 binds winners from that page, and
-    /// a short page would hide a source that is present on the real page.
-    /// Metadata keeps the short page so the refused read is still counted.
-    pub(in crate::native_service) fn page_refusing_truncated(
+    /// Borrow a page of the current paid inventory. A targeted lookup needs its full width:
+    /// a short loan can hide the requested source. Metadata walks may advance by shorter pages.
+    fn inventory_page(
         &self,
         claim: &Claim,
         library: usize,
         offset: u64,
-        budget: Budget,
-        funding: Holding,
+        targeted: bool,
     ) -> Result<NativeInventoryPage> {
-        self.page_with(claim, library, offset, budget, funding, true)
+        let budget = claim.budget();
+        let funding = Account::current()?.split_claim(
+            claim,
+            self.key(),
+            Reservation {
+                memory_bytes: PAGE_MEMORY + 128 * 1024,
+                temporary_bytes: 0,
+            },
+        )?;
+        self.page_with(
+            claim,
+            library,
+            offset,
+            Budget {
+                max_files: query_page_size(budget),
+                max_memory_bytes: PAGE_MEMORY,
+                ..budget
+            },
+            funding,
+            targeted,
+        )
     }
+    /// Charge a page against the remaining query allowance and retain its exact loan on error.
     fn page_with(
         &self,
         claim: &Claim,
@@ -776,7 +794,7 @@ impl NativeTupleQuery {
                         return Err(QueryBudgetExhausted::Other.into());
                     }
                     // A smaller leftover object allowance can hide rows on the producer page.
-                    // BM25 treats that as a budget refusal. Metadata still reads the page.
+                    // Reject a truncated targeted lookup as a budget refusal, never a missing ID.
                     let allowed = budget.max_files.min(remaining.objects);
                     if refuse_truncated
                         && !page.complete()

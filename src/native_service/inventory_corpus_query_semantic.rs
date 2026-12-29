@@ -603,6 +603,7 @@ impl Stream<'_> {
         self.cursor = after;
         Ok((part_offset, tuple, after))
     }
+    /// Admit a vector candidate only through the current inventory, not its producer ordinal.
     fn consider(&mut self, _part_offset: u64, tuple: TuplePart, after: u64) -> Result<bool> {
         let id = tuple.data.document.key.id.clone();
         if self
@@ -849,6 +850,7 @@ impl Stream<'_> {
         self.run.release_page()?;
         Ok(())
     }
+    /// Rebind a selected winner by ID and path or refuse a changed source before delivery.
     fn reopen(&mut self, id: &str, tuple: TuplePart, after: u64) -> Result<()> {
         anyhow::ensure!(
             tuple.data.document.key.id == id,
@@ -1380,29 +1382,6 @@ impl NativeWholeSemanticRun {
             .push(owned);
         Ok(())
     }
-    fn read_inventory_page(&mut self, offset: u64) -> Result<NativeInventoryPage> {
-        let budget = self.claim.budget();
-        let funding = Account::current()?.split_claim(
-            &self.claim,
-            self.query.key(),
-            Reservation {
-                memory_bytes: PAGE_MEMORY + 128 * 1024,
-                temporary_bytes: 0,
-            },
-        )?;
-        self.query.page(
-            &self.claim,
-            self.library,
-            offset,
-            Budget {
-                max_files: query_page_size(budget),
-                max_bytes: budget.max_bytes,
-                max_millis: budget.max_millis,
-                max_memory_bytes: PAGE_MEMORY,
-            },
-            funding,
-        )
-    }
     fn release_page(&mut self) -> Result<()> {
         let data = self.data.as_mut().expect("actual owner");
         if let Some((_, page)) = data.page.take() {
@@ -1461,7 +1440,9 @@ impl NativeWholeSemanticRun {
             .is_none_or(|(offset, _)| *offset != page_offset);
         if mismatched {
             self.release_page()?;
-            let page = self.read_inventory_page(page_offset)?;
+            let page = self
+                .query
+                .inventory_page(&self.claim, self.library, page_offset, true)?;
             self.data.as_mut().expect("actual owner").page = Some((page_offset, page));
         }
         self.find_observed(id, locator)

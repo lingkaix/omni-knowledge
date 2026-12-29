@@ -222,6 +222,7 @@ impl Selection {
         }
         Ok(())
     }
+    /// Select the prepared generation only under the current claim and pinned inventory.
     pub fn select(
         &mut self,
         owner: &mut NativeCorpusDraft,
