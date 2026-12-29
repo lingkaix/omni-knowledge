@@ -66,6 +66,11 @@ struct Fixture {
 impl Fixture {
     /// Bind native private roots and reserve before metadata/hash/candidate allocation.
     fn new() -> Self {
+        Self::with_exclusions(&[])
+    }
+
+    /// Initialize the library selection through Storage before any source is tracked.
+    fn with_exclusions(excluded: &[String]) -> Self {
         let serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         let tmp = std::env::temp_dir().canonicalize().unwrap();
         let cache = CACHE.get_or_init(|| {
@@ -117,15 +122,30 @@ impl Fixture {
             holding,
             account,
         };
-        Self::initialize(fixture.root(), &fixture.preflight());
+        Self::initialize_with_exclusions(fixture.root(), &fixture.preflight(), excluded);
         fixture
     }
 
     /// Initialize an independent home through the same owner used by the primary fixture.
     fn initialize(root: &std::path::Path, preflight: &Preflight<'_>) {
+        Self::initialize_with_exclusions(root, preflight, &[]);
+    }
+
+    /// Pass the authored rules in the initial manifest so every writer sees the same library.
+    fn initialize_with_exclusions(
+        root: &std::path::Path,
+        preflight: &Preflight<'_>,
+        excluded: &[String],
+    ) {
+        let marker = serde_json::to_vec(&serde_json::json!({
+            "version":2, "library_id":"tracking-fixture", "name":"tracking", "text_root":"pages",
+            "mounts":[], "convention_version":"0.2", "index_exclude":excluded,
+            "exposure":{"mode":"off","sensitive":false,"excluded_paths":[],"transports":[]}
+        }))
+        .unwrap();
         let seed = Seed {
             path: "omni-knowledge.json",
-            bytes: br#"{"version":2,"library_id":"tracking-fixture","name":"tracking","text_root":"pages","mounts":[],"convention_version":"0.2","exposure":{"mode":"off","sensitive":false,"excluded_paths":[],"transports":[]}}"#,
+            bytes: &marker,
         };
         let init = Store::open(root, "tracking-fixture", "setup", Owner).unwrap();
         assert!(matches!(
@@ -195,7 +215,7 @@ impl Fixture {
     }
 
     /// Reconcile with the evidence available from the selected mount.
-    fn scan_mount(&self, mount: &LocalMount<Owner>) -> Reconciled {
+    fn scan_mount(&self, mount: &LocalMount<impl LocalReadPolicy>) -> Reconciled {
         self.store()
             .reconcile_local(
                 mount,
@@ -519,8 +539,8 @@ fn renamed_source_and_its_hard_link_share_one_identity() {
     }
 }
 
-/// Reconcile with one excluded subtree and return only what this caller may read.
-fn restricted_scan(f: &Fixture) -> TrackingSnapshot {
+/// Bind the same restricted caller on mounts with and without file birth evidence.
+fn restricted_mount(f: &Fixture) -> LocalMount<impl LocalReadPolicy> {
     /// Hide one directory of the selected home during both listing and reading.
     struct Restricted;
     impl LocalReadPolicy for Restricted {
@@ -535,7 +555,12 @@ fn restricted_scan(f: &Fixture) -> TrackingSnapshot {
         }
     }
 
-    let mount = LocalMount::open(f.root(), "tracking-fixture", None, Restricted).unwrap();
+    LocalMount::open(f.root(), "tracking-fixture", None, Restricted).unwrap()
+}
+
+/// Reconcile with one excluded subtree and return only what this caller may read.
+fn restricted_scan(f: &Fixture) -> TrackingSnapshot {
+    let mount = restricted_mount(f);
     let store = f.store();
     store
         .reconcile_local(
@@ -548,6 +573,45 @@ fn restricted_scan(f: &Fixture) -> TrackingSnapshot {
         )
         .unwrap();
     store.snapshot(&mount, &f.preflight()).unwrap()
+}
+
+/// Without file birth evidence, a hidden save cannot acquire the other name's ID or notes.
+#[test]
+fn linked_names_keep_separate_notes_without_birth_evidence() {
+    let f = Fixture::new();
+    let visible = "pages/first.md";
+    let hidden = "pages/hidden/second.md";
+    fs::create_dir(f.root().join("pages/hidden")).unwrap();
+    fs::write(f.root().join(visible), "original").unwrap();
+    fs::hard_link(f.root().join(visible), f.root().join(hidden)).unwrap();
+    let full = || f.mount().without_file_birth_for_test();
+    assert!(f.scan_mount(&full()).complete);
+    let first = f.live_id(visible);
+    let second = f.live_id(hidden);
+    let notes = b"---\ntags: [retained]\n---\n";
+    let mut source = tempfile::tempfile_in(f.root()).unwrap();
+    std::io::Write::write_all(&mut source, notes).unwrap();
+    let pointer = format!("sources/{first}.md");
+    f.store()
+        .import_copy("notes", &source, &pointer, &f.preflight())
+        .unwrap();
+
+    let save = tempfile::NamedTempFile::new_in(f.root()).unwrap();
+    fs::write(save.path(), "independent save").unwrap();
+    save.persist(f.root().join(hidden)).unwrap();
+    assert!(
+        f.scan_mount(&restricted_mount(&f).without_file_birth_for_test())
+            .complete
+    );
+    let after_restriction = (f.live_id(visible), f.live_id(hidden));
+    assert!(f.scan_mount(&full()).complete);
+    assert_eq!(f.live_id(visible), first);
+    assert_eq!(f.live_id(hidden), second);
+    assert_ne!(first, second);
+    assert_eq!(after_restriction.0, first);
+    assert_eq!(after_restriction.1, second);
+    assert_eq!(fs::read(f.root().join(pointer)).unwrap(), notes);
+    assert!(!f.root().join(format!("sources/{second}.md")).exists());
 }
 
 /// Exclusions hide a source without turning it into a deletion or exposing a hidden link.
@@ -628,6 +692,75 @@ fn a_restricted_move_preserves_only_the_original_file_identity() {
         assert_ne!(f.live_id(moved), original);
         f.assert_deleted(&original);
     }
+}
+
+/// A different writer's removal respects the library's exclusions for both identity and work.
+#[test]
+fn library_exclusions_apply_during_removal() {
+    let rules = ["archive".to_owned()];
+    let f = Fixture::with_exclusions(&rules);
+    let filter =
+        knowledge_local::CorpusFilter::compile(&rules, knowledge_core::manifest::TextRoot::Pages)
+            .unwrap();
+    let scan = || {
+        assert!(
+            f.scan_mount(&f.mount().with_corpus_filter(filter.clone()))
+                .complete
+        )
+    };
+    let archive = f.root().join("archive");
+    fs::create_dir(&archive).unwrap();
+    let page = "pages/first.md";
+    let original = f.root().join(page);
+    fs::write(&original, "retained").unwrap();
+    scan();
+    let id = f.live_id(page);
+    let record = || {
+        f.snapshot()
+            .records
+            .into_iter()
+            .find(|row| row.source_id == id)
+            .unwrap()
+    };
+    let qualified = record().stat.file_id.is_some();
+    let outside = tempfile::tempdir_in(f.root().parent().unwrap()).unwrap();
+    let moved = outside.path().join("moved.md");
+    fs::rename(&original, &moved).unwrap();
+    scan();
+    let withdrawn = Availability::Unavailable(Unavailable::Unknown);
+    assert_eq!(record().availability, withdrawn);
+
+    // Each new target requires the action owner to reconcile before moving the held file.
+    let remove = |name: &str| {
+        let relative = format!("pages/{name}");
+        let path = f.root().join(&relative);
+        fs::write(&path, "unrelated").unwrap();
+        let writer = Store::open(f.root(), "tracking-fixture", "actions", Owner).unwrap();
+        writer.with_tracking_effect(&relative, true, || {
+            fs::rename(path, outside.path().join(name)).map_err(|_| Error::Io)
+        })
+    };
+    remove("other.md").unwrap();
+    let after = record().availability;
+    fs::rename(moved, &original).unwrap();
+    scan();
+    let returned = f.live_id(page);
+
+    // The excluded directory alone exceeds the work a removal can admit.
+    for n in 0..20_000 {
+        File::create(archive.join(n.to_string())).unwrap();
+    }
+    scan();
+    let removal = remove("last.md");
+    assert_eq!(
+        after, withdrawn,
+        "removal with the large exclusion: {removal:?}"
+    );
+    if qualified {
+        assert_eq!(returned, id);
+    }
+    removal.unwrap();
+    assert!(outside.path().join("last.md").is_file());
 }
 
 /// The parent cannot serve a newly child-owned name or write a deletion for it.
