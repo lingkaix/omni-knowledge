@@ -337,6 +337,14 @@ def check_tracking_owner():
                 raise GateError(f"tracking state outside Storage: {path.relative_to(root)}")
 
 
+def check_direct_reads():
+    """Reject the retired direct stdio arm that refused reads together with drafting."""
+    source = Path(__file__).resolve().parents[1] / "src/mcp.rs"
+    stub = r"StdioTool::KnowledgeRetrieval\s*\|\s*StdioTool::NotebookList\s*\|\s*StdioTool::ProposalDraft\s*=>\s*\{?\s*Err\(ErrorCode::Unsupported"
+    if re.search(stub, source.read_text(encoding="utf-8")):
+        raise GateError("retired direct stdio notebook refusal")
+
+
 def main():
     """Dispatch one documented gate mode and return nonzero on any failed observation."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -348,6 +356,7 @@ def main():
     check_tracking_owner()
     if arguments.timeout_seconds <= 0:
         parser.error("timeout must be positive")
+    check_direct_reads()
     evidence = arguments.evidence_dir.resolve()
     evidence.mkdir(parents=True, exist_ok=True)
     timeout = arguments.timeout_seconds
