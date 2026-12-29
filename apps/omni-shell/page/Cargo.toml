@@ -3,7 +3,7 @@ name = "omni-shell-page"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "Placeholder page for the Omni NSH shell."
+description = "Library picker and reader page for the Omni NSH shell."
 license = "Apache-2.0"
 
 [dependencies]

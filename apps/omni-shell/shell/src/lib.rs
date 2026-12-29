@@ -1,6 +1,6 @@
 //! One NSH window. The WebView loads the shell page and answers scoped reads.
 //!
-//! `nsh.json` `"root"` names [`Shell`]. Import and Edit stay out of this crate.
+//! `nsh.json` `"root"` names [`Shell`]. Only the editor package can stage native actions.
 //! `--root` selects one library for that launch. Without it and `OMNI_LIBRARY`, the shell
 //! reopens the library last chosen in the native picker, or asks for one. Picker choices are
 //! remembered in the platform application-support configuration.
@@ -10,11 +10,12 @@
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use nsh_core::desktop::MenuRole;
+use nsh_core::desktop::WindowAttributes;
 use nsh_core::element::desktop::{self, MenuItem, window as app_window};
 use nsh_core::file_dialog::OpenDialog;
 use nsh_core::prelude::*;
 use nsh_core::web_resource::{WebResource, WebResourceRequest};
+use serde_json::{Value, json};
 
 /// Components packaged with the shell.
 #[native_module("omni-shell/native")]
@@ -22,25 +23,67 @@ fn native(registry: &mut Registry) {
     registry.register::<Shell>();
 }
 
-/// The desktop root. It declares one window, which is what NSH 0.8 shows.
+/// The editor is a different build. Runtime messages cannot select it.
+fn editor() -> bool {
+    option_env!("OMNI_SHELL_EDITION") == Some("editor")
+}
+
+/// One window owns selection, native actions and all outstanding delivery boundaries.
+#[derive(Clone, Copy)]
+struct Session {
+    library: Signal<LibraryState>,
+    generation: Stored<u64>,
+    picking: Stored<bool>,
+    web: Stored<Option<ElementRef>>,
+    read: Stored<Option<Value>>,
+    draft: Signal<Option<Value>>,
+    composing: Stored<bool>,
+    dirty: Stored<bool>,
+    busy: Signal<bool>,
+    closing: Signal<bool>,
+}
+
+/// The native controls and menu share the same actions.
 #[component]
 pub fn Shell() -> impl IntoElement {
-    let library = signal(initial_library_state());
-    let picking = stored(false);
-    let web_target = stored(None::<ElementRef>);
-    desktop::set_application_menu(vec![MenuItem::submenu(
-        "File",
-        [
-            MenuItem::new("Open Library...")
-                .shortcut("mod+o")
-                .on_select(move || request_library_pick(library, picking, web_target)),
-            MenuItem::separator(),
-            MenuItem::role(MenuRole::Quit),
-        ],
-    )]);
+    let session = Session {
+        library: signal(initial_library_state()),
+        generation: stored(0),
+        picking: stored(false),
+        web: stored(None),
+        read: stored(None),
+        draft: signal(None),
+        composing: stored(false),
+        dirty: stored(false),
+        busy: signal(false),
+        closing: signal(false),
+    };
+    let mut items = vec![
+        MenuItem::new("Open Library...")
+            .shortcut("mod+o")
+            .on_select(move || request_library_pick(session)),
+    ];
+    if editor() {
+        items.push(
+            MenuItem::new("Save")
+                .shortcut("mod+s")
+                .on_select(move || session.save()),
+        );
+    }
+    items.extend([
+        MenuItem::separator(),
+        MenuItem::new("Quit")
+            .shortcut("mod+q")
+            .on_select(move || session.close()),
+    ]);
+    desktop::set_application_menu(vec![MenuItem::submenu("File", items)]);
+    let mut attributes = WindowAttributes::default();
+    attributes.close_on_press = Some(false);
     app_window()
         .id("main")
-        .content(move || window_content(library, picking, web_target))
+        .attributes(attributes)
+        .on_close_press(move |_| session.close())
+        .content(move || window_content(session))
 }
 
 /// The shell's library state. `Choose` is also the fail-closed state for a bad stored or
@@ -83,49 +126,377 @@ impl LibraryProblem {
     }
 }
 
-/// Mount the reader and route messages between the page and the selected library.
-fn window_content(
-    library: Signal<LibraryState>,
-    picking: Stored<bool>,
-    web_target: Stored<Option<ElementRef>>,
-) -> impl IntoElement {
+/// A keyboard-focusable native action outside the WebView.
+fn action(label: &'static str, accent: bool, run: impl Fn() + 'static) -> impl IntoElement {
+    let (fill, ink) = if accent {
+        (
+            AdaptiveColor::rgb(0x265b38, 0xffc233),
+            AdaptiveColor::rgb(0xffffff, 0x1e1b14),
+        )
+    } else {
+        (
+            AdaptiveColor::rgb(0x1e1b14, 0xf3f7ef),
+            AdaptiveColor::rgb(0xf3f7ef, 0x1e1b14),
+        )
+    };
+    view()
+        .role(AccessibilityRole::Button)
+        .focusable(true)
+        .rounded_full()
+        .px_4()
+        .py_2()
+        .bg(fill)
+        .child(text(label).text_color(ink))
+        .on_press(run)
+}
+
+/// Mount the WebView once. Keep native Save separate from decoded page messages.
+fn window_content(session: Session) -> impl IntoElement {
     let web = element_ref();
-    web_target.replace(Some(web));
-    view().flex_1().child(
-        web_view_html(move || page_for_state(&library.get()), None)
-            .url_scheme(omni_shell_page::READER_SCHEME, serve_reader_asset)
-            .element_ref(&web)
-            .flex_1()
-            .on_message(move |data: &str| {
-                if op_is(data, "chooseLibrary") {
-                    request_library_pick(library, picking, web_target);
-                    return;
-                }
-                if op_is(data, "style-proof")
-                    && let Ok(path) = std::env::var("OMNI_STYLE_PROOF")
-                {
-                    let _ = std::fs::write(path, data);
-                    std::process::exit(0);
-                }
-                if std::env::var_os("OMNI_BRIDGE_DISCONNECT").is_some() {
-                    return;
-                }
+    session.web.replace(Some(web));
+    view()
+        .flex_1()
+        .child(
+            web_view_html(move || page_for_state(&session.library.get()), None)
+                .url_scheme(omni_shell_page::READER_SCHEME, serve_reader_asset)
+                .element_ref(&web)
+                .flex_1()
+                .on_message(move |data: &str| session.receive(data)),
+        )
+        .child(when(
+            move || session.closing.get(),
+            move || {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .p_2()
+                    .child(text("Closing discards all unsaved drafts."))
+                    .child(action("Keep editing", false, move || {
+                        session.closing.set(false)
+                    }))
+                    .child(action("Discard and close", false, desktop::quit))
+            },
+        ))
+        .child(when(
+            move || session.draft.get().is_some() && !session.busy.get() && !session.closing.get(),
+            move || {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .p_2()
+                    .child(action("Review changes", false, move || {
+                        session.send(json!({"op":"compare"}))
+                    }))
+                    .child(action("Save", true, move || session.save()))
+            },
+        ))
+}
+
+impl Session {
+    /// Send one response to this window without reloading the document.
+    fn send(self, value: Value) {
+        if let Some(web) = self.web.get() {
+            web.post_message(value.to_string());
+        }
+    }
+
+    /// Refuse to lose an active write or a draft from any open root.
+    fn close(self) {
+        if self.busy.get_untracked() || self.composing.get() {
+            return;
+        }
+        if self.dirty.get() {
+            self.closing.set(true);
+        } else {
+            desktop::quit();
+        }
+    }
+
+    /// Return the current root, or none while no library is open.
+    fn root(self) -> Option<PathBuf> {
+        self.library.with_untracked(|state| state.root().cloned())
+    }
+
+    /// Route picker requests, draft updates and allowlisted reads. A page cannot bind a write.
+    fn receive(self, data: &str) {
+        let Ok(message) = serde_json::from_str::<Value>(data) else {
+            return;
+        };
+        let Some(op) = message["op"].as_str() else {
+            return;
+        };
+        if op == "chooseLibrary" {
+            return request_library_pick(self);
+        }
+        if op == "style-proof"
+            && let Ok(path) = std::env::var("OMNI_STYLE_PROOF")
+        {
+            let _ = std::fs::write(path, data);
+            std::process::exit(0);
+        }
+        if std::env::var_os("OMNI_BRIDGE_DISCONNECT").is_some() {
+            return;
+        }
+        let Some(root) = self.root() else { return };
+        match op {
+            "seen"
                 if let Ok(path) = std::env::var("OMNI_BRIDGE_PROOF")
-                    && data.contains("\"op\":\"seen\"")
-                    && data.contains("ungoverned_source")
+                    && data.contains("ungoverned_source") =>
+            {
+                let _ = std::fs::write(path, data);
+                std::process::exit(0);
+            }
+            "appearance" => match message["mode"].as_str() {
+                Some("light") => set_color_scheme(Appearance::Light),
+                Some("dark") => set_color_scheme(Appearance::Dark),
+                Some("system") => set_color_scheme(Appearance::System),
+                _ => {}
+            },
+            "composition" => {
+                self.composing.replace(message["active"] == true);
+                self.draft.set(None);
+            }
+            "draft" if editor() => {
+                self.dirty.replace(message["dirty"] == true);
+                self.draft.set(None);
+                if !self.composing.get()
+                    && !self.busy.get_untracked()
+                    && let Some(read) = self.read.get()
+                    && staged(&message, &read)
                 {
-                    let _ = std::fs::write(path, data);
-                    std::process::exit(0);
+                    self.draft.set(Some(message));
                 }
-            }),
-    )
+            }
+            "chooseImport" if editor() => self.import(root, message["id"].clone()),
+            "external"
+                if let Some(url) = message["url"].as_str()
+                    && (url.starts_with("https://") || url.starts_with("http://"))
+                    && !url.chars().any(char::is_control) =>
+            {
+                drop(open_url(url));
+            }
+            "read" | "browse" | "history" | "search" | "refresh" => {
+                let id = message["id"].clone();
+                let selecting = op == "read";
+                if selecting {
+                    self.read.replace(Some(json!({"id":id})));
+                    self.draft.set(None);
+                }
+                let generation = self.generation.get();
+                let request = data.to_owned();
+                spawn(async move {
+                    let mut answer = blocking(move || respond(&root, &request))
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| json!({"op":"error","code":"offline"}));
+                    if generation != self.generation.get() {
+                        return;
+                    }
+                    answer["id"] = id.clone();
+                    if selecting
+                        && self
+                            .read
+                            .with(|current| current.as_ref().is_some_and(|r| r["id"] == id))
+                    {
+                        // Keep only identity and capability, never another copy of the page body.
+                        self.read.replace(Some(json!({
+                            "id":id, "path":answer["path"], "root":answer["root"],
+                            "library_id":answer["library_id"], "page_id":answer["page_id"],
+                            "version":answer["version"], "editable":answer["editable"]
+                        })));
+                    }
+                    self.send(answer);
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// Only a native press or menu action consumes an exact staged command.
+    fn save(self) {
+        if self.busy.get_untracked()
+            || self.picking.get()
+            || self.closing.get_untracked()
+            || self.composing.get()
+        {
+            return;
+        }
+        let (Some(root), Some(draft), Some(read)) =
+            (self.root(), self.draft.get_untracked(), self.read.get())
+        else {
+            return;
+        };
+        self.draft.set(None);
+        if !editor() || !staged(&draft, &read) {
+            return;
+        }
+        let id = draft["id"].clone();
+        self.send(json!({"op":"saving","id":id}));
+        let command = draft["command"].to_string();
+        self.submit(id, move || {
+            let Ok(mut library) = ui_bridge::open(&root) else {
+                return Some(json!({"op":"error","code":"unavailable"}));
+            };
+            if let Err(error) = ui_bridge::bind_curator(&mut library, &command) {
+                let code = match error {
+                    ui_bridge::Error::Publish(cause) => cause.code(),
+                    _ => "invalid",
+                };
+                return Some(json!({"op":"error","code":code}));
+            }
+            serde_json::from_str(&ui_bridge::answer(&library, &command)?).ok()
+        });
+    }
+
+    /// Pick one original. The native picker supplies both the name and bytes.
+    fn import(self, root: PathBuf, id: Value) {
+        if self.busy.get_untracked() || self.composing.get() || self.picking.replace(true) {
+            self.send(json!({"op":"error","code":"busy","id":id}));
+            return;
+        }
+        self.send(json!({"op":"choosing","id":id}));
+        let picked = pick_paths(
+            OpenDialog::files()
+                .title("Import into raw/")
+                .button_label("Copy into raw/"),
+        );
+        spawn(async move {
+            let choice = picked.await;
+            self.picking.replace(false);
+            match choice {
+                Ok(Some(paths)) if paths.len() == 1 && self.root().as_ref() == Some(&root) => {
+                    self.send(json!({"op":"importing","id":id}));
+                    self.submit(id, move || import_original(&root, &paths[0]));
+                }
+                Ok(None) => self.send(json!({"op":"error","code":"cancelled","id":id})),
+                _ => self.send(json!({"op":"error","code":"picker","id":id})),
+            }
+        });
+    }
+
+    /// Report the exact operation ID even on uncertain settlement. Never retry a write.
+    fn submit(self, id: Value, run: impl FnOnce() -> Option<Value> + Send + 'static) {
+        self.busy.set(true);
+        let generation = self.generation.get();
+        spawn(async move {
+            let mut reply = blocking(run)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| json!({"op":"error","code":"indeterminate"}));
+            self.busy.set(false);
+            if generation == self.generation.get() {
+                reply["id"] = id;
+                self.send(reply);
+            }
+        });
+    }
+}
+
+/// Compare a staged draft with the last complete writer-supported read in this generation.
+fn staged(draft: &Value, read: &Value) -> bool {
+    let command = &draft["command"];
+    read["editable"] == true
+        && draft["id"].is_string()
+        && draft["readId"] == read["id"]
+        && draft["root"] == read["root"]
+        && draft["path"] == read["path"]
+        && command["op"] == "saveText"
+        && command["body"].is_string()
+        && command["library_id"] == read["library_id"]
+        && command["page_id"] == read["page_id"]
+        && command["expected_version"] == read["version"]
+}
+
+/// Run a scoped request on a worker. The package exposes no editor capability in the reader.
+fn respond(root: &Path, request: &str) -> Option<Value> {
+    let library = ui_bridge::open(root).ok()?;
+    let result =
+        ui_settings::answer(&library, request).or_else(|| ui_bridge::answer(&library, request))?;
+    let mut reply: Value = serde_json::from_str(&result).ok()?;
+    if reply["op"] == "read" {
+        // DESIGN §9.6 requires byte-preserving attribution before native Save can be enabled.
+        reply["editable"] = json!(false);
+    }
+    Some(reply)
+}
+
+/// Read only the selected regular file. Detect a path substitution or concurrent edit before binding.
+fn original(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, Read};
+    use std::os::unix::fs::MetadataExt;
+    let identity = |m: &std::fs::Metadata| {
+        (
+            m.dev(),
+            m.ino(),
+            m.len(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
+        )
+    };
+    let selected = path.symlink_metadata()?;
+    if !selected.is_file() {
+        return Err(Error::other("Select a regular file"));
+    }
+    let mut file = std::fs::File::open(path)?;
+    if identity(&file.metadata()?) != identity(&selected) {
+        return Err(Error::other("Selection changed"));
+    }
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take((ui_bridge::MAX_MESSAGE_BYTES / 2) as u64)
+        .read_to_end(&mut bytes)?;
+    if identity(&file.metadata()?) != identity(&selected)
+        || identity(&path.symlink_metadata()?) != identity(&selected)
+    {
+        return Err(Error::other("Selection changed during read"));
+    }
+    Ok(bytes)
+}
+
+/// Import the selected bytes only if they fit the existing hexadecimal bridge envelope.
+fn import_original(root: &Path, path: &Path) -> Option<Value> {
+    use std::fmt::Write;
+    let (Some(name), Ok(bytes)) = (
+        path.file_name().and_then(|name| name.to_str()),
+        original(path),
+    ) else {
+        return Some(json!({"op":"error","code":"source_unavailable"}));
+    };
+    let mut encoded = String::with_capacity(bytes.len() * 2);
+    for byte in &bytes {
+        write!(encoded, "{byte:02x}").ok()?;
+    }
+    let command = json!({"op":"import","name":name,"bytes_hex":encoded}).to_string();
+    if command.len() > ui_bridge::MAX_MESSAGE_BYTES {
+        return Some(json!({"op":"error","code":"budget_exhausted"}));
+    }
+    let Ok(mut library) = ui_bridge::open(root) else {
+        return Some(json!({"op":"error","code":"offline"}));
+    };
+    if ui_bridge::bind_import(&mut library, &command).is_err() {
+        return Some(json!({"op":"error","code":"refused"}));
+    }
+    let mut result: Value = serde_json::from_str(&ui_bridge::answer(&library, &command)?).ok()?;
+    result["bytes"] = json!(bytes.len());
+    Some(result)
 }
 
 /// Render the state as a document. Ready roots deliberately share one document: a switch is
 /// announced in-band so the page can reset its browser state without depending on navigation.
 fn page_for_state(state: &LibraryState) -> String {
     match state {
-        LibraryState::Ready(_) => omni_shell_page::bundled_reader_document(""),
+        LibraryState::Ready(_) => {
+            let page = omni_shell_page::bundled_reader_document("");
+            if std::env::var_os("OMNI_BRIDGE_PROOF").is_some() {
+                page.replace("id=\"knowledge-ui\"", "id=\"knowledge-ui\" data-proof")
+            } else {
+                page
+            }
+        }
         LibraryState::Choose { problem } => {
             let problem = problem.as_ref().map(problem_text);
             omni_shell_page::bundled_open_library_document(problem.as_deref())
@@ -141,35 +512,13 @@ fn problem_text(problem: &LibraryProblem) -> String {
     }
 }
 
-/// Whether the message is a JSON object with operation `op`.
-fn op_is(data: &str, op: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(data)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("op")
-                .and_then(|item| item.as_str())
-                .map(str::to_owned)
-        })
-        .as_deref()
-        == Some(op)
-}
-
 /// Ask for a library folder once, validate it, remember a valid choice, and show failures.
-fn request_library_pick(
-    library: Signal<LibraryState>,
-    picking: Stored<bool>,
-    web_target: Stored<Option<ElementRef>>,
-) {
-    let already_picking = picking.with(|active| {
-        if *active {
-            true
-        } else {
-            *active = true;
-            false
-        }
-    });
-    if already_picking {
+fn request_library_pick(session: Session) {
+    if session.composing.get()
+        || session.busy.get_untracked()
+        || session.closing.get_untracked()
+        || session.picking.replace(true)
+    {
         return;
     }
     let picked = pick_paths(
@@ -198,28 +547,25 @@ fn request_library_pick(
                 problem: Some(LibraryProblem::picker(error)),
             }),
         };
+        session.picking.replace(false);
         if let Some(next) = next {
-            let changed_root = match (&next, library.with_untracked(|state| state.root().cloned()))
-            {
-                (LibraryState::Ready(next), Some(current)) if next == &current => None,
-                (LibraryState::Ready(next), _) => Some(next.clone()),
-                _ => None,
-            };
-            library.set(next);
-            if let Some(root) = changed_root {
-                let message = serde_json::json!({
-                    "op": "library",
-                    "root": root.to_string_lossy(),
-                })
-                .to_string();
-                web_target.with(|target| {
-                    if let Some(web) = target {
-                        web.post_message(message);
-                    }
-                });
+            let current = session.root();
+            match &next {
+                LibraryState::Choose {
+                    problem: Some(problem),
+                } if current.is_some() => {
+                    session.send(json!({"op":"picker","problem":problem_text(problem)}));
+                }
+                LibraryState::Ready(root) if current.as_ref() != Some(root) => {
+                    session.generation.with(|value| *value += 1);
+                    session.draft.set(None);
+                    session.read.replace(None);
+                    session.library.set(next.clone());
+                    session.send(json!({"op":"library","root":root.to_string_lossy()}));
+                }
+                _ => session.library.set(next),
             }
         }
-        picking.with(|active| *active = false);
     });
 }
 
@@ -397,7 +743,11 @@ fn serve_reader_asset(request: WebResourceRequest) {
     {
         Some("reader.js") => (
             "text/javascript",
-            include_bytes!("../../reader/dist/reader.js"),
+            if editor() {
+                include_bytes!("../../reader/dist/editor.js")
+            } else {
+                include_bytes!("../../reader/dist/reader.js")
+            },
         ),
         Some("reader.css") => ("text/css", include_bytes!("../../reader/dist/reader.css")),
         _ => {
@@ -452,10 +802,12 @@ mod tests {
         };
         let script = request("GET", "omni-reader://bundle/reader.js").unwrap();
         assert_eq!(&*script.mime_type, "text/javascript");
-        assert_eq!(
-            &*script.bytes,
+        let expected: &[u8] = if option_env!("OMNI_SHELL_EDITION") == Some("editor") {
+            include_bytes!("../../reader/dist/editor.js")
+        } else {
             include_bytes!("../../reader/dist/reader.js")
-        );
+        };
+        assert_eq!(&*script.bytes, expected);
         let css = request("GET", "omni-reader://bundle/reader.css").unwrap();
         assert_eq!(&*css.mime_type, "text/css");
         assert_eq!(&*css.bytes, include_bytes!("../../reader/dist/reader.css"));

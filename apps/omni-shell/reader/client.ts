@@ -1,5 +1,5 @@
 /** Folder, notebook page, or imported file. Mounts in omni are folders. */
-export type KnowledgeNodeKind = 'folder' | 'page' | 'file';
+export type KnowledgeNodeKind = "folder" | "page" | "file";
 
 /** One browsable node. `parentId` is null at the root of a library. */
 export interface KnowledgeNode {
@@ -14,13 +14,57 @@ export interface KnowledgeNode {
 /** One list page. `nextCursor` is null when the host has no further page. */
 export interface KnowledgeListPage {
   nodes: KnowledgeNode[];
+  textRoot: string;
+  governed: boolean;
   nextCursor: string | null;
 }
 
-/** One search page. Each node keeps the snippet the client returned. */
+/** An explicit single native query. The draft controls may have changed since it ran. */
+export interface Search {
+  keywords: string[];
+  methods: string[];
+  tags: string[];
+  include_sources: boolean;
+  include_inactive: boolean;
+}
+
+/** Display a line only for an original text coordinate. */
+export interface Passage {
+  snippet: string;
+  line?: number;
+  endLine?: number;
+  location: string;
+  keyword?: string;
+}
+
+/** Preserve native order and extent even for zero hits. */
 export interface KnowledgeSearchPage {
-  nodes: Array<{ node: KnowledgeNode; snippet: string }>;
-  nextCursor: string | null;
+  nodes: Array<{
+    node: KnowledgeNode;
+    passages: Passage[];
+    version?: string;
+    availability?: string;
+    locations?: number;
+  }>;
+  applied: Search;
+  generation?: string;
+  coverage: string;
+  partial: boolean;
+  limit: number;
+}
+
+/** History sends no author identity. */
+export interface PageHistory {
+  status: "ok" | "absent" | "denied" | "invalid" | "failed";
+  entries: { commit: string; time: number; paths: string[] }[];
+}
+
+/** Settlement of one native human action. */
+export interface Saved {
+  version: string;
+  changed: boolean;
+  digest: string;
+  marks: { field: string; submitted: string; saved: string }[];
 }
 
 /** Governed facts projected from the exact accepted page bytes. */
@@ -44,12 +88,14 @@ export interface KnowledgePageFacts {
   eligible: boolean;
 }
 
-/** A read. Binary previews use `contentUrl` and leave `body` null. */
+/** A read with the identity supplied by that exact native response. */
 export interface KnowledgeRead {
   node: KnowledgeNode;
   body: string | null;
   version: string;
-  contentUrl?: string;
+  truncated: boolean;
+  historical?: boolean;
+  identity?: { readId: string; library: string; page: string; editable: boolean };
   /** Exact host read label, when the host exposes governance. */
   label?: string;
   /** Facts from the same accepted bytes; absent for raw and ungoverned reads. */
@@ -58,22 +104,34 @@ export interface KnowledgeRead {
 
 /** Thrown by `saveText` when `expectedVersion` is no longer current. */
 export interface KnowledgeVersionConflict {
-  kind: 'version-conflict';
+  kind: "version-conflict";
   currentVersion: string;
 }
 
-/** Host adapter. OpenKit and omni each implement this and nothing else. */
+/** The desktop adapter is the only host surface used by the knowledge browser. */
 export interface KnowledgeClient {
   list(parentId: string | null, cursor?: string): Promise<KnowledgeListPage>;
-  read(id: string): Promise<KnowledgeRead>;
-  search(query: string, cursor?: string): Promise<KnowledgeSearchPage>;
-  saveText(id: string, body: string, expectedVersion: string): Promise<{ version: string }>;
-  importFile(parentId: string | null, file: Blob): Promise<KnowledgeNode>;
+  read(id: string, revision?: string): Promise<KnowledgeRead>;
+  search(query: Search): Promise<KnowledgeSearchPage>;
+  history(path: string): Promise<PageHistory>;
+  refresh(): Promise<{ complete: boolean; files: number }>;
+  /** Stage an unapproved candidate. Only native Save can start the operation. */
+  saveText(
+    read: KnowledgeRead | null,
+    body: string | null,
+    dirty: boolean,
+    started: (settled: Promise<Saved>) => void,
+  ): void;
+  importFile(): Promise<{ node: KnowledgeNode; bytes: number }>;
+  chooseLibrary(): void;
+  appearance(mode: string): void;
+  composition(active: boolean): void;
+  external(url: string): void;
 }
 
 /** True when `saveText` rejected because the page version moved. */
 export function isKnowledgeVersionConflict(error: unknown): error is KnowledgeVersionConflict {
-  if (typeof error !== 'object' || error === null) return false;
+  if (typeof error !== "object" || error === null) return false;
   const record = error as { kind?: unknown; currentVersion?: unknown };
-  return record.kind === 'version-conflict' && typeof record.currentVersion === 'string';
+  return record.kind === "version-conflict" && typeof record.currentVersion === "string";
 }

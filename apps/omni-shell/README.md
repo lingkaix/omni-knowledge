@@ -1,42 +1,64 @@
 # Omni shell
 
-The `shell/` crate runs the NSH 0.8.1 reader window for Omni Knowledge and sends its messages through the selected-library bridge.
-The shell loads an inline HTML document and serves the compiled reader JavaScript and CSS through NSH's WebView URL-scheme handler on Linux and macOS.
-The handler reads the exact bundle bytes embedded in the binary and can serve only those two assets.
+The NSH 0.8.1 window embeds the React reader and its stylesheet on Linux and macOS.
+The WebView loads only the two packaged assets through the native URL scheme.
+The [desktop design guide](../../DESIGN.md) defines presentation and keyboard behavior.
 
-`nsh package` in `shell/` builds the Linux directory and `.tar.gz`, and the macOS `.app`. The workflow `.github/workflows/omni-ui-shell.yml` wraps the `.app` in an unsigned ad-hoc disk image and does not launch the Mac app. Linux linking needs WebKitGTK 6.0.
+## Open a library
 
-The download directory contains both archives, `LICENSE`, `NOTICES.txt`, `LAUNCH.txt`, and `SHA256SUMS`. Check it from that directory with `sha256sum -c SHA256SUMS`. The launch line names one library root: `OmniKnowledge --root /absolute/path/to/library`. This downloaded reader hides Import and Edit. The separate editor bundle shows both controls; the packaged reader URL handler does not serve that bundle.
+Run `OmniKnowledge --root /absolute/path/to/library` to select a library for one launch.
+Without that option, the shell uses `OMNI_LIBRARY`, then the last successful folder choice.
+File → Open Library and **Switch library** use the same native folder picker.
+The picker validates a library before opening it. It never creates one.
+Cancel keeps the original library. A failed switch shows the reason without unloading the editor.
 
-`OmniKnowledge --root` selects that root for that launch. Without `--root` or `OMNI_LIBRARY`, the shell reopens the library last chosen in its native folder picker. If none is remembered or it cannot be loaded, the shell shows an Open library screen. The File menu's Open Library item and the page's Switch library button open the picker again. Picker choices are remembered in `library.json` under the platform application-support configuration directory (`~/Library/Application Support/dev.omniknowledge.shell/` on macOS, `$XDG_CONFIG_HOME/dev.omniknowledge.shell/` or `~/.config/dev.omniknowledge.shell/` on Linux). A load failure names the path and whether it is missing, is not an Omni library, or has no permission.
+The shell stores the last choice in `library.json` under the application support directory.
+On macOS, this is `~/Library/Application Support/dev.omniknowledge.shell/`.
+On Linux, this is `$XDG_CONFIG_HOME/dev.omniknowledge.shell/` or `~/.config/dev.omniknowledge.shell/`.
+A switch rejects old requests and clears visible content.
+An interrupted draft stays in window memory with its original root, library ID, page, revision and line endings.
+Reopen that page to restore a draft after access and identity checks. Closing the window discards the drafts.
 
-When a different valid library is chosen, the shell tells the already loaded reader the new canonical root instead of depending on a page navigation. The reader rejects unanswered requests from the old root, clears the list, search, selection, and editor state, and loads the new root. An unsaved editor draft stays only in memory under the root and page where the edit began; returning to that root and reopening the page restores it with its original accepted revision, so a later save cannot cross into the other root. Closing the window discards it.
+## Read and search
 
-The shell supplies the semantic color variables and system font required by the shared knowledge component stylesheet. The packaged Linux bridge proves from the running WebView that `reader.css` computed the shared grid and control styles; a missing stylesheet or missing host variables fails that job.
+Browse direct children, including the declared `pages/` or `wiki/` root.
+The bridge obtains governed pages from accepted History and labels other admitted text as a source.
+Facts and History use the selected page. History omits author and committer identities.
+Earlier revisions remain read-only and require current access.
+Formatted reading keeps the original header out of the prose. It does not load external images or execute HTML.
 
-The browser lists direct folder children rather than flattening the library. It opens `raw`, the declared text root, and their child folders through native Browse. Internal writer state such as `journal` is not a browsable document. The page reads `raw/hello.md` and shows it as `ungoverned_source` when a library is open. A file under the declared text root is not read and is not labeled published. `linux-packaged-bridge` launches the Linux ELF under Xvfb. `OMNI_BRIDGE_DISCONNECT` makes that job fail.
+Use the same search field for full text, regular expressions, literal text, filenames and exact tags.
+Separate alternatives with commas. **Require all tags** applies before the native result limit.
+The desktop starts with eligible governed pages. Include sources or inactive pages explicitly.
+The results show the applied conditions and coverage. **Clear search** returns to the tree.
+Only **Refresh index** requests a lexical refresh. Embeddings stay off. An incomplete refresh does not publish a replacement generation.
+Choose System, Light or Dark under **Settings**. The choice lasts for the window.
 
-In the editor bundle, Import copies a browser-selected file through the same in-process bridge into the existing native `KnowledgeBase::import` owner. The browser sends exact bytes as hexadecimal inside the existing bounded message; the bridge stages them only in a private temporary directory before calling that owner. The owner copies the file into `raw/` without overwriting. A same-name import is refused and the pre-existing original remains byte-for-byte intact. After a successful import the component refreshes and opens the real `raw` parent instead of inserting the node into whichever authored folder or search result is visible.
+## Native actions
 
-Grep and tag intersection call native search for this library. A hit is a native grep file that has every requested tag. The reply reports the native limit and coverage. The reader does not scan bodies or parse tags. The lifecycle field filter stays off the page until the query projection exists, and only then does it call the query owner.
-A grep with no tags returns each file that contains the text and omits each file that does not.
-Tag intersection keeps a file that has every requested tag and omits a file that misses one.
+The downloaded reader has no Edit or Import control.
+A separate editor build uses a native file picker to copy one bounded file into `raw/` through the existing import owner.
+A collision leaves the existing original intact. A successful copy opens the actual parent. Indexing is separate.
 
-Refresh calls the native refresh owner for this library. Embeddings stay off. The reader does not build an index. A refresh that hits the native wall-time budget is incomplete, and search keeps serving the previous generation.
-The Settings screen's Refresh index control is that call. A complete refresh shows the published file count, and a file written after the previous generation becomes searchable only then.
+The native host must advertise a complete eligible page and a byte-preserving writer before the editor can offer Edit.
+The shell keeps native Edit disabled pending that writer integration under [the Save contract](../../DESIGN.md#96-edit-and-conflict-omni).
+The editor stages the exact draft and accepted base. Only the native Save control or its menu shortcut can authorize publication.
+The same selected bridge library binds and consumes that command once. Incoming page messages cannot approve a write.
+A conflict retains the draft. Compare the winning revision before reconciling.
+The success receipt identifies the accepted revision, content digest, whether it changed and the automatic marks supplied by the writer.
 
-The editor's native Save action can bind an exact `saveText` message with `ui_bridge::bind_curator` on the selected bridge library.
-Send the approved message to `ui_bridge::answer` with `library_id`, the logical `page_id` from the published read, `expected_version` set to the accepted OID, and `body` set to the full authored Markdown.
-The writer validates the complete frontmatter and body candidate and applies changed bytes through the confirmed History and Storage integration.
-The reply reports the accepted `version`, its `content_digest` and whether it `changed`.
-A stale save returns `kind: "version-conflict"`, `currentVersion` and the unchanged draft.
-The reader build keeps Edit hidden. A WebView message cannot issue native approval.
+## Build the two editions
 
-Selecting a row also sends the read-only `history` page message for that path.
-For an accepted page, the reply rows contain only `commit`, Unix `time`, and affected `paths` from the existing History owner.
-The fixed outcomes `absent`, `denied`, and `failed` stay distinct on the bridge and in the History panel.
-Author and committer names and emails never enter the bridge payload or the panel.
+Use Node.js 26 with esbuild 0.28.2, React and React DOM 19.3.1, Scheduler 0.28.0 and Marked 18.0.11.
+Make those exact modules available to Node through the module search path or `NODE_PATH`.
+From the repository root, run `node apps/omni-shell/reader/build.mjs OUTPUT_DIRECTORY` with a disposable directory for a local check.
+The build reads `reader.tsx` for both editions and resolves the editor capabilities only in the editor build.
+It embeds the repository mark and [dependency notices](reader/THIRD_PARTY.md). No network fetch is needed at runtime.
+Only the final integration build writes `reader/dist`. Update the successor hash in `reader/PIN` and the matching pin in `page/src/lib.rs` from the final `KnowledgeBrowser.tsx`.
 
-## Reader bundle rebuild
-
-The compiled bundles are committed because the shell embeds their exact bytes. Use the pinned module cache, then run esbuild from `reader/` with `reader.tsx` as the entry, `--bundle --minify --format=iife --platform=browser --jsx=automatic`. Build `dist/reader.js` with `capabilities.ts`, temporarily copy `capabilities.editor.ts` over that module for `dist/editor.js`, restore the reader capability file, and remove the duplicate `dist/editor.css` esbuild emits. After changing `KnowledgeBrowser.tsx`, update the `successor-browser` SHA-256 in `reader/PIN` and the matching HTML pin in `page/src/lib.rs`.
+In `shell/`, run `nsh package` for the reader or `OMNI_SHELL_EDITION=editor nsh package` for the editor.
+Linux linking requires WebKitGTK 6.0. The [shell workflow](../../.github/workflows/omni-ui-shell.yml) packages a Linux archive and an unsigned macOS disk image per edition.
+The reader download includes checksums and the launch line. Run `sha256sum -c SHA256SUMS` in the download directory.
+The Linux packaged bridge check uses a synthetic library under Xvfb. Only `OMNI_BRIDGE_PROOF` requests the fixture echo.
+The disconnected run must fail to receive that echo. `OMNI_STYLE_PROOF` checks the live grid and search field.
+These checks do not establish native input or macOS behavior.

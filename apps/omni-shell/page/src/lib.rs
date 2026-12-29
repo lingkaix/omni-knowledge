@@ -1,6 +1,6 @@
 //! Shell pages. The reader asks for library content through the shell bridge.
 //!
-//! These pages have no Import control and no Edit control.
+//! The package selects the reader or editor capability at build time.
 
 /// Scheme served by the shell for its bundled reader assets.
 pub const READER_SCHEME: &str = "omni-reader";
@@ -20,8 +20,7 @@ pub fn bundled_document() -> String {
 
 /// HTML for one remembered or launch-selected library.
 ///
-/// The library string changes the document when the user switches libraries, so the WebView
-/// starts the reader again instead of keeping rows from the previous library.
+/// The desktop supplies an empty key and sends each root change in the same document.
 pub fn bundled_reader_document(library: &str) -> String {
     document_at(READER_ASSET_BASE, library)
 }
@@ -39,6 +38,7 @@ pub fn bundled_open_library_document(problem: Option<&str>) -> String {
         .replace("{{problem}}", &problem)
 }
 
+/// Insert the escaped root and asset prefix into the common reader page.
 fn document_at(asset_base: &str, library: &str) -> String {
     DOCUMENT
         .replace("{{asset_base}}", asset_base)
@@ -73,7 +73,7 @@ pub fn with_request_id(request: &str, reply: String) -> String {
 
 const DOCUMENT: &str = r#"<!DOCTYPE html>
 <html lang="en">
-<head><meta charset="utf-8"><title>Omni Knowledge</title>
+<head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><title>Omni Knowledge</title>
 <meta name="omni-library" content="{{library}}">
 <link rel="stylesheet" href="{{asset_base}}reader.css">
 </head>
@@ -85,7 +85,7 @@ const DOCUMENT: &str = r#"<!DOCTYPE html>
   var attempts = 0;
   function postStyleProof() {
     var root = document.querySelector('.knowledge-ui');
-    var control = document.querySelector('.knowledge-ui input, .knowledge-ui button');
+    var control = document.querySelector('#omni-query');
     if (!root || !control) {
       attempts += 1;
       if (attempts < 100) window.setTimeout(postStyleProof, 50);
@@ -112,7 +112,7 @@ const DOCUMENT: &str = r#"<!DOCTYPE html>
 
 const OPEN_DOCUMENT: &str = r#"<!DOCTYPE html>
 <html lang="en">
-<head><meta charset="utf-8"><title>Open library | Omni Knowledge</title>
+<head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><title>Open library | Omni Knowledge</title>
 <link rel="stylesheet" href="{{asset_base}}reader.css">
 </head>
 <body>

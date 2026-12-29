@@ -5,26 +5,19 @@ export interface AcceptedView {
 }
 
 /**
- * The editing view folds CRLF to LF and leaves a lone CR as a character.
+ * The textarea folds CRLF and lone CR to LF. Record each original terminator.
  * `styles` has one entry per LF, the terminator that produced it.
  */
 export function openAccepted(accepted: string): AcceptedView {
   const styles: string[] = [];
-  let draft = "";
-  for (let index = 0; index < accepted.length; index += 1) {
-    if (accepted.startsWith("\r\n", index)) {
-      draft += "\n";
-      styles.push("\r\n");
-      index += 1;
-    } else {
-      const character = accepted[index] ?? "";
-      draft += character;
-      if (character === "\n") styles.push("\n");
-    }
-  }
+  const draft = accepted.replace(/\r\n?|\n/g, (ending) => {
+    styles.push(ending);
+    return "\n";
+  });
   return { draft, styles };
 }
 
+/** Count displayed line breaks inside a half-open UTF-16 range. */
 function countNewlines(text: string, from: number, to: number): number {
   let count = 0;
   for (let index = from; index < to; index += 1) {
@@ -44,11 +37,12 @@ export function applyDelimiterEdit(
   previous: string,
   next: string,
   caret: number,
+  start?: number,
 ): string[] {
   let suffix = next.length - caret;
   if (suffix < 0) suffix = 0;
   if (suffix > previous.length) suffix = previous.length;
-  const cap = Math.min(caret, previous.length - suffix);
+  const cap = Math.min(start ?? caret, caret, previous.length - suffix);
   let prefix = 0;
   while (prefix < cap && previous[prefix] === next[prefix]) prefix += 1;
   const deleteEnd = previous.length - suffix;
@@ -85,7 +79,8 @@ export function recallDraft(history: readonly DraftMark[], draft: string): strin
 }
 
 /**
- * Prefer an exact earlier draft over a splice.
+ * Use the pre-input selection to distinguish a replacement from a shared prefix.
+ * Restore a prior mark only for history. Ambiguous normalized text must not pick a delimiter.
  * Undo and redo with no matching draft return null styles and leave history unchanged.
  */
 export function delimiterChange(
@@ -94,15 +89,35 @@ export function delimiterChange(
   next: string,
   caret: number,
   inputType: string,
+  selection?: readonly [number, number],
 ): { styles: string[] | null; history: DraftMark[] } {
-  const recalled = recallDraft(history, next);
-  if (recalled) {
-    return { styles: recalled, history: rememberDraft(history, { draft: next, styles: recalled }) };
-  }
+  const refused = { styles: null, history: history.slice() };
   if (inputType === "historyUndo" || inputType === "historyRedo") {
-    return { styles: null, history: history.slice() };
+    const styles = recallDraft(history, next);
+    if (
+      !styles ||
+      history.some(
+        (mark) =>
+          mark.draft === next &&
+          (mark.styles.length !== styles.length || mark.styles.some((s, i) => s !== styles[i])),
+      )
+    )
+      return refused;
+    return { styles, history: rememberDraft(history, { draft: next, styles }) };
   }
-  const styles = applyDelimiterEdit(previous.styles, previous.draft, next, caret);
+  const end = previous.draft.length - (next.length - caret);
+  if (caret < 0 || caret > next.length || end < 0 || previous.draft.slice(end) !== next.slice(caret))
+    return refused;
+  if (
+    selection &&
+    selection[0] !== selection[1] &&
+    (end !== selection[1] ||
+      caret < selection[0] ||
+      next.slice(0, selection[0]) !== previous.draft.slice(0, selection[0]))
+  )
+    return refused;
+  const styles = applyDelimiterEdit(previous.styles, previous.draft, next, caret, selection?.[0]);
+  if (reconstructDraft(next, styles) === null) return refused;
   return { styles, history: rememberDraft(history, { draft: next, styles }) };
 }
 
@@ -112,7 +127,7 @@ export function delimiterChange(
  */
 export function reconstructDraft(draft: string, styles: readonly string[]): string | null {
   const breaks = countNewlines(draft, 0, draft.length);
-  if (styles.length !== breaks) return null;
+  if (styles.length !== breaks || styles.some((s) => !["\n", "\r", "\r\n"].includes(s))) return null;
   let rebuilt = "";
   let style = 0;
   for (let index = 0; index < draft.length; index += 1) {
@@ -123,6 +138,6 @@ export function reconstructDraft(draft: string, styles: readonly string[]): stri
       rebuilt += draft[index] ?? "";
     }
   }
-  if (rebuilt.replace(/\r\n/g, "\n") !== draft) return null;
+  if (rebuilt.replace(/\r\n?/g, "\n") !== draft) return null;
   return rebuilt;
 }
