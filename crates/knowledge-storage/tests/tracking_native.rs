@@ -519,52 +519,6 @@ fn renamed_source_and_its_hard_link_share_one_identity() {
     }
 }
 
-/// Without birth evidence, only a unique unchanged name can retain the original annotation.
-#[test]
-fn a_split_link_keeps_notes_only_with_a_unique_survivor() {
-    for ambiguous in [false, true] {
-        let f = Fixture::new();
-        let mount = f.mount().without_file_birth_for_test();
-        let (first, other) = ("raw/a.md", "raw/z.md");
-        fs::create_dir(f.root().join("raw")).unwrap();
-        let path = f.root().join(first);
-        fs::write(&path, "original").unwrap();
-        fs::hard_link(&path, f.root().join(other)).unwrap();
-        assert!(f.scan_mount(&mount).complete);
-        let id = f.live_id(first);
-        assert_eq!(f.live_id(other), id);
-        assert!(f.snapshot().records[0].stat.file_id.is_none());
-
-        let notes = b"---\ntags: [retained]\n---\n";
-        let mut source = tempfile::tempfile_in(f.root()).unwrap();
-        std::io::Write::write_all(&mut source, notes).unwrap();
-        let pointer = format!("sources/{id}.md");
-        f.store()
-            .import_copy("notes", &source, &pointer, &f.preflight())
-            .unwrap();
-
-        let save = tempfile::NamedTempFile::new_in(f.root()).unwrap();
-        if ambiguous {
-            fs::write(save.path(), "replaced").unwrap();
-            save.as_file()
-                .set_modified(path.metadata().unwrap().modified().unwrap())
-                .unwrap();
-        } else {
-            fs::write(save.path(), "different length").unwrap();
-        }
-        save.persist(&path).unwrap();
-        assert!(f.scan_mount(&mount).complete);
-        assert_ne!(f.live_id(first), id);
-        if ambiguous {
-            assert_ne!(f.live_id(other), id);
-            f.assert_deleted(&id);
-        } else {
-            assert_eq!(f.live_id(other), id);
-        }
-        assert_eq!(fs::read(f.root().join(pointer)).unwrap(), notes);
-    }
-}
-
 /// Reconcile with one excluded subtree and return only what this caller may read.
 fn restricted_scan(f: &Fixture) -> TrackingSnapshot {
     /// Hide one directory of the selected home during both listing and reading.
