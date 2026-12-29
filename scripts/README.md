@@ -6,6 +6,7 @@ Read [the root guide](../README.md) and [toolchain](../docs/toolchain.md) first.
 ## Deterministic CI Gate
 
 All modes reject retired file-tracking projection, journal and checkpoint paths before running commands.
+They also reject the retired Rust symbol `attribute_page` because a text-only result loses the automatic corrections for a save.
 
 `python3 scripts/gate.py self-test` admits command success, deliberate failure, timeout, and test-accounting refusals with stable stand-ins.
 It does not prove product behavior.

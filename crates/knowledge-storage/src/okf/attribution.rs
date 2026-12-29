@@ -4,7 +4,7 @@ use super::{
     Convention, K_REVIEW_STATE, MAX_YAML_BYTES, Mapping, Value, is_page_path, mapping_list,
     okf_timestamp_value, split_document, yaml,
 };
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 
 /// Trusted actor identity stamped by the owning publication boundary into OKF 0.3 `generated.by`.
@@ -116,18 +116,136 @@ impl std::fmt::Display for AttributionError {
 
 impl std::error::Error for AttributionError {}
 
-/// Applies trusted OKF 0.3 authorship stamping and human-verification guards before proposal diffing.
-///
-/// For `Convention::V0_2` and reserved OKF navigation/log pages (`index.md`, `log.md`), this returns
-/// `content` unchanged. For `Convention::V0_3` concept pages:
-/// - Unchanged bytes or edits differing only in Core-owned `generated.by`, `generated.at`, or
-///   `x-openkit-review-state` return the exact `previous_content` unchanged.
-/// - Meaningful edits by non-human actors refuse any added or altered `human:` entry in `verified`
-///   with `verified.human_actor_forbidden`.
-/// - Meaningful edits stamp `generated.by`, `generated.at` (RFC 3339 UTC with millisecond precision),
-///   and `x-openkit-review-state` while retaining unknown keys inside `generated`, all unknown
-///   top-level/nested frontmatter extensions, and exact body bytes.
-pub fn attribute_page(
+/// A scalar substitution made by the trusted owner during this human save.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AutomaticMark {
+    /// Qualified name of the owned scalar.
+    pub field: &'static str,
+    /// Decoded value from the approved submission.
+    pub submitted: String,
+    /// Decoded value in the final text.
+    pub saved: String,
+}
+
+/// Final candidate bytes and the actual automatic corrections to a direct human edit.
+#[derive(Debug, PartialEq, Eq)]
+pub struct AttributedPage {
+    /// Full document for the candidate digest and diff.
+    pub text: String,
+    /// At most one change per owned field. A correction can leave the base unchanged.
+    pub automatic_marks: Vec<AutomaticMark>,
+}
+
+impl AttributedPage {
+    /// Keep final text with no automatic human edit, including an exact restore.
+    pub fn unmarked(text: String) -> Self {
+        Self {
+            text,
+            automatic_marks: Vec::new(),
+        }
+    }
+}
+
+/// Fixed refusal when the submitted layout cannot safely carry an automatic correction.
+pub const UNSAFE_ATTRIBUTION: AttributionError = AttributionError {
+    code: "attribution_unsafe",
+    field: "frontmatter",
+};
+
+/// Locate only the three owned values in an already validated, bounded header.
+/// A decoded but unborrowed value can stay unchanged. It cannot authorize a splice.
+#[derive(serde::Deserialize)]
+struct Submitted<'a> {
+    #[serde(borrow)]
+    generated: Authorship<'a>,
+    #[serde(borrow, rename = "x-openkit-review-state")]
+    state: Cow<'a, str>,
+}
+
+/// Keep nested generated values separate from verified events and extension fields.
+#[derive(serde::Deserialize)]
+struct Authorship<'a> {
+    #[serde(borrow)]
+    by: Cow<'a, str>,
+    #[serde(borrow)]
+    at: Cow<'a, str>,
+}
+
+/// Replace only proven payload ranges. Reparse against the intended mapping to detect
+/// aliases that would also change an extension or a verification event.
+fn human_edit(
+    header: &str,
+    body: &str,
+    expected: &Mapping,
+) -> Result<AttributedPage, AttributionError> {
+    let input: Submitted<'_> = serde_yaml::from_str(header).map_err(|_| UNSAFE_ATTRIBUTION)?;
+    let generated = expected
+        .get("generated")
+        .and_then(Value::as_mapping)
+        .ok_or(UNSAFE_ATTRIBUTION)?;
+    let mut edits = Vec::new();
+    for (field, value, target) in [
+        ("generated.by", input.generated.by, generated.get("by")),
+        ("generated.at", input.generated.at, generated.get("at")),
+        (K_REVIEW_STATE, input.state, expected.get(K_REVIEW_STATE)),
+    ] {
+        let saved = target.and_then(Value::as_str).ok_or(UNSAFE_ATTRIBUTION)?;
+        if value == saved {
+            continue;
+        }
+        let Cow::Borrowed(submitted) = value else {
+            return Err(UNSAFE_ATTRIBUTION);
+        };
+        let start = submitted
+            .as_ptr()
+            .addr()
+            .checked_sub(header.as_ptr().addr())
+            .ok_or(UNSAFE_ATTRIBUTION)?;
+        let end = start
+            .checked_add(submitted.len())
+            .ok_or(UNSAFE_ATTRIBUTION)?;
+        if submitted.is_empty() || header.get(start..end) != Some(submitted) {
+            return Err(UNSAFE_ATTRIBUTION);
+        }
+        edits.push((
+            start..end,
+            AutomaticMark {
+                field,
+                submitted: submitted.to_owned(),
+                saved: saved.to_owned(),
+            },
+        ));
+    }
+    edits.sort_by_key(|(range, _)| range.start);
+    let mut text = header.to_owned();
+    let mut boundary = header.len();
+    for (range, mark) in edits.iter().rev() {
+        if range.end > boundary {
+            return Err(UNSAFE_ATTRIBUTION);
+        }
+        text.replace_range(range.clone(), &mark.saved);
+        boundary = range.start;
+    }
+    if text.len() > MAX_YAML_BYTES {
+        return Err(AttributionError {
+            code: "okf.yaml_too_large",
+            field: "frontmatter",
+        });
+    }
+    if &yaml::mapping(&text, Convention::V0_3).map_err(|_| UNSAFE_ATTRIBUTION)? != expected {
+        return Err(UNSAFE_ATTRIBUTION);
+    }
+    Ok(AttributedPage {
+        text: format!("---\n{text}\n---\n{body}"),
+        automatic_marks: edits.into_iter().map(|(_, mark)| mark).collect(),
+    })
+}
+
+/// Apply the trusted actor, review state and clock to a meaningful OKF 0.3 page edit.
+/// Preserve the submitted layout for human saves and the original marks for equal meaning.
+/// Refuse unprovable human substitutions and non-human changes to human verification.
+/// OKF 0.2, index and log pages pass through without substitutions.
+pub fn prepare_page_attribution(
     convention: Convention,
     path: &str,
     content: &str,
@@ -135,9 +253,9 @@ pub fn attribute_page(
     review_state: ReviewState,
     previous_content: Option<&str>,
     now: OffsetDateTime,
-) -> Result<String, AttributionError> {
+) -> Result<AttributedPage, AttributionError> {
     if convention == Convention::V0_2 {
-        return Ok(content.to_owned());
+        return Ok(AttributedPage::unmarked(content.to_owned()));
     }
     if !is_page_path(path) {
         return Err(AttributionError {
@@ -147,7 +265,7 @@ pub fn attribute_page(
     }
     let filename = path.rsplit('/').next().unwrap_or_default();
     if matches!(filename, "index.md" | "log.md") {
-        return Ok(content.to_owned());
+        return Ok(AttributedPage::unmarked(content.to_owned()));
     }
     let generated_by = actor.generated_by()?;
     let (frontmatter, body) = split_document(content).map_err(|code| AttributionError {
@@ -173,14 +291,17 @@ pub fn attribute_page(
     if let Some(previous) = previous_content
         && content == previous
     {
-        return Ok(previous.to_owned());
+        return Ok(AttributedPage::unmarked(previous.to_owned()));
     }
     if let Some((previous, prev_fields, prev_body)) = &previous_parsed
         && without_core_owned_attribution(prev_fields)
             == without_core_owned_attribution(&next_fields)
         && *prev_body == body
     {
-        return Ok((*previous).to_owned());
+        return match actor {
+            Actor::Human(_) => human_edit(frontmatter, body, prev_fields),
+            Actor::NonHuman(_) => Ok(AttributedPage::unmarked((*previous).to_owned())),
+        };
     }
     assert_no_agent_human_verified_change_fields(
         previous_parsed.as_ref().map(|(_, fields, _)| fields),
@@ -208,6 +329,10 @@ pub fn attribute_page(
         Value::String(K_REVIEW_STATE.to_owned()),
         Value::String(review_state.as_str().to_owned()),
     );
+    if matches!(actor, Actor::Human(_)) {
+        return human_edit(frontmatter, body, &next_fields);
+    }
+    // Retained non-human proposals must reproduce their original bytes at the retained time.
     let mut serialized =
         serde_yaml::to_string(&Value::Mapping(next_fields)).map_err(|_| AttributionError {
             code: "okf.invalid_yaml",
@@ -229,7 +354,9 @@ pub fn attribute_page(
         code,
         field: "frontmatter",
     })?;
-    Ok(format!("---\n{serialized}---\n{body}"))
+    Ok(AttributedPage::unmarked(format!(
+        "---\n{serialized}---\n{body}"
+    )))
 }
 
 /// Refuses any non-human edit or restore that introduces or modifies a `human:` entry in `verified`.
