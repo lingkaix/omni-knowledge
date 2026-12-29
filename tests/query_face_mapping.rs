@@ -1647,14 +1647,35 @@ fn public_native_reply_rechecks_writes_and_collects_after_flush_failure() {
             0
         );
         assert_eq!(account_reservation(), baseline);
+
+        // CLI diagnostics have a separate consumer after successful stdout delivery.
+        let mut stderr = Vec::new();
+        let result = host.with_query(&miss, |reply| {
+            let mut stdout = Vec::new();
+            reply.write_search(&mut stdout).unwrap();
+            let search: omni_service::SearchResult = serde_json::from_slice(&stdout).unwrap();
+            assert!(search.groups[0].files.is_empty());
+            fs::write(root.join("raw/second.jsonl"), "changed after stdout\n").unwrap();
+            reply.write_index_notice(&mut stderr)
+        });
+        assert!(result.is_err(), "notice no longer has a current source");
+        assert!(stderr.is_empty(), "stale source reached stderr");
+        assert_eq!(
+            Account::current()
+                .unwrap()
+                .status()
+                .unwrap()
+                .queue
+                .unsettled,
+            0
+        );
+        assert_eq!(account_reservation(), baseline);
         return;
     }
     let fixture = Fixture::new();
-    fs::write(
-        fixture.root.join("raw/events.jsonl"),
-        "entry\n".repeat(3000),
-    )
-    .unwrap();
+    for path in ["raw/events.jsonl", "raw/second.jsonl"] {
+        fs::write(fixture.root.join(path), "entry\n".repeat(3000)).unwrap();
+    }
     fixture.index(&fixture.root);
     let mut command = Command::new(std::env::current_exe().unwrap());
     fixture.environment(&mut command);
