@@ -14,7 +14,6 @@ use knowledge_storage::ORIGINAL_BUDGET;
 use knowledge_storage::{Preflight, ReconcileOptions, Schedule, Store, WriteContext, WritePolicy};
 use omni_service::{ErrorCode, Id, RelativePath, authority::Permit};
 use rustix::{
-    event::{self, PollFd, PollFlags, Timespec},
     fs::{self, Mode, OFlags},
     process::getpgrp,
     termios::{QueueSelector, tcflush, tcgetpgrp},
@@ -194,16 +193,6 @@ fn confirm(root: &Path, path: &RelativePath, request: &Capture) -> std::io::Resu
     tcflush(&tty, QueueSelector::IFlush)?;
     write!(tty, "Type {answer} to register: ")?;
     tty.flush()?;
-    let mut poll = [PollFd::new(&tty, PollFlags::IN)];
-    let timeout = Timespec {
-        tv_sec: 120,
-        tv_nsec: 0,
-    };
-    if event::poll(&mut poll, Some(&timeout))? == 0 || !poll[0].revents().contains(PollFlags::IN) {
-        return Err(refusal());
-    }
-    let mut response = [0; 32];
-    let count = tty.read(&mut response)?;
     if &response[..count] == format!("{answer}\n").as_bytes() && tcgetpgrp(&tty)? == getpgrp() {
         Ok(())
     } else {
