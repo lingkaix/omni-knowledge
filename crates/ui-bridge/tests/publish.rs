@@ -422,6 +422,11 @@ fn save_requires_a_native_session_bound_to_the_exact_request() {
                 &fixture.library,
                 "../cited"
             ));
+            assert!(!CuratorSave::can_bind(
+                &fixture.home.join("pages"),
+                &fixture.library,
+                PAGE
+            ));
             assert!(CuratorSave::can_bind(&fixture.home, &fixture.library, PAGE));
             refuses(&answer(&bridge, &message), "owner_required");
             assert_eq!(fixture.journal(), before);
