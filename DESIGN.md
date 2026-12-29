@@ -1,7 +1,7 @@
 ---
 name: Omni Knowledge Desktop UI
 kind: design.md
-status: Draft
+status: Accepted
 updated: 2026-12-30
 canonical: Root guide for presentation in the Omni Knowledge NSH shell
 sources:
@@ -83,7 +83,8 @@ tokens:
 
 # Omni Knowledge — Design Guide (DESIGN.md)
 
-**Draft for design review.** This guide specifies presentation and interaction in the NSH desktop shell on Linux and macOS.
+The product owner accepted this guide on 2026-12-30 for the NSH desktop shell on Linux and macOS.
+It governs presentation and interaction. Acceptance does not establish implementation or platform qualification.
 The [product requirements](docs/specs/product.md) and the domain contracts in §17 own behavior, access, durable data and recovery.
 The [shell guide](apps/omni-shell/README.md) describes what runs today.
 This design leaves the retained native desktop and its requirements intact.
@@ -95,7 +96,7 @@ This design leaves the retained native desktop and its requirements intact.
 Omni Knowledge lets people read original files and curate Open Knowledge Format (OKF) Markdown pages in a local library.
 Start in the library or offer **Open library**.
 From a passage, a reader needs to know where it came from, whether it still applies and what replaced it.
-A curator needs to see exactly what will change before publishing.
+A curator can save a direct edit in one step and must inspect a proposal before publishing it.
 
 ```text
 Library → folder or search result → page at a revision → facts, links and History
@@ -123,7 +124,7 @@ Library → proposal → inspected changes → human confirmation → published 
 Use one 240px sidebar with the green Home mark, the library name and **Switch library**.
 Show Browse, Rules and Review above the folder tree, Import beside the tree and Settings at the foot.
 Use the same sidebar for Settings with **Back to app**, Appearance and Index.
-Keep the primary search row at the top of the workspace, available when the sidebar closes.
+Keep one search row at the top of the workspace, available when the sidebar closes. Use it for every search method and filter.
 The compact bottom row identifies the selected library and shows index status, known age and the explicit refresh action.
 Settings presents the same index action in context.
 
@@ -427,15 +428,18 @@ A normalized text control value alone cannot reconstruct these bytes.
 If an edit or its history cannot be mapped exactly, keep the draft available to copy and block Save with the reason (D-003).
 
 Show Unsaved, Saving, Saved or the specific failure. Returning to the accepted bytes clears Unsaved.
-Before Save commits anything, show the exact proposed changes, including a distinct required attribution delta for meaningful OKF 0.3 edits.
-Identify the owner's changes to `generated.by`, `generated.at` and `x-openkit-review-state`.
-Preserve every unrelated byte even there. Withhold confirmation if preparing or installing the candidate rewrites other spans.
+For an ordinary human edit, **Save** publishes in one step through the trusted native `CuratorSave` operation.
+Offer **Review changes** beside Save as an optional comparison.
+Compare first if the person asks, the base moved or the candidate includes meaningful changes beyond the person's edits.
+Show those differences before proceeding. A moved base requires conflict resolution.
+Required automatic OKF 0.3 attribution alone does not add a confirmation step.
+Preserve every unrelated byte. Block Save if preparing or installing the candidate rewrites other spans.
 Unchanged content and exact historical restores retain the owner's original attribution under the [History rules](docs/specs/history.md).
-A changed candidate requires fresh inspection.
-
-Bind native curator approval to the exact command and inspected candidate through confirmed integration (§9.9).
+Bind the native action to the exact library, page, base and submitted text. Never reuse approval after a change.
+Proposal approval always requires the complete comparison in §9.9.
 One changed Save produces one accepted integration commit. An unchanged Save produces none.
-Report the accepted revision. If rereading fails, distinguish a confirmed save from an unavailable preview.
+After Save, report publication, revision and any automatic marks in one line. Put the details in Facts, including changes to `generated.by`, `generated.at` and `x-openkit-review-state`.
+If rereading fails, distinguish a confirmed save from an unavailable preview.
 On conflict retain the losing draft and original base, show the current revision and offer **Compare** and **Copy draft**.
 Show the winning text only after a permitted read. Allow explicit reconciliation against a freshly read base and a new confirmation.
 Never overwrite the winner, silently change the base or discard the draft on failure.
@@ -480,7 +484,7 @@ Give a missing, truncated, changed or outdated comparison a reason and block Pub
 An outdated proposal remains inspectable. Require a new current candidate and fresh inspection before approval.
 
 **Publish proposal** requires a human in a bound native session.
-Confirm that exact tuple against the current head and expected file versions through History's confirmed integration.
+Bind `confirm_merge` to that exact tuple against the current head and expected file versions through History's confirmed integration.
 A page message, agent proposal or previous approval cannot supply confirmation.
 Only report publication after the owner confirms the operation. Distinguish the recorded commit from whether the home still matches.
 Leaving Review makes no decision. Do not invent a rejection command.
@@ -577,7 +581,7 @@ Preserve native text selection, word movement, clipboard, undo and redo.
 | Up / Down, Home / End | Move in the focused tree or results, including the first and last row |
 | Right / Left | Expand or enter a tree branch / collapse or go to its parent. Move between tabs in a tab list. |
 | Enter / Space | Open the focused result or activate the focused control per native behavior. Enter submits search and inserts a newline in the editor. |
-| Mod+S | Start Save for the active eligible draft with the same confirmation as the button |
+| Mod+S | Save the active eligible draft with the same comparison rules as the button |
 | Escape | Dismiss the top transient surface or cancel confirmation. Never discard text or publish. |
 
 Let the input method editor (IME) own composition in every text field, including filters, subjects and the multiline editor.
