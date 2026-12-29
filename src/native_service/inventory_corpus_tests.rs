@@ -327,14 +327,8 @@ fn actual_corpus_m3_persists_and_publishes_all_sources_without_resident_body_or_
     let status = account.status().unwrap();
     let mut pressure = holding(
         status.memory_available,
-        if waiting {
-            status
-                .storage_available
-                .saturating_sub(if mode == "waiting-after-progress" {
-                    256 * 1024
-                } else {
-                    0
-                })
+        if mode == "waiting" {
+            status.storage_available
         } else {
             0
         },
@@ -345,6 +339,7 @@ fn actual_corpus_m3_persists_and_publishes_all_sources_without_resident_body_or_
         let mut waits = 0;
         let mut admitted_writes = 0;
         let mut at_wait = None;
+        let mut defer_pressure = mode == "waiting-after-progress";
         let lengths = || {
             [
                 "representations.data",
@@ -358,6 +353,18 @@ fn actual_corpus_m3_persists_and_publishes_all_sources_without_resident_body_or_
             if let NativeCorpusProgress::WriteAdmitted { bytes, available } = event {
                 assert!(available >= bytes + 64 * 1024);
                 admitted_writes += 1;
+                // Admission precedes the write. Only bytes already on the tape prove progress.
+                if defer_pressure && lengths()[0] > 0 {
+                    let remaining = Reservation {
+                        memory_bytes: 0,
+                        temporary_bytes: account.status().unwrap().storage_available,
+                    };
+                    assert!(matches!(
+                        pressure.grow(remaining).unwrap(),
+                        Decision::Ready(())
+                    ));
+                    defer_pressure = false;
+                }
             }
             if let NativeCorpusProgress::Waiting(reason) = event {
                 at_wait = Some(lengths());
