@@ -92,6 +92,32 @@ impl std::fmt::Display for CuratorSaveError {
 impl std::error::Error for CuratorSaveError {}
 
 impl CuratorSave {
+    /// Check the native owner and page ID for a current editor selection without granting approval.
+    /// The caller must also have a complete eligible page from the current governed read.
+    pub fn can_bind(root: &Path, library_id: &str, page_id: &str) -> bool {
+        editable_path(page_id).is_ok() && Self::selection(root, library_id).is_ok()
+    }
+
+    /// Open the selected owner for a readiness check or a native Save action.
+    /// Reject a missing root marker even if library discovery finds an ancestor.
+    fn selection(
+        root: &Path,
+        library_id: &str,
+    ) -> std::result::Result<(KnowledgeBase, LocalHistoryPolicy), CuratorSaveError> {
+        let kb = KnowledgeBase::open(root).map_err(|_| CuratorSaveError::Unavailable)?;
+        if kb.root != root.canonicalize().map_err(|_| CuratorSaveError::Unavailable)? {
+            return Err(CuratorSaveError::OwnerRequired);
+        }
+        let policy = select_policy(&kb).map_err(|_| CuratorSaveError::OwnerRequired)?;
+        if policy.context.library_id != library_id || !policy.context.writable {
+            return Err(CuratorSaveError::OwnerRequired);
+        }
+        if policy.context.text_root != "pages" {
+            return Err(CuratorSaveError::NotAPage);
+        }
+        Ok((kb, policy))
+    }
+
     /// Bind exact save data after the native shell receives the human's Save action.
     /// Only trusted in-process callers can issue this capability. Binding performs no Git or home writes.
     pub fn bind(
@@ -106,14 +132,7 @@ impl CuratorSave {
         }
         let path = editable_path(page_id)?;
         let expected = Oid::parse(expected_version).map_err(|_| CuratorSaveError::Invalid)?;
-        let kb = KnowledgeBase::open(root).map_err(|_| CuratorSaveError::Unavailable)?;
-        let policy = select_policy(&kb).map_err(|_| CuratorSaveError::OwnerRequired)?;
-        if policy.context.library_id != library_id || !policy.context.writable {
-            return Err(CuratorSaveError::OwnerRequired);
-        }
-        if policy.context.text_root != "pages" {
-            return Err(CuratorSaveError::NotAPage);
-        }
+        let (kb, policy) = Self::selection(root, library_id)?;
         Ok(Self {
             kb,
             policy,
