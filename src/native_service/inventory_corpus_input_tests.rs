@@ -104,6 +104,186 @@ fn inputs<'a>(
     pressure.finish().unwrap();
     prepared
 }
+/// Submit the actual controller quote and return the live delivery claim.
+fn submit_query(
+    query: &NativeTupleQuery,
+    id: &str,
+    max_files: u64,
+) -> (
+    knowledge_core::jobs::Submitted,
+    Arc<knowledge_core::jobs::Claim>,
+) {
+    let account = Account::current().unwrap();
+    let need = query.requirement_all().unwrap();
+    let submitted = query
+        .submit(NativeJobPlan {
+            operation_id: id,
+            job_id: id,
+            budget: Budget {
+                max_files,
+                max_bytes: 64 * 1024 * 1024,
+                max_millis: 60000,
+                max_memory_bytes: need.memory_bytes,
+            },
+            reservation: need,
+            priority: knowledge_core::jobs::Priority::Normal,
+            max_attempts: 1,
+        })
+        .unwrap();
+    let claim = Arc::new(account.queue().claim(Instant::now()).unwrap().unwrap());
+    (submitted, claim)
+}
+
+/// A surviving hit keeps its ID and path when its producer page changes or disappears.
+#[test]
+fn query_finds_surviving_sources_across_selections() {
+    const CASE: &str = "OMNI_QUERY_SELECTION";
+    let Ok(case) = std::env::var(CASE) else {
+        let mut failures = Vec::new();
+        for mode in [
+            "removed-bm25",
+            "removed-literal",
+            "restricted-bm25",
+            "restricted-literal",
+        ] {
+            let cache = tempfile::tempdir().unwrap();
+            fs::set_permissions(cache.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "native_service::inventory::tests::query_inputs::query_finds_surviving_sources_across_selections", "--nocapture"])
+                .env(CASE, mode)
+                .env("OMNI_CACHE_DIR", cache.path())
+                .output().unwrap();
+            if !output.status.success()
+                || !String::from_utf8_lossy(&output.stdout).contains("1 passed")
+            {
+                failures.push(format!(
+                    "{mode}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        return;
+    };
+    let (change, method) = case.split_once('-').unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let kb = KnowledgeBase::init(root, "Selection").unwrap();
+    let policy = LocalPolicy {
+        mode: wire::ExposureMode::ReadWrite,
+        sensitive: false,
+        excluded_paths: vec![],
+        transports: vec![wire::Transport::OwnerStdio],
+        http_hosts: vec![],
+        http_origins: vec![],
+    };
+    let (service, owner, _selection) =
+        NativeLibraryService::ordinary_local(kb, policy.clone()).unwrap();
+    let session = service.connect(TransportFacts::OwnerStdio).unwrap();
+    for n in 0..80 {
+        fs::write(root.join(format!("raw/item-{n}.md")), "ordinary text").unwrap();
+    }
+    // Choose from the real order. Neither directory order nor UUID allocation decides the witness.
+    let rows = {
+        let view = reconcile(
+            &service,
+            &owner,
+            refresh(&service, &session, false, "register"),
+        );
+        let page = view
+            .page(
+                0,
+                Budget {
+                    max_files: 1000,
+                    max_bytes: 8 << 20,
+                    max_millis: 60000,
+                    max_memory_bytes: 1 << 20,
+                },
+                holding(2 << 20, 0),
+            )
+            .unwrap();
+        assert!(page.complete() && page.issue().is_none());
+        page.into_sources()
+            .enumerate()
+            .filter_map(|(position, row)| {
+                let path = row.observation().stat.path.as_str();
+                path.starts_with("raw/item-")
+                    .then(|| (position, path.to_owned(), row.source_id().to_owned()))
+            })
+            .collect::<Vec<_>>()
+    };
+    let (position, path, id) = rows.iter().find(|row| row.0 >= 64).unwrap();
+    fs::write(root.join(path), "selectionword").unwrap();
+    knowledge_retrieval::KernelAdapter::initialize_runtime().unwrap();
+    publish(&service, &owner, &session, ("initial", "initial"));
+    // Remove enough early inputs to lose a whole page, or hide them only for this caller.
+    let mut policy = policy;
+    let displaced = if change == "removed" {
+        32
+    } else {
+        position - 63
+    };
+    for (_, early, _) in &rows[..displaced] {
+        if change == "removed" {
+            fs::remove_file(root.join(early)).unwrap();
+        } else {
+            policy
+                .excluded_paths
+                .push(wire::RelativePath::new(early).unwrap());
+        }
+    }
+    if change == "removed" {
+        drop(reconcile(
+            &service,
+            &owner,
+            refresh(&service, &session, false, "changed"),
+        ));
+    }
+    let (selected, _lease) = NativeLibraryService::ordinary_local_owned(
+        KnowledgeBase::open(root).unwrap(),
+        policy,
+        &owner,
+    )
+    .unwrap();
+    let session = selected.connect(TransportFacts::OwnerStdio).unwrap();
+    let files = 10_000;
+    let request = wire::decode_request(&serde_json::to_vec(&serde_json::json!({
+        "wire_version":1,"request_id":"selection","command":{"op":"query","query":{
+            "library_ids":[selected.library_id().as_str()],"keywords":["selectionword"],"methods":[method],
+            "required_tags":[],"case_sensitive":false,"limit":10,"image_query":null,
+            "budget":{"max_files":files,"max_bytes":"67108864","max_millis":60000,"max_memory_bytes":"536870912"}
+        }}
+    })).unwrap()).unwrap();
+    let permit = selected
+        .native_scope(&session, &request.command, None)
+        .unwrap();
+    let query = inputs(&[selected], &owner, permit, 0)
+        .finish()
+        .unwrap_or_else(|e| panic!("query selection: {:?}", e.failure()));
+    let (_, claim) = submit_query(&query, "selection", files);
+    let controller = query.start_controller(claim.clone()).unwrap();
+    assert!(controller.failure().is_none(), "{:?}", controller.failure());
+    let result = controller.search_result().unwrap();
+    let hits = &result.groups[0].files;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].source.path.as_str(), path);
+    assert_eq!(hits[0].source.source_id.as_str(), id);
+    drop(
+        controller
+            .finish()
+            .unwrap_or_else(|_| panic!("query retained its inputs")),
+    );
+    let claim = Arc::try_unwrap(claim).unwrap_or_else(|_| panic!("query retained its claim"));
+    claim
+        .owner()
+        .settle(
+            &claim,
+            query.key(),
+            knowledge_core::jobs::Outcome::Completed,
+        )
+        .unwrap();
+}
+
 #[test]
 fn actual_two_library_inputs_share_prepaid_span_and_original_deadline() {
     if std::env::var_os("OMNI_QUERY_INPUT_CHILD").is_none() {
@@ -226,23 +406,7 @@ fn actual_two_library_inputs_share_prepaid_span_and_original_deadline() {
     assert!(bad.is_err());
     assert_eq!(account.status().unwrap().queue.unsettled, 0);
     // Quote one sequential peak plus every retained list inside the unchanged wire cap.
-    let need = query.requirement_all().unwrap();
-    let submitted = query
-        .submit(NativeJobPlan {
-            operation_id: "two-library-delivery",
-            job_id: "two-library-delivery",
-            budget: Budget {
-                max_files: 1000,
-                max_bytes: 64 * 1024 * 1024,
-                max_millis: 60000,
-                max_memory_bytes: need.memory_bytes,
-            },
-            reservation: need,
-            priority: knowledge_core::jobs::Priority::Normal,
-            max_attempts: 1,
-        })
-        .unwrap();
-    let claim = Arc::new(account.queue().claim(Instant::now()).unwrap().unwrap());
+    let (submitted, claim) = submit_query(&query, "two-library-delivery", 1000);
     let mut controller = query.start_controller(claim.clone()).unwrap();
     assert!(
         controller.failure().is_none(),

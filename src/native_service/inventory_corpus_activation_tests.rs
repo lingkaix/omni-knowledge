@@ -517,6 +517,90 @@ fn barrier(receipts: &std::path::Path) -> ! {
     }
 }
 
+/// Expiry while the producer holds an original must leave the same account usable for publication.
+#[test]
+fn a_payload_wait_honors_the_deadline_and_allows_a_new_refresh() {
+    let home = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let receipts = tempfile::tempdir().unwrap();
+    fs::set_permissions(cache.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    child("seed", home.path(), cache.path(), receipts.path());
+    // Leave one input so the wait cannot belong to a different file or a later phase.
+    for name in [
+        "AGENTS.md",
+        "index.md",
+        "log.md",
+        ".gitignore",
+        "pages",
+        "raw",
+    ] {
+        fs::rename(home.path().join(name), receipts.path().join(name)).unwrap();
+    }
+    for name in ["pages", "raw"] {
+        fs::create_dir(home.path().join(name)).unwrap();
+    }
+    fs::rename(
+        receipts.path().join("raw/activation.md"),
+        home.path().join("raw/activation.md"),
+    )
+    .unwrap();
+    child("input-deadline", home.path(), cache.path(), receipts.path());
+    child("read", home.path(), cache.path(), receipts.path());
+}
+
+/// Let the real foreground claim expire during storage contention without requesting cancellation.
+fn expire_payload(job: NativeRefreshJob, mut plan: NativeJobPlan<'_>, original: &std::path::Path) {
+    use knowledge_core::{
+        admission::Waiting,
+        jobs::{Cancellation, Outcome},
+    };
+    use std::os::unix::fs::MetadataExt;
+    let source = original.metadata().unwrap();
+    let held = || {
+        fs::read_dir("/dev/fd").unwrap().flatten().any(|fd| {
+            fs::metadata(fd.path())
+                .is_ok_and(|file| (file.dev(), file.ino()) == (source.dev(), source.ino()))
+        })
+    };
+    let account = Account::current().unwrap();
+    plan.budget.max_millis = 3000;
+    let claim = job.claim_foreground(plan, Instant::now()).unwrap().unwrap();
+    let deadline = claim.deadline();
+    // Leave room for inventory. Only the large payload exceeds this allowance.
+    let mut pressure = holding(
+        0,
+        account.status().unwrap().storage_available - 2 * 1024 * 1024,
+    );
+    let mut waited = false;
+    assert!(!held());
+    let error = match job.activate_corpus(claim, |event| {
+        assert!(!waited, "producer continued after the deadline: {event:?}");
+        if let NativeCorpusProgress::Waiting(reason) = event {
+            assert_eq!(reason, Waiting::Storage);
+            assert!(held(), "wait must occur with the large original open");
+            let remaining = deadline.checked_duration_since(Instant::now()).unwrap();
+            waited = true;
+            std::thread::sleep(remaining);
+        }
+    }) {
+        Err(error) => error,
+        Ok(_) => panic!("expired refresh published"),
+    };
+    let (draft, cause) = error.into_parts();
+    assert!(waited && Instant::now() >= deadline, "{cause:#}");
+    assert!(
+        matches!(
+            cause.downcast_ref::<admitted::Stopped>(),
+            Some(admitted::Stopped(Cancellation::Deadline))
+        ),
+        "{cause:#}"
+    );
+    draft.finish_foreground(Outcome::Partial).unwrap();
+    pressure.finish().unwrap();
+    assert_eq!(account.status().unwrap().queue.unsettled, 0);
+    assert!(!held());
+}
+
 /// Storage recovery and search generation contracts require real drop/restart and writer exclusion.
 #[test]
 fn actual_tuple_activation_recovery_and_writer_contention() {
@@ -615,38 +699,58 @@ fn actual_tuple_activation_recovery_and_writer_contention() {
         );
         return;
     }
-    if mode == "startup-watch" {
+    if matches!(mode, "startup-watch" | "input-deadline") {
         let previous = current_stage();
-        let permit = refresh_permit(&service, &session, mode, false);
-        let inventory = reconcile(&service, &owner, permit.clone());
-        let job = service
-            .prepare_corpus_refresh(
-                &owner,
-                permit,
-                inventory,
-                None,
-                holding(NativeRefreshJob::metadata_requirement().memory_bytes, 0),
+        let prepare = |id: &'static str| {
+            let permit = refresh_permit(&service, &session, id, false);
+            let inventory = reconcile(&service, &owner, permit.clone());
+            let job = service
+                .prepare_corpus_refresh(
+                    &owner,
+                    permit,
+                    inventory,
+                    None,
+                    holding(NativeRefreshJob::metadata_requirement().memory_bytes, 0),
+                )
+                .unwrap();
+            let need = job.corpus_requirement().unwrap();
+            (
+                job,
+                NativeJobPlan {
+                    operation_id: id,
+                    job_id: id,
+                    budget: Budget {
+                        max_files: 1000,
+                        max_bytes: 64 * 1024 * 1024,
+                        max_millis: 120000,
+                        max_memory_bytes: 512 * 1024 * 1024,
+                    },
+                    reservation: Reservation {
+                        memory_bytes: need.memory_bytes.max(256 * 1024 * 1024),
+                        temporary_bytes: need.temporary_bytes,
+                    },
+                    priority: knowledge_core::jobs::Priority::Normal,
+                    max_attempts: 1,
+                },
+            )
+        };
+        let original = home.join("raw/activation.md");
+        if mode == "input-deadline" {
+            fs::write(
+                &original,
+                BODY.to_owned() + &"payload text\n".repeat(300_000),
             )
             .unwrap();
-        let need = job.corpus_requirement().unwrap();
-        let submitted = job
-            .submit(NativeJobPlan {
-                operation_id: mode,
-                job_id: mode,
-                budget: Budget {
-                    max_files: 1000,
-                    max_bytes: 64 * 1024 * 1024,
-                    max_millis: 120000,
-                    max_memory_bytes: 512 * 1024 * 1024,
-                },
-                reservation: Reservation {
-                    memory_bytes: need.memory_bytes.max(256 * 1024 * 1024),
-                    temporary_bytes: need.temporary_bytes,
-                },
-                priority: knowledge_core::jobs::Priority::Normal,
-                max_attempts: 1,
-            })
-            .unwrap();
+            let (job, plan) = prepare("under-pressure");
+            expire_payload(job, plan, &original);
+            assert_eq!(current_stage(), previous);
+        }
+        let (job, plan) = prepare(if mode == "startup-watch" {
+            "startup-watch"
+        } else {
+            "after-release"
+        });
+        let submitted = job.submit(plan).unwrap();
         let account = Account::current().unwrap();
         let claim = account.queue().claim(Instant::now()).unwrap().unwrap();
         assert_eq!(claim.job(), submitted.job);
@@ -668,6 +772,20 @@ fn actual_tuple_activation_recovery_and_writer_contention() {
         );
         fs::write(receipts.join("selected"), selected).unwrap();
         complete(draft);
+        if mode == "input-deadline" {
+            let (reader, _permit) = open_reader(&service, &owner, &session);
+            let mut found = false;
+            reader
+                .visit_indexed_files(|record| {
+                    if record["path"] == "raw/activation.md" {
+                        assert_eq!(record["extracted_bytes"], original.metadata()?.len());
+                        found = true;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert!(found);
+        }
         return;
     }
     let previous = (mode != "seed").then(current_stage);

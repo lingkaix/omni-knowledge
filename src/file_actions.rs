@@ -1029,6 +1029,25 @@ mod tests {
         })
     }
 
+    /// The desktop owner can move a regular root original to the selected Trash destination.
+    #[test]
+    fn trash_accepts_an_owned_root_file() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let kb = KnowledgeBase::init(&directory.path().join("library"), "Actions")?;
+        let original = kb.root.join("ordinary.txt");
+        let destination = directory.path().join("removed.txt");
+        fs::write(&original, "desktop source")?;
+        let receipt = trash_with(&kb.root, "ordinary.txt", |source| {
+            assert_eq!(source, original);
+            fs::rename(source, &destination)?;
+            Ok(Some(destination.clone()))
+        })?;
+        assert_eq!(receipt.trashed_path.as_ref(), Some(&destination));
+        assert!(!original.exists());
+        assert_eq!(fs::read_to_string(destination)?, "desktop source");
+        Ok(())
+    }
+
     /// Refusal preserves the annotated ID. A completed removal leaves the name free on restart.
     #[test]
     fn trash_and_recreation_keep_annotations_with_the_original() -> Result<()> {

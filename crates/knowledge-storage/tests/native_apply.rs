@@ -1847,6 +1847,47 @@ fn installed_deletion_preserves_other_links_across_restart() {
     f.store()
         .prepare(&history, &request, &expected, &f.scope())
         .unwrap();
+
+    /// Revoke while the replacement is staged. A reader must leave recovery to the next writer.
+    struct StopBeforeReplacement {
+        policy: Policy,
+        journal: PathBuf,
+        existing: usize,
+    }
+    impl WritePolicy for StopBeforeReplacement {
+        /// Stop before the new state becomes visible, without assuming a scratch filename.
+        fn current(&self) -> Result<WriteContext, Error> {
+            if fs::read_dir(&self.journal).unwrap().count() > self.existing {
+                return Err(Error::Context);
+            }
+            self.policy.current()
+        }
+    }
+    let journal = f.home().join("journal");
+    let existing = fs::read_dir(&journal).unwrap().count();
+    let interrupted = Store::open(
+        &f.home(),
+        "lib",
+        "writer-a",
+        StopBeforeReplacement {
+            policy: f.policy.clone(),
+            journal: journal.clone(),
+            existing,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        interrupted.install(&history, "remove", &f.scope()),
+        Err(Error::Context)
+    ));
+    drop(interrupted);
+    assert_eq!(fs::read(f.home().join(a)).unwrap(), b"base a\n");
+    assert_eq!(fs::read(f.home().join(b)).unwrap(), b"base b\n");
+    assert_eq!(
+        selected_sources(&f, &pre, false).generation,
+        before.generation
+    );
+    assert!(fs::read_dir(&journal).unwrap().count() > existing);
     let installed = f.store().install(&history, "remove", &f.scope()).unwrap();
     assert_eq!(installed.phase, Phase::FilesInstalled);
     assert!(!f.home().join(a).exists() && !f.home().join(b).exists());
@@ -2313,6 +2354,16 @@ fn raw_policy_revocation_and_text_history_prerequisite() {
     policy.0.lock().unwrap().raw_original_writes = true;
     let store = Store::open(&f.home(), "lib", "writer-a", policy.clone()).unwrap();
     let history = f.history();
+    let ordinary = "ordinary.txt";
+    let outside = request("outside", None, &[(ordinary, Some("text\n"))]);
+    let absent = [Expected {
+        path: ordinary.into(),
+        version: None,
+    }];
+    assert!(matches!(
+        store.prepare(&history, &outside, &absent, &f.scope()),
+        Err(Error::Context)
+    ));
     assert!(store.observe("raw/a.md", &f.scope()).unwrap().is_none());
     let req = request("raw-not-text", None, &[("raw/a.md", Some("raw\n"))]);
     let expected = [Expected {

@@ -1,4 +1,6 @@
 //! Real cold CLI/MCP callers mapped to native labelled Query results and refusal data.
+#[path = "support/canonical.rs"]
+mod canonical;
 use omni_knowledge::{CONFIG_FILE, KnowledgeBase};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -383,7 +385,6 @@ impl Mcp {
     /// Select native child libraries through the actual canonical product flag.
     fn start_selected(fixture: &Fixture, legacy: bool, recursive: bool) -> Self {
         assert!(!recursive || !legacy);
-        let stderr = tempfile::tempfile().unwrap();
         let mut command = fixture.command();
         command.arg("--root").arg(&fixture.root);
         if legacy {
@@ -394,6 +395,11 @@ impl Mcp {
                 command.arg("--recursive");
             }
         }
+        Self::connect(command, legacy)
+    }
+    /// Start the selected stdio transport and complete the public initialization handshake.
+    fn connect(mut command: Command, legacy: bool) -> Self {
+        let stderr = tempfile::tempfile().unwrap();
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -511,6 +517,70 @@ impl Drop for Mcp {
 fn query(id: &str, keywords: &[&str], methods: &[&str], tags: &[&str], sensitive: bool) -> Value {
     json!({"query":{"library_ids":[id],"keywords":keywords,"methods":methods,"required_tags":tags,"case_sensitive":sensitive,"limit":5,
         "budget":{"max_files":1000,"max_bytes":"67108864","max_millis":60000,"max_memory_bytes":"536870912"},"image_query":null}})
+}
+
+/// The title approved on the controlling terminal belongs to the registered source annotation.
+#[test]
+fn registered_summary_keeps_the_approved_title() {
+    // Leave both protocol pipes intact and answer only this synthetic terminal's fresh challenge.
+    const TERMINAL: &str = r#"
+import fcntl, os, pty, re, select, subprocess, sys, termios, time
+master, slave = pty.openpty()
+def attach():
+    """Give only this server a private controlling terminal."""
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+
+server = subprocess.Popen(sys.argv[3:], preexec_fn=attach)
+try:
+    display = b""
+    deadline = time.monotonic() + 45
+    while not (answer := re.search(rb"Type (yes \w+) to register", display)):
+        if not select.select([master], [], [], max(0, deadline - time.monotonic()))[0]:
+            raise TimeoutError("missing terminal prompt")
+        part = os.read(master, 4096)
+        if not part or len(display) > 65536:
+            raise RuntimeError("incomplete terminal prompt")
+        display += part
+    if not all(value.encode() in display for value in sys.argv[1:3]):
+        raise RuntimeError("unexpected registration intent")
+    os.write(master, answer[1] + b"\n")
+    sys.exit(server.wait(timeout=45))
+finally:
+    if server.poll() is None:
+        server.kill()
+        server.wait()
+    os.close(slave)
+    os.close(master)
+"#;
+    let fixture = Fixture::new();
+    let title = "Approved heading";
+    let content = "A separate summary body.";
+    let mut command = Command::new("python3");
+    fixture.environment(&mut command);
+    command
+        .args([
+            "-c",
+            TERMINAL,
+            title,
+            content,
+            env!("CARGO_BIN_EXE_omni"),
+            "--root",
+        ])
+        .arg(&fixture.root)
+        .args(["serve", "--stdio"]);
+    let mut session = Mcp::connect(command, false);
+    let reply = session.tool(
+        "knowledge_source-register",
+        json!({"libraryId":fixture.id, "title":title, "content":content}),
+    );
+    session.finish();
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    let receipt = &reply["result"]["structuredContent"];
+    let id = receipt["sourceId"].as_str().unwrap();
+    let (pointer, annotation) = canonical::pointer(&fixture.root);
+    assert_eq!(pointer, fixture.root.join(format!("sources/{id}.md")));
+    assert_eq!(annotation["title"], title);
 }
 
 /// Canonical stdio discovers actual selected IDs, preserves its catalog and refuses write widening.
