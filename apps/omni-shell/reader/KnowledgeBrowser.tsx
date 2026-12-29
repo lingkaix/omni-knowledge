@@ -26,6 +26,8 @@ export interface KnowledgeBrowserProps {
   rootId: string | null;
   rootGeneration: { current: number };
   offline: boolean;
+  setOffline: (offline: boolean) => void;
+  reconnect: number;
   compareRequest: number;
 }
 
@@ -120,6 +122,22 @@ function excerpt({ snippet, keyword }: Passage) {
   );
 }
 
+/** Adapt the pinned browser's request scope to independent panes and native root switches.
+ * Test the same generation after every await, including failure, cleanup and deferred focus. */
+function requestScope(root: { current: number }, setOffline: (offline: boolean) => void) {
+  const library = root.current;
+  const generations = new Map<string, number>();
+  return (pane: string, advance = true) => {
+    const started = (generations.get(pane) ?? 0) + Number(advance);
+    generations.set(pane, started);
+    return (error?: unknown) => {
+      const current = root.current === library && generations.get(pane) === started;
+      if (current && error instanceof Error && error.message === "timeout") setOffline(true);
+      return current;
+    };
+  };
+}
+
 /** Hold only in-memory drafts across root changes. All visible content resets together. */
 export function KnowledgeBrowser(props: KnowledgeBrowserProps) {
   const drafts = useRef(new Map<string, DraftSession>());
@@ -132,9 +150,17 @@ function Workspace({
   rootId,
   rootGeneration,
   offline,
+  setOffline,
+  reconnect,
   compareRequest,
   drafts,
 }: KnowledgeBrowserProps & { drafts: Map<string, DraftSession> }) {
+  const [scope] = useState(() => requestScope(rootGeneration, setOffline));
+  const pendingSave = useRef<DraftSession | null>(null);
+  const requested = useRef<(() => void) | null>(null);
+  const [opening, setOpening] = useState(false);
+  const [recheck, setRecheck] = useState(false);
+  const [importStatus, setImportStatus] = useState("");
   const [folders, setFolders] = useState<Record<string, KnowledgeNode[]>>({});
   const [expanded, setExpanded] = useState<string[]>([]);
   const [textRoot, setTextRoot] = useState("");
@@ -152,7 +178,10 @@ function Workspace({
   const [listError, setListError] = useState("");
   const [selected, setSelected] = useState<KnowledgeRead | null>(null);
   const [history, setHistory] = useState<PageHistory | null>(null);
-  const [facts, setFacts] = useState(true);
+  const [docked, setDocked] = useState(false);
+  const [facts, setFacts] = useState(false);
+  const factsButton = useRef<HTMLButtonElement>(null);
+  const factsClose = useRef<HTMLButtonElement>(null);
   const [notice, setNotice] = useState("");
   const [line, setLine] = useState<number>();
   const [index, setIndex] = useState("Index status unknown.");
@@ -179,21 +208,36 @@ function Workspace({
   const dirty = editing !== null && reconstructed !== editing.base.body;
   const library = rootId?.split("/").pop() ?? "Library";
 
+  /** A later gesture cancels page navigation, never an approved native publication. */
+  function stayHere() {
+    requested.current = null;
+    scope("navigation");
+    scope("preview");
+    setOpening(false);
+  }
+
   /** A selection range matters when two adjacent lines have identical visible text. */
   useLayoutEffect(() => {
     const field = editor.current;
     if (!field || !editing || settings) return;
-    field.focus();
-    field.setSelectionRange(...editing.range);
+    if (
+      document.activeElement !== field &&
+      document.activeElement !== search.current &&
+      !composingNow.current
+    ) {
+      field.focus();
+      field.setSelectionRange(...editing.range);
+    }
     const capture = () => {
       before.current = [field.selectionStart, field.selectionEnd];
     };
     field.addEventListener("beforeinput", capture);
     return () => field.removeEventListener("beforeinput", capture);
-  }, [editing?.base, settings]);
+  }, [editing?.base.node.id, settings]);
 
   /** Map one committed value, leaving unmappable drafts available to copy. */
   function change(field: HTMLTextAreaElement, inputType: string) {
+    stayHere();
     const previous = compositionStart.current ?? editing;
     if (!previous) return;
     const draft = field.value;
@@ -201,23 +245,36 @@ function Workspace({
     const selection = compositionStart.current?.range ?? before.current;
     before.current = undefined;
     if (draft === previous.mark.draft) {
-      setEditing({ ...previous, range });
+      setEditing(
+        (current) =>
+          current && {
+            ...current,
+            mark: previous.mark,
+            history: previous.history,
+            blocked: previous.blocked,
+            range,
+          },
+      );
       return;
     }
     const next = delimiterChange(previous.history, previous.mark, draft, range[1], inputType, selection);
-    setEditing({
-      ...previous,
-      mark: { draft, styles: next.styles ?? [] },
-      range,
-      history: next.history,
-      blocked: previous.blocked || !next.styles,
-    });
+    setEditing(
+      (current) =>
+        current && {
+          ...current,
+          mark: { draft, styles: next.styles ?? [] },
+          range,
+          history: next.history,
+          blocked: previous.blocked || !next.styles,
+        },
+    );
   }
 
   /** Suppress shell shortcuts while the IME owns the candidate, including its final key. */
   function composition(active: boolean) {
     const generation = ++candidate.current;
     if (active) {
+      stayHere();
       composingNow.current = true;
       setComposing(true);
       client.composition(true);
@@ -233,7 +290,16 @@ function Workspace({
         const field = editor.current;
         if (field && original && field.value === original.mark.draft && document.activeElement === field) {
           field.setSelectionRange(...original.range);
-          setEditing(original);
+          setEditing(
+            (current) =>
+              current && {
+                ...current,
+                mark: original.mark,
+                history: original.history,
+                range: original.range,
+                blocked: original.blocked,
+              },
+          );
         }
         composingNow.current = false;
         client.composition(false);
@@ -245,18 +311,20 @@ function Workspace({
   /** Refresh only on request, retaining the previous published generation on incomplete work. */
   async function refresh() {
     if (refreshing || offline) return;
+    const current = scope("refresh");
     setRefreshing(true);
     try {
       const status = await client.refresh();
+      if (!current()) return;
       setIndex(
         status.complete
           ? `Index refreshed. ${status.files} files. Embeddings off.`
           : "Refresh incomplete. Previous index retained if available. Embeddings off.",
       );
-    } catch {
-      setIndex("Refresh failed. Check the index before trying again.");
+    } catch (error) {
+      if (current(error)) setIndex("Refresh failed. Check the index before trying again.");
     } finally {
-      setRefreshing(false);
+      if (current()) setRefreshing(false);
     }
   }
 
@@ -481,11 +549,29 @@ function Workspace({
         {page.truncated && <p role="alert">Partial preview. This file exceeds the read limit.</p>}
         <div className="actions">
           {allowEdit && !editing && !page.historical && page.identity?.editable && state?.eligible && (
-            <button disabled={offline} onClick={() => setEditing(begin(page))}>
+            <button
+              disabled={offline || opening || recheck}
+              onClick={() => {
+                stayHere();
+                setEditing(begin(page));
+              }}
+            >
               Edit
             </button>
           )}
-          <button aria-expanded={facts} onClick={() => setFacts(!facts)}>
+          {recheck && !opening && !saving && (
+            <button disabled={offline} onClick={() => void openPage(page.node.id)}>
+              Reopen to verify before editing
+            </button>
+          )}
+          <button
+            ref={factsButton}
+            aria-expanded={facts}
+            onClick={() => {
+              setFacts(!facts);
+              if (!facts && !docked) requestAnimationFrame(() => factsClose.current?.focus());
+            }}
+          >
             Facts
           </button>
           {page.historical && <button onClick={() => void openPage(page.node.id)}>Return to current</button>}
@@ -505,6 +591,9 @@ function Workspace({
           <div className="knowledge-ui-body">{content(page)}</div>
           {facts && (
             <aside className="knowledge-ui-facts" aria-label="Page facts">
+              <button ref={factsClose} onClick={closeFacts}>
+                Close
+              </button>
               <dl>
                 {pageFactRows(page).map(([name, value]) => (
                   <div key={name}>
@@ -610,6 +699,8 @@ function Workspace({
             disabled={saving}
             onClick={() => {
               if (dirty && !window.confirm("Discard this unsaved draft?")) return;
+              stayHere();
+              scope("comparison");
               drafts.delete(draftKey(rootId, session.base));
               setEditing(null);
               setComparing(false);
@@ -641,7 +732,14 @@ function Workspace({
               </div>
             </div>
             <div className="actions">
-              <button onClick={() => setComparing(false)}>Close comparison</button>
+              <button
+                onClick={() => {
+                  scope("comparison");
+                  setComparing(false);
+                }}
+              >
+                Close comparison
+              </button>
               {winner?.identity?.editable && (
                 <button
                   onClick={() => {
@@ -652,6 +750,7 @@ function Workspace({
                     )
                       return;
                     setSelected(winner);
+                    setRecheck(false);
                     setEditing({ ...session, base: winner, conflict: undefined });
                     setWinner(null);
                   }}
@@ -712,6 +811,9 @@ function Workspace({
     return (
       <form
         className="search"
+        inert={drawer}
+        onFocusCapture={stayHere}
+        onChangeCapture={stayHere}
         onSubmit={(event) => {
           event.preventDefault();
           if (!composingNow.current) void submitSearch();
@@ -797,34 +899,80 @@ function Workspace({
     );
   }
 
+  /** Return to the exact trigger without trapping focus in the non-modal details. */
+  function closeFacts() {
+    setFacts(false);
+    factsButton.current?.focus();
+  }
+
+  /** Use the reader's available content width, independently of the navigation breakpoint. */
+  useLayoutEffect(() => {
+    const panel = preview.current;
+    if (!panel) return;
+    const observer = new ResizeObserver(([entry]) => {
+      const fits =
+        entry.contentRect.width >= 47 * parseFloat(getComputedStyle(document.documentElement).fontSize);
+      if (fits !== docked) {
+        setDocked(fits);
+        setFacts(fits);
+      }
+    });
+    observer.observe(panel);
+    const media = matchMedia("(max-width:799px)");
+    const reset = () => setDrawer(false);
+    media.addEventListener("change", reset);
+    return () => {
+      observer.disconnect();
+      media.removeEventListener("change", reset);
+    };
+  }, [docked]);
+
+  /** Close the narrow modal and return keyboard control after removing inert. */
+  function closeDrawer() {
+    setDrawer(false);
+    requestAnimationFrame(() => menu.current?.focus());
+  }
+
   /** Dismiss the top transient surface. Do not intercept native editing commands. */
   useEffect(() => {
     const handle = (e: globalThis.KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229 || composingNow.current) return;
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+      if (drawer && e.key === "Tab" && sidebar.current) {
+        const controls = Array.from(
+          sidebar.current.querySelectorAll<HTMLButtonElement>("button:enabled"),
+        ).filter((button) => button.getClientRects().length);
+        if (document.activeElement === (e.shiftKey ? controls[0] : controls.at(-1))) {
+          e.preventDefault();
+          (e.shiftKey ? controls.at(-1) : controls[0])?.focus();
+        }
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
+        stayHere();
         setDrawer(false);
         setSettings(false);
-        search.current?.focus();
+        requestAnimationFrame(() => search.current?.focus());
       } else if (e.key === "Escape") {
         if (drawer) {
-          setDrawer(false);
-          menu.current?.focus();
-        } else if (comparing) setComparing(false);
-        else if (settings) setSettings(false);
+          closeDrawer();
+        } else if (facts && !docked && !settings) {
+          closeFacts();
+        } else if (comparing) {
+          scope("comparison");
+          setComparing(false);
+        } else if (settings) setSettings(false);
       }
     };
     document.addEventListener("keydown", handle);
     return () => document.removeEventListener("keydown", handle);
-  }, [drawer, settings, comparing]);
+  }, [drawer, settings, comparing, scope, facts, docked]);
 
   /** The result list stays mounted, retaining its scroll position across a narrow drawer close. */
   function focusResults() {
     const row = resultOpener.current;
     const panel = sidebar.current;
-    const target = row?.isConnected
+    const target = row?.getClientRects().length
       ? row
-      : (panel?.querySelector<HTMLButtonElement>("[aria-current=true]") ??
+      : (panel?.querySelector<HTMLButtonElement>(".navigation div:not([hidden]) [aria-current=true]") ??
         panel?.querySelector<HTMLButtonElement>(".knowledge-ui-title, .drawer-toggle"));
     target?.focus();
   }
@@ -842,6 +990,9 @@ function Workspace({
     }
     const armed =
       editing &&
+      !opening &&
+      !recheck &&
+      !drawer &&
       !settings &&
       !offline &&
       !saving &&
@@ -858,15 +1009,18 @@ function Workspace({
         if (editing) void settleSave(editing, operation);
       },
     );
-  }, [editing, selected, settings, offline, saving, importing, composing, rootId]);
+  }, [editing, selected, settings, offline, saving, importing, composing, rootId, opening, recheck, drawer]);
 
   /** Compare only an authorized current read. A version change stays a conflict. */
   async function compare() {
-    if (!editing || offline) return;
+    if (!editing || offline || saving || opening) return;
+    const active = scope("comparison");
+    setWinner(null);
     setComparing(true);
     if (!editing.conflict) return;
     try {
       const current = await client.read(editing.base.node.id);
+      if (!active()) return;
       if (
         current.identity?.library !== editing.base.identity?.library ||
         current.identity?.page !== editing.base.identity?.page ||
@@ -874,8 +1028,8 @@ function Workspace({
       )
         throw new Error("unavailable");
       setWinner(current);
-    } catch {
-      setNotice("Current text unavailable. Copy your draft.");
+    } catch (error) {
+      if (active(error)) setNotice("Current text unavailable. Copy your draft.");
     }
   }
 
@@ -892,32 +1046,44 @@ function Workspace({
 
   /** Replace only the part of the tree that native Browse actually returned. */
   async function browse(path: string) {
+    const branch = scope("branch:" + path);
+    const current = scope("list");
     setLoading("Loading folder…");
     setListError("");
     try {
       const page = await client.list(path || null);
+      if (!branch()) return;
+      if (offline && path === "" && current()) setOffline(false);
       setTextRoot(page.textRoot);
       setGoverned(page.governed);
       setFolders((previous) => ({ ...previous, [path]: page.nodes }));
     } catch (error) {
+      if (!branch() || !current(error)) return;
       setListError(
         error instanceof Error && error.message === "budget_exhausted"
           ? "Folder exceeds the 1,000 item limit. Further pages unavailable."
           : "Could not load this folder.",
       );
     } finally {
-      setLoading("");
+      if (current()) setLoading("");
     }
   }
 
   useEffect(() => {
     void browse("");
-  }, [client]);
+  }, [client, reconnect]);
 
   /** Expanding in place retains the current leaf and its focus identity. */
   function toggle(path: string) {
-    if (expanded.includes(path)) setExpanded(expanded.filter((item) => item !== path));
-    else {
+    if (offline) return;
+    stayHere();
+    if (expanded.includes(path)) {
+      scope("branch:" + path);
+      scope("list");
+      setListError("");
+      setLoading("");
+      setExpanded(expanded.filter((item) => item !== path));
+    } else {
       setExpanded([...expanded, path]);
       void browse(path);
     }
@@ -925,6 +1091,9 @@ function Workspace({
 
   /** Reset all search scope choices and reveal the existing tree. */
   function clearSearch() {
+    stayHere();
+    scope("list");
+    resultOpener.current = null;
     setQuery("");
     setTags("");
     setEnabled(["bm25"]);
@@ -944,6 +1113,9 @@ function Workspace({
       return;
     }
     if (!enabled.length || offline) return;
+    stayHere();
+    const current = scope("list");
+    const focus = scope("navigation", false);
     setSettings(false);
     setListError("");
     setLoading("Searching…");
@@ -955,12 +1127,26 @@ function Workspace({
         include_sources: governed && sources,
         include_inactive: governed && inactive,
       });
+      if (!current()) return;
+      resultOpener.current = null;
       setResult(page);
-      if (matchMedia("(max-width:799px)").matches) setDrawer(true);
-    } catch {
-      setListError("Could not search. Check the selected methods and filters.");
+      if (focus() && matchMedia("(max-width:799px)").matches) setDrawer(true);
+    } catch (error) {
+      if (current(error)) setListError("Could not search. Check the selected methods and filters.");
     } finally {
-      setLoading("");
+      if (current()) setLoading("");
+    }
+  }
+
+  /** Retire redacted history with the selected page, including a late error. */
+  async function loadHistory(path: string) {
+    const current = scope("history");
+    setHistory(null);
+    try {
+      const page = await client.history(path);
+      if (current()) setHistory(page);
+    } catch (error) {
+      if (current(error)) setHistory({ status: "failed", entries: [] });
     }
   }
 
@@ -973,21 +1159,32 @@ function Workspace({
     anchor?: string,
   ) {
     if (offline || composingNow.current) return;
+    if (pendingSave.current) {
+      if (editing === pendingSave.current) {
+        requested.current = () => void openPage(path, revision, passage, version, anchor);
+      }
+      return;
+    }
+    scope("navigation");
+    const current = scope("preview");
+    scope("comparison");
+    setOpening(true);
+    setRecheck(!!selected?.identity?.editable);
     setSettings(false);
     setDrawer(false);
-    setSelected(null);
-    setEditing(null);
-    setHistory(null);
-    setReceipt(null);
+    if (!docked) setFacts(false);
     setComparing(false);
     setWinner(null);
-    setLine(undefined);
-    setNotice("Opening page…");
-    void client.history(path).then(setHistory, () => setHistory({ status: "failed", entries: [] }));
+    setNotice("");
     try {
       const page = await client.read(path, revision);
+      if (!current()) return;
+      setRecheck(false);
+      setEditing(null);
+      setReceipt(null);
+      setLine(undefined);
       setSelected(page);
-      setNotice("");
+      void loadHistory(path);
       const draft = drafts.get(draftKey(rootId, page));
       if (draft && page.identity?.editable && !page.historical) {
         setEditing({
@@ -1010,7 +1207,7 @@ function Workspace({
         } else setLine(passage.line);
       }
       requestAnimationFrame(() => {
-        if (draft) return;
+        if (!current() || draft) return;
         const target = document.getElementById(anchor ? "section-" + anchor.toLowerCase() : "evidence");
         if (target) {
           target.focus();
@@ -1020,27 +1217,43 @@ function Workspace({
           preview.current?.scrollTo(0, 0);
         }
       });
-    } catch {
+    } catch (error) {
+      if (!current(error)) return;
+      if (selected?.node.id === path) {
+        scope("history");
+        setHistory(null);
+        setSelected(null);
+        setEditing(null);
+        setReceipt(null);
+      }
       setNotice("Could not open that page.");
+    } finally {
+      if (current()) setOpening(false);
     }
   }
 
   /** A native file choice returns the actual parent even when the search row is active. */
   async function importChosen() {
     if (importing || offline || saving) return;
+    const current = scope("import");
+    const navigation = scope("navigation", false);
+    const list = scope("list", false);
+    setImportStatus("");
     setImporting(true);
     try {
       const { node, bytes } = await client.importFile();
+      if (!current()) return;
       const parent = node.parentId;
       if (!parent) throw new Error("indeterminate");
+      setImportStatus("Imported " + node.id + " · " + bytes + " bytes. Indexing pending.");
+      if (!navigation() || !list() || loading || listError || opening) return;
       clearSearch();
       setExpanded((current) => (current.includes(parent) ? current : [...current, parent]));
       await browse(parent);
-      setNotice("Imported " + node.id + " · " + bytes + " bytes. Indexing pending.");
     } catch (error) {
       const code = error instanceof Error ? error.message : "";
-      if (code !== "cancelled")
-        setNotice(
+      if (current() && code !== "cancelled")
+        setImportStatus(
           code === "exists"
             ? "A file with that name already exists. Choose another name."
             : code === "indeterminate"
@@ -1052,34 +1265,52 @@ function Workspace({
                   : "Could not import that file.",
         );
     } finally {
-      setImporting(false);
+      if (current()) setImporting(false);
     }
   }
 
   /** Settle the specific receipt separately from the subsequent authorized preview. */
   async function settleSave(submitted: DraftSession, operation: Promise<Saved>) {
+    stayHere();
+    scope("comparison");
+    const active = scope("write");
+    pendingSave.current = submitted;
     setSaving(true);
     setNotice("");
+    let confirmed = false;
     try {
       const saved = await operation;
+      if (!active()) return;
       setReceipt(saved);
       setNotice(summary(saved));
+      void loadHistory(submitted.base.node.id);
       try {
         const page = await client.read(submitted.base.node.id);
-        if (page.version !== saved.version || page.truncated) throw new Error("revision changed");
+        if (!active()) return;
+        if (
+          page.version !== saved.version ||
+          page.truncated ||
+          draftKey(rootId, page) !== draftKey(rootId, submitted.base)
+        )
+          throw new Error("revision changed");
+        const unchanged = page.body === reconstructDraft(submitted.mark.draft, submitted.mark.styles);
+        confirmed = true;
         setSelected(page);
         setEditing((current) => {
-          if (current === submitted) return null;
+          if (current === submitted && !composingNow.current) return null;
+          if (current && unchanged && page.identity?.editable) return { ...current, base: page };
           return current && { ...current, conflict: page.version };
         });
         if (drafts.get(draftKey(rootId, submitted.base)) === submitted)
           drafts.delete(draftKey(rootId, submitted.base));
         setComparing(false);
-      } catch {
+      } catch (error) {
+        if (!active(error)) return;
         setNotice(summary(saved) + " · Preview unavailable.");
         setEditing((current) => current && { ...current, conflict: saved.version });
       }
     } catch (error) {
+      if (!active()) return;
       if (isKnowledgeVersionConflict(error)) {
         setEditing((current) => current && { ...current, conflict: error.currentVersion });
       } else if (error instanceof Error && error.message === "indeterminate") {
@@ -1098,7 +1329,13 @@ function Workspace({
         setNotice(failures[error instanceof Error ? error.message : ""] ?? "Could not save this page.");
       }
     } finally {
-      setSaving(false);
+      if (active()) {
+        pendingSave.current = null;
+        setSaving(false);
+        const next = requested.current;
+        requested.current = null;
+        if (confirmed) next?.();
+      }
     }
   }
 
@@ -1120,14 +1357,15 @@ function Workspace({
       onCompositionStartCapture={() => composition(true)}
       onCompositionEndCapture={() => composition(false)}
     >
-      <aside ref={sidebar} aria-label="Library" className={"knowledge-ui-list" + (drawer ? " open" : "")}>
-        <button
-          className="drawer-toggle"
-          onClick={() => {
-            setDrawer(false);
-            menu.current?.focus();
-          }}
-        >
+      {drawer && <div className="backdrop" aria-hidden="true" onClick={closeDrawer} />}
+      <aside
+        ref={sidebar}
+        role={drawer ? "dialog" : undefined}
+        aria-modal={drawer || undefined}
+        aria-label="Library"
+        className={"knowledge-ui-list" + (drawer ? " open" : "")}
+      >
+        <button className="drawer-toggle" onClick={closeDrawer}>
           Close sidebar
         </button>
         <button
@@ -1168,6 +1406,7 @@ function Workspace({
         )}
         <button
           onClick={() => {
+            stayHere();
             setSettings(!settings);
             setDrawer(false);
           }}
@@ -1176,7 +1415,15 @@ function Workspace({
         </button>
       </aside>
       {searchRow()}
-      <main ref={preview} className="knowledge-ui-preview" tabIndex={-1}>
+      <main ref={preview} className="knowledge-ui-preview" tabIndex={-1} inert={drawer}>
+        {opening && (
+          <p className="loading" role="status">
+            Opening page…
+          </p>
+        )}
+        {(importing || importStatus) && (
+          <p role="status">{importing ? "Import in progress…" : importStatus}</p>
+        )}
         {notice && (
           <p className="knowledge-ui-status" role="status">
             {notice}
@@ -1192,7 +1439,7 @@ function Workspace({
               </article>
             )}
       </main>
-      <footer>
+      <footer inert={drawer}>
         <span>{library}</span>
         <span id="omni-refresh-status" role="status">
           {refreshing ? "Refreshing index…" : index}

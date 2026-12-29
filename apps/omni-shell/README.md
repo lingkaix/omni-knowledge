@@ -18,6 +18,9 @@ On Linux, this is `$XDG_CONFIG_HOME/dev.omniknowledge.shell/` or `~/.config/dev.
 A switch rejects old requests and clears visible content.
 An interrupted draft stays in window memory with its original root, library ID, page, revision and line endings.
 Reopen that page to restore a draft after access and identity checks. Closing the window discards the drafts.
+The browser adapts the shared knowledge browser's request scopes and multiline input from the [pinned source](reader/PIN).
+The latest selection retires both success and failure of older requests. A late write can settle without replacing newer typing.
+The editor keeps each original line ending separately from the displayed lines.
 
 ## Read and search
 

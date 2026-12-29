@@ -101,8 +101,9 @@ function call(message: Reply, stagedId?: string): Promise<Reply> {
   return new Promise((resolve, reject) => {
     const timeout = () => {
       pendingCalls.delete(id);
-      notice?.("offline");
-      reject(new Error(stagedId || message.op === "chooseImport" ? "indeterminate" : "timeout"));
+      const write = stagedId || message.op === "chooseImport";
+      if (write) notice?.("offline");
+      reject(new Error(write ? "indeterminate" : "timeout"));
     };
     // Refresh has a 60-second native work budget. File selection is untimed.
     let timer = window.setTimeout(timeout, message.op === "refresh" ? 80000 : 20000);
@@ -477,6 +478,7 @@ function OmniKnowledgeBrowser() {
   const [boundary, setBoundary] = useState({ rootId: currentRoot, generation: rootGeneration.current });
   const [problem, setProblem] = useState("");
   const [offline, setOffline] = useState(false);
+  const [reconnect, setReconnect] = useState(0);
   const [compare, setCompare] = useState(0);
   useLayoutEffect(() => {
     notice = (op, value) => {
@@ -504,16 +506,7 @@ function OmniKnowledgeBrowser() {
       {offline && (
         <div role="alert">
           Disconnected. Previous content may be stale.
-          <button
-            onClick={() => {
-              void client.list(null).then(
-                () => setOffline(false),
-                () => setOffline(true),
-              );
-            }}
-          >
-            Reconnect
-          </button>
+          <button onClick={() => setReconnect((n) => n + 1)}>Reconnect</button>
         </div>
       )}
       <KnowledgeBrowser
@@ -521,6 +514,8 @@ function OmniKnowledgeBrowser() {
         rootId={boundary.rootId}
         rootGeneration={rootGeneration}
         offline={offline}
+        setOffline={setOffline}
+        reconnect={reconnect}
         compareRequest={compare}
       />
     </>
