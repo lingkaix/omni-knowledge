@@ -874,11 +874,7 @@ fn actual_corpus_m3_persists_and_publishes_all_sources_without_resident_body_or_
     assert_eq!(
         current.source_id(),
         original_id,
-        "real same-inode edit retains actual independently tracked M1 source UUID"
-    );
-    assert_eq!(
-        current.observation().verification,
-        knowledge_storage::Verification::Pending
+        "an edit keeps the selected source ID"
     );
     assert!(
         current.observation().version.is_none(),

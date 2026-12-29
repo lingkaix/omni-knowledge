@@ -1033,10 +1033,14 @@ mod tests {
     #[test]
     fn trash_and_recreation_keep_annotations_with_the_original() -> Result<()> {
         const ROOT: &str = "OMNI_TRASH_TEST_PARENT";
+        const READY: i32 = 76;
         const MOVED: i32 = 77;
         if let Some(parent) = std::env::var_os(ROOT) {
             let parent = PathBuf::from(parent);
             trash_with(&parent.join("library"), "raw/source.txt", |source| {
+                if std::env::var_os("OMNI_TRASH_TEST_BEFORE_MOVE").is_some() {
+                    std::process::exit(READY);
+                }
                 fs::rename(source, parent.join("removed.txt"))?;
                 // Stop inside the adapter before the caller can record success or refresh.
                 std::process::exit(MOVED)
@@ -1058,20 +1062,37 @@ mod tests {
         assert_eq!(kept.tags, before.tags);
 
         let outside = directory.path().join("removed.txt");
-        let status = Command::new(std::env::current_exe()?)
+        let mut child = Command::new(std::env::current_exe()?);
+        child
             .args([
                 "--exact",
                 "file_actions::tests::trash_and_recreation_keep_annotations_with_the_original",
             ])
             .env(ROOT, directory.path())
             .env("OMNI_CACHE_DIR", directory.path().join("cache"))
-            .env("XDG_CACHE_HOME", directory.path().join("xdg"))
-            .status()?;
-        assert_eq!(status.code(), Some(MOVED));
+            .env("XDG_CACHE_HOME", directory.path().join("xdg"));
+
+        // At adapter entry the name has been withdrawn but the original is still in place.
+        child.env("OMNI_TRASH_TEST_BEFORE_MOVE", "1");
+        assert_eq!(child.status()?.code(), Some(READY));
+        let source = kb.root.join(&relative);
+        assert_eq!(fs::read_to_string(&source)?, "actiontoken original");
+        let recovered = selected_original(&kb.root)?;
+        if cfg!(target_os = "macos") || source.metadata()?.created().is_ok() {
+            assert_eq!(recovered.source_id, before.source_id);
+            assert_eq!(recovered.tags, before.tags);
+        } else {
+            assert_ne!(recovered.source_id, before.source_id);
+            assert!(recovered.tags.is_empty());
+        }
+
+        child.env_remove("OMNI_TRASH_TEST_BEFORE_MOVE");
+        assert_eq!(child.status()?.code(), Some(MOVED));
         // Recreate the name before any refresh can observe an empty directory entry.
         fs::write(kb.root.join(&relative), "actiontoken replacement")?;
         let replacement = selected_original(&kb.root)?;
         assert_eq!(replacement.path, before.path);
+        assert_ne!(replacement.source_id, recovered.source_id);
         assert_ne!(replacement.source_id, before.source_id);
         assert!(replacement.tags.is_empty());
         assert_eq!(fs::read_to_string(outside)?, "actiontoken original");

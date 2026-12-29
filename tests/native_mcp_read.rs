@@ -19,7 +19,7 @@ struct Fixture {
     root: PathBuf,
 }
 impl Fixture {
-    /// Initialize and import through the real public CLI, without manufacturing a source UUID.
+    /// Initialize and import through the real public CLI, without manufacturing a source ID.
     fn new() -> Self {
         let directory = tempfile::tempdir().unwrap();
         for name in ["home", "os-cache", "temporary"] {
@@ -239,7 +239,6 @@ fn stdio_read_returns_live_canonical_import_annotations() {
         .unwrap();
     }
     let queried = fixture.query_source();
-    uuid::Uuid::parse_str(queried.source_id.as_str()).unwrap();
     assert_eq!(queried.path.as_str(), SOURCE_PATH);
     assert_eq!(queried.logical_path.as_str(), SOURCE_PATH);
     assert_eq!(queried.mount_id, None);
@@ -268,6 +267,10 @@ fn stdio_read_returns_live_canonical_import_annotations() {
         .unwrap()
         .0;
     let mut fields: serde_yaml::Value = serde_yaml::from_str(frontmatter).unwrap();
+    // An older annotation may contain stale tracking fields. It remains an authored document.
+    fields["path"] = "raw/previous.txt".into();
+    fields["digest"] = "0".repeat(64).into();
+    fields["availability"] = "deleted".into();
     fields["title"] = serde_yaml::Value::String("Visible edited title".into());
     fields["description"] = serde_yaml::Value::String("Visible edited description".into());
     fields["tags"] = serde_yaml::to_value(vec!["LiveCase", "Both"]).unwrap();

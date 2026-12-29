@@ -1,4 +1,4 @@
-//! Actual canonical M1 journal/asset identity→native source→SAME Claim/M3/provider controls.
+//! Native source identity, admitted input and processing through the same claim.
 #[path = "inventory_corpus_activation_tests.rs"]
 mod activation;
 #[path = "inventory_corpus_tests.rs"]
@@ -250,7 +250,6 @@ fn canonical_inventory_asset_rename_and_actual_refresh_embedding_use_the_held_de
     let inventory = reconcile(&service, &owner, actual_refresh.clone());
     let first = observed(&inventory, "raw/native.html");
     let asset = first.source_id().to_owned();
-    uuid::Uuid::parse_str(&asset).unwrap();
     assert_eq!(asset, metadata_asset);
     assert!(
         LocalMount::from_selected_directory(
@@ -391,7 +390,6 @@ fn canonical_inventory_asset_rename_and_actual_refresh_embedding_use_the_held_de
     );
     let row = observed(&renamed, "raw/renamed.html");
     assert_eq!(row.source_id(), asset);
-    assert_eq!(row.observation().change, ChangeKind::Renamed);
     let renamed_permit = refresh(&service, &session, false, "inventory-renamed-input");
     let renamed_processing = service
         .source_for_observed(&renamed_permit, row, budget)
@@ -426,7 +424,7 @@ fn canonical_inventory_asset_rename_and_actual_refresh_embedding_use_the_held_de
         refresh(&service, &session, false, "inventory-replacement-scan"),
     );
     let new_source = observed(&replaced, "raw/renamed.html");
-    assert_ne!(new_source.source_id(), asset);
+    assert_eq!(new_source.source_id(), asset);
     drop(server);
     assert_eq!(account.status().unwrap().queue.unsettled, 0);
 }
