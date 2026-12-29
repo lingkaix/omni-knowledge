@@ -64,7 +64,7 @@ pub enum NodeKind {
     Directory,
 }
 
-/// Bytes from a raw original or other ungoverned text.
+/// Text and its disclosure label from a verified original or accepted revision.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Body {
     pub path: String,
@@ -377,6 +377,7 @@ pub fn answer(library: &Library, message: &str) -> Option<String> {
                         "limit": body.limit,
                         "text_root": library.text_root,
                     });
+                    // Only the editor package can use this readiness signal. It grants no approval.
                     reply["editable"] = serde_json::json!(
                         revision.is_none()
                             && body.label == "accepted"
@@ -387,6 +388,17 @@ pub fn answer(library: &Library, message: &str) -> Option<String> {
                                 .facts
                                 .as_ref()
                                 .is_some_and(|facts| facts["eligible"] == true)
+                            && body
+                                .library_id
+                                .as_deref()
+                                .zip(body.page_id.as_deref())
+                                .is_some_and(|(id, page)| {
+                                    omni_knowledge::publication::CuratorSave::can_bind(
+                                        root(library),
+                                        id,
+                                        page,
+                                    )
+                                })
                     );
                     if let Some(version) = body.version {
                         reply["version"] = serde_json::Value::String(version);
