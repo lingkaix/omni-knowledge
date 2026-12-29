@@ -974,7 +974,6 @@ fn actual_corpus_m3_persists_and_publishes_all_sources_without_resident_body_or_
     drop(missing_query);
     drop(reader);
     drop(stat_inventory);
-    drop(stat_report);
     stat_scratch.finish().unwrap();
     // Bind a still-current original immediately before the aggregate-header replacement.
     let header_query = service
