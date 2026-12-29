@@ -32,13 +32,31 @@ impl WritePolicy for Policy {
     }
 }
 
-/// Establish the marker and the first state together in a private journey directory.
-pub fn initialize(root: &Path) {
-    static ACCOUNT: OnceLock<&Account> = OnceLock::new();
-    fs::set_permissions(root, Permissions::from_mode(0o700)).unwrap();
-    let account = ACCOUNT.get_or_init(|| {
-        Account::start(
-            File::open(root).unwrap(),
+/// Keep the account's volume probe independent of every notebook's shorter lifetime.
+fn account() -> &'static Account {
+    static ACCOUNT: OnceLock<(&Account, tempfile::TempDir)> = OnceLock::new();
+
+    unsafe extern "C" {
+        /// Register a callback for normal process exit, returning zero on success.
+        fn atexit(callback: extern "C" fn()) -> std::ffi::c_int;
+    }
+
+    /// Static values have no destructor. Remove only the empty volume probe directory.
+    extern "C" fn cleanup() {
+        if let Some((_, directory)) = ACCOUNT.get() {
+            let _ = fs::remove_dir(directory.path());
+        }
+    }
+
+    let (account, _) = ACCOUNT.get_or_init(|| {
+        let directory = tempfile::Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        // SAFETY: The callback has the C ABI, uses only static state and cannot unwind.
+        assert_eq!(unsafe { atexit(cleanup) }, 0);
+        let account = Account::start(
+            File::open(directory.path()).unwrap(),
             Configuration {
                 memory_bytes: Some(512 << 20),
                 storage_bytes: None,
@@ -50,13 +68,20 @@ pub fn initialize(root: &Path) {
                 per_mount: 1,
             },
         )
-        .unwrap()
+        .unwrap();
+        (account, directory)
     });
+    account
+}
+
+/// Establish the marker and the first state together in a private journey directory.
+pub fn initialize(root: &Path) {
+    fs::set_permissions(root, Permissions::from_mode(0o700)).unwrap();
     let home = root.join("library");
     fs::create_dir(&home).unwrap();
     let store = Store::open(&home, LIBRARY, "setup", Policy).unwrap();
     let memory_bytes = 4 << 20;
-    let Decision::Ready(mut holding) = account
+    let Decision::Ready(mut holding) = account()
         .reserve(
             Reservation {
                 memory_bytes,
