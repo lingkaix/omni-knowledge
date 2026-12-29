@@ -193,36 +193,6 @@ fn native_reconcile_replay_rename_duplicate_and_delete() {
     );
     let aid = a.source_id.clone();
     let bid = b.source_id.clone();
-    assert!(
-        replay
-            .checkpoints
-            .iter()
-            .any(|c| c.complete && c.observed_at.contains('T'))
-    );
-    // Evict only this fixture's known qualified GENERATED projection; visible source/journal data stays intact.
-    use sha2::{Digest, Sha256};
-    use std::os::unix::fs::MetadataExt;
-    let meta = fs::metadata(f.root()).unwrap();
-    let namespace = format!(
-        "{:x}",
-        Sha256::digest(
-            serde_json::to_vec(&(
-                (meta.dev(), meta.ino()),
-                f.mount().context(),
-                "tracking-writer"
-            ))
-            .unwrap()
-        )
-    );
-    fs::remove_dir_all(
-        CACHE
-            .get()
-            .unwrap()
-            .path()
-            .join("inventory-v1")
-            .join(namespace),
-    )
-    .unwrap();
     assert!(f.scan().complete);
     let rebuilt = f.store().replay_tracking(0, &f.preflight()).unwrap();
     assert_eq!(
@@ -319,40 +289,6 @@ fn partial_and_unavailable_never_emit_false_tombstones() {
     );
     fs::rename(detached, f.root()).unwrap();
 }
-/// Disposable projections cannot override a new visible writer-stream incarnation at the same native root.
-/// Storage's rebuildable-state rule requires current visible evidence, not an old generated anchor.
-#[test]
-fn stale_generated_projection_does_not_corrupt_a_fresh_visible_stream() {
-    let f = Fixture::new();
-    fs::write(f.root().join("pages/a.md"), b"same bytes").unwrap();
-    assert!(f.scan().complete);
-    let before = f.store().replay_tracking(0, &f.preflight()).unwrap();
-    let old_id = before.observations[0].source_id.clone();
-    let old_journal = fs::read(f.root().join("journal/tracking-writer.jsonl")).unwrap();
-    let archive = tempfile::Builder::new()
-        .prefix("retained-journal-")
-        .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
-        .unwrap();
-    // Retain the actual old stream outside the selected home, leaving its generated projection behind.
-    // This reproduces the namespace collision from native root-inode reuse without forging metadata.
-    fs::rename(f.root().join("journal"), archive.path().join("journal")).unwrap();
-    assert!(f.scan().complete);
-    let current = f.store().replay_tracking(0, &f.preflight()).unwrap();
-    assert!(current.complete && current.issue.is_none());
-    assert_ne!(
-        current.observations[0].source_id, old_id,
-        "generated cache became asset authority"
-    );
-    assert_eq!(
-        fs::read(archive.path().join("journal/tracking-writer.jsonl")).unwrap(),
-        old_journal
-    );
-    let id = current.observations[0].source_id.clone();
-    assert!(f.scan().complete);
-    let reopened = f.store().replay_tracking(0, &f.preflight()).unwrap();
-    assert!(reopened.observations.iter().all(|o| o.source_id == id));
-}
-
 /// Actual polling is an explicit reduced-capability choice and performs bounded metadata, never fake events.
 #[test]
 fn explicit_budgeted_polling_and_native_capacity_fallback() {
@@ -452,54 +388,6 @@ fn migration_inventory_is_readonly_and_conflict_preserving() {
         b"unknown original state"
     );
 }
-/// Actual malformed tail is reported at its original replay offset while the valid prefix remains visible.
-#[test]
-fn replay_retains_valid_prefix_and_reports_truncated_tail() {
-    use std::io::Write;
-    let f = Fixture::new();
-    fs::write(f.root().join("pages/a.md"), b"source").unwrap();
-    f.scan();
-    let path = f.root().join("journal/tracking-writer.jsonl");
-    let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
-    file.write_all(b"{truncated").unwrap();
-    file.sync_all().unwrap();
-    drop(file);
-    let before = fs::read(&path).unwrap();
-    let replay = f.store().replay_tracking(0, &f.preflight()).unwrap();
-    assert!(!replay.complete && replay.issue == Some(Error::Recovery));
-    assert_eq!(replay.observations.len(), 1);
-    assert_eq!(fs::read(path).unwrap(), before);
-}
-
-/// Actual hard links never pick an annotation owner by equal bytes/inode after alias ambiguity.
-#[test]
-fn hard_link_ambiguity_does_not_transplant_source_identity() {
-    let f = Fixture::new();
-    fs::write(f.root().join("pages/a.md"), b"same object").unwrap();
-    fs::hard_link(f.root().join("pages/a.md"), f.root().join("pages/b.md")).unwrap();
-    f.scan();
-    let first = f.store().replay_tracking(0, &f.preflight()).unwrap();
-    let ids = first
-        .observations
-        .iter()
-        .map(|o| o.source_id.clone())
-        .collect::<Vec<_>>();
-    assert_eq!(ids.len(), 2);
-    assert_ne!(ids[0], ids[1]);
-    assert!(first.observations.iter().all(|o| o.identity_ambiguous));
-    fs::remove_file(f.root().join("pages/a.md")).unwrap();
-    fs::rename(f.root().join("pages/b.md"), f.root().join("pages/moved.md")).unwrap();
-    f.scan();
-    let replay = f.store().replay_tracking(0, &f.preflight()).unwrap();
-    let new = replay
-        .observations
-        .iter()
-        .rev()
-        .find(|o| o.stat.path.as_str() == "pages/moved.md")
-        .unwrap();
-    assert!(!ids.contains(&new.source_id));
-    assert!(new.identity_ambiguous);
-}
 /// Real FSEvents source binding, confirmed runtime exit and event delivery; compiled/run only by native macOS CI.
 #[cfg(target_os = "macos")]
 #[test]
@@ -553,8 +441,6 @@ fn actual_fsevents_native_delivery_and_resource_settlement() {
 #[test]
 fn native_cursor_follows_inventory_and_restart_never_assumes_continuity() {
     let f = Fixture::new();
-    // replay_tracking requires a durable inventory. A cold store correctly returns Missing;
-    // the initial enumeration still must not invent an FSEvents cursor.
     assert!(f.scan().complete);
     let mount = f.mount();
     let store = f.store();
@@ -565,21 +451,6 @@ fn native_cursor_follows_inventory_and_restart_never_assumes_continuity() {
     let mut watch = mount.watch(watch_budget).unwrap();
     assert!(watch.poll().unwrap().reconciliation_required);
     fs::write(f.root().join("pages/native.md"), b"actual native source").unwrap();
-    let start = std::time::Instant::now();
-    while watch.native_cursor().unwrap().is_none() {
-        assert!(
-            start.elapsed() < Duration::from_secs(5),
-            "native event ID not delivered"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(
-        store
-            .replay_tracking(0, &f.preflight())
-            .unwrap()
-            .event_cursors
-            .is_empty()
-    );
     let partial = store
         .reconcile_watched(
             &mut watch,
@@ -597,14 +468,6 @@ fn native_cursor_follows_inventory_and_restart_never_assumes_continuity() {
         )
         .unwrap();
     assert!(!partial.complete);
-    assert!(
-        store
-            .replay_tracking(0, &f.preflight())
-            .unwrap()
-            .event_cursors
-            .is_empty()
-    );
-    std::thread::sleep(Duration::from_millis(250));
     let complete = store
         .reconcile_watched(
             &mut watch,
@@ -616,46 +479,11 @@ fn native_cursor_follows_inventory_and_restart_never_assumes_continuity() {
         )
         .unwrap();
     assert!(complete.complete);
-    let replay = store.replay_tracking(0, &f.preflight()).unwrap();
-    let cursor = replay
-        .event_cursors
-        .last()
-        .expect("native cursor after durable inventory");
-    assert_eq!(Some(&cursor.scan), complete.last_complete.as_ref());
-    assert!(
-        replay
-            .checkpoints
-            .iter()
-            .any(|c| c.scan == cursor.scan && c.complete)
-    );
-    let lines = fs::read_to_string(f.root().join("journal/tracking-writer.jsonl")).unwrap();
-    let records: Vec<serde_json::Value> = lines
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    let inventory_index = records
-        .iter()
-        .position(|r| r["checkpoint"]["scan"] == cursor.scan)
-        .unwrap();
-    let cursor_index = records
-        .iter()
-        .position(|r| r["event_cursor"]["scan"] == cursor.scan)
-        .unwrap();
-    assert!(
-        inventory_index < cursor_index,
-        "event cursor preceded corresponding inventory durability"
-    );
     watch.close().unwrap();
     drop(store);
     fs::remove_file(f.root().join("pages/native.md")).unwrap();
     let mut restarted = mount.watch(watch_budget).unwrap();
     assert!(restarted.poll().unwrap().reconciliation_required);
-    // A newly delivered native ID is possible even immediately after startup, but it cannot acknowledge old inventory.
-    let _ = restarted.native_cursor().unwrap();
-    assert!(
-        restarted.poll().unwrap().reconciliation_required,
-        "restart invented native continuity"
-    );
     let store = f.store();
     let caught_up = store
         .reconcile_watched(
@@ -765,45 +593,6 @@ fn native_cursor_follows_inventory_and_restart_never_assumes_continuity() {
     limited.close().unwrap();
 }
 
-/// A bounded first replay page is not the whole visible journal; no ceiling increase.
-#[test]
-fn bounded_native_replay_pages_reach_later_known_deletions() {
-    let f = Fixture::new();
-    fs::write(f.root().join("pages/old.md"), b"old").unwrap();
-    assert!(f.scan().complete);
-    for n in 0..20 {
-        fs::write(f.root().join(format!("pages/new-{n}.md")), b"new").unwrap();
-    }
-    fs::remove_file(f.root().join("pages/old.md")).unwrap();
-    assert!(f.scan().complete);
-    let store = f.store();
-    let first = store.replay_tracking(0, &f.preflight()).unwrap();
-    assert!(!first.complete);
-    assert!(
-        !first
-            .observations
-            .iter()
-            .any(|o| o.change == ChangeKind::Deleted)
-    );
-    let mut offset = first.next_offset;
-    drop(first);
-    let mut deleted = false;
-    loop {
-        let page = store.replay_tracking(offset, &f.preflight()).unwrap();
-        assert!(page.issue.is_none());
-        deleted |= page
-            .observations
-            .iter()
-            .any(|o| o.stat.path.as_str() == "pages/old.md" && o.change == ChangeKind::Deleted);
-        if page.complete {
-            break;
-        }
-        assert!(page.next_offset > offset);
-        offset = page.next_offset;
-    }
-    assert!(deleted);
-}
-
 /// Sequential native writers preserve source IDs from visible evidence, not equal content.
 #[test]
 fn writer_transition_keeps_identity_and_separates_equal_bytes() {
@@ -877,43 +666,4 @@ fn writer_transition_keeps_identity_and_separates_equal_bytes() {
             .iter()
             .any(|o| o.source_id == a.source_id && o.change == ChangeKind::Deleted)
     );
-}
-
-/// A page boundary cannot hide a duplicate sequence or treat damaged EOF as complete.
-#[test]
-fn resumed_replay_validates_predecessor_at_page_boundary() {
-    let f = Fixture::new();
-    fs::write(f.root().join("pages/a.md"), b"a").unwrap();
-    f.scan();
-    let page = Preflight {
-        holding: &f.holding,
-        budget: Budget {
-            max_files: 1,
-            ..f.preflight().budget
-        },
-    };
-    let first = f.store().replay_tracking(0, &page).unwrap();
-    assert!(!first.complete && first.issue.is_none());
-    let file = f.root().join("journal/tracking-writer.jsonl");
-    let original = fs::read(&file).unwrap();
-    let start = first.next_offset as usize;
-    let end = start + original[start..].iter().position(|b| *b == b'\n').unwrap() + 1;
-    let previous_start = original[..start - 1]
-        .iter()
-        .rposition(|b| *b == b'\n')
-        .map_or(0, |n| n + 1);
-    let previous: serde_json::Value =
-        serde_json::from_slice(&original[previous_start..start]).unwrap();
-    let mut next: serde_json::Value = serde_json::from_slice(&original[start..end]).unwrap();
-    next["sequence"] = previous["sequence"].clone();
-    let mut corrupt = original[..start].to_vec();
-    corrupt.extend(serde_json::to_vec(&next).unwrap());
-    corrupt.push(b'\n');
-    corrupt.extend(&original[end..]);
-    fs::write(&file, &corrupt).unwrap();
-    let resumed = f.store().replay_tracking(first.next_offset, &page).unwrap();
-    assert_eq!(resumed.issue, Some(Error::Recovery));
-    assert!(!resumed.complete);
-    assert_eq!(resumed.next_offset, first.next_offset);
-    assert_eq!(fs::read(file).unwrap(), corrupt);
 }

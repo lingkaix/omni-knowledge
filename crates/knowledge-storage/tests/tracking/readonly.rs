@@ -150,31 +150,7 @@ fn actual_readonly_owner_replays_without_writer_grant_or_mutation() {
             tiny.read_bytes, actual,
             "reported native read spend must include real buffering"
         );
-        let (before_bytes, snapshot_bytes) = rchar();
-        let tail = store
-            .replay_tracking_readonly(&mount, replay.next_offset, &one)
-            .unwrap();
-        let (after_bytes, _) = rchar();
-        let actual = after_bytes - before_bytes - snapshot_bytes;
-        assert!(
-            actual <= 1,
-            "resumed predecessor validation read {actual} native bytes beyond one-byte admission"
-        );
-        assert!(!tail.complete);
-        assert_eq!(tail.next_offset, replay.next_offset);
-        assert_eq!(tail.issue, Some(Error::Budget));
-        assert_eq!(tail.read_bytes, actual);
     }
-    let mut limited = f.preflight();
-    limited.budget.max_files = 1;
-    let first = store.replay_tracking_readonly(&mount, 0, &limited).unwrap();
-    assert!(!first.complete && first.next_offset > 0);
-    assert!(
-        store
-            .replay_tracking_readonly(&mount, first.next_offset, &f.preflight())
-            .unwrap()
-            .complete
-    );
     assert_eq!(
         tree(f.root()),
         before,

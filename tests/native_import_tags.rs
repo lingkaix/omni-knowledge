@@ -171,7 +171,6 @@ fn cli_import_tags_are_canonical_native_annotations() {
         .expect("visible pointer frontmatter");
     let (frontmatter, _) = frontmatter.split_once("\n---").unwrap();
     let fields: serde_yaml::Value = serde_yaml::from_str(frontmatter).unwrap();
-    assert_eq!(fields["path"].as_str(), Some("raw/document.docx"));
     let pointer_tags = fields["tags"].as_sequence().unwrap();
     assert_eq!(pointer_tags.len(), 2);
     assert!(

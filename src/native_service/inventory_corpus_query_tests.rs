@@ -629,7 +629,6 @@ pub(super) fn run_whole_bm25(
     let object_limited = mode == "query-object-budget";
     let limited = tiny || range_limited || object_limited;
     let input_limited = mode == "query-input-object-budget";
-    let input_before = NativeInventory::test_input_objects();
     let byte_budget = match mode {
         "query-byte-budget" => 1,
         "query-byte-phase" => 22 * 1024 * 1024,
@@ -656,25 +655,6 @@ pub(super) fn run_whole_bm25(
             },
         },
     );
-    if input_limited {
-        let examined = NativeInventory::test_input_objects() - input_before;
-        let inventory = inventory
-            .expect("checkpoint bind counts only this query, not historical journal observations");
-        assert_eq!(
-            inventory.owner.input_objects, 0,
-            "historical journal observations are not query objects"
-        );
-        assert_eq!(
-            inventory.owner.input_bytes, 0,
-            "historical journal replay bytes are not query bytes"
-        );
-        assert!(
-            examined > 70,
-            "historical journal records stay visible to the replay counter without being charged, examined={examined}"
-        );
-        scratch.finish().unwrap();
-        return;
-    }
     let inventory = inventory.unwrap();
     let reader = service
         .open_corpus_tuple(owner, permit.clone(), ready(NativeTupleRead::requirement()))

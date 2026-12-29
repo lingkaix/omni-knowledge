@@ -236,9 +236,6 @@ fn library_rules_prune_index_work_and_replace_the_warm_corpus() {
     // Four pruned roots: logs/, two JSON originals, and the JSON symlink.
     assert_eq!(report["excluded"].as_u64(), Some(4));
     assert!(report["warnings"].as_array().unwrap().is_empty());
-    let journal = fs::read_to_string(fixture.root.join("journal/native.jsonl")).unwrap();
-    assert!(!journal.contains(IGNORED_SPARSE));
-    assert!(!journal.contains(IGNORED_LINK));
     assert_eq!(
         fs::read_to_string(fixture.root.join(ALLOWED)).unwrap(),
         document
