@@ -1025,6 +1025,10 @@ fn run_refresh(
 trait SearchDelivery {
     /// Return the response only while its live scope and retained evidence remain current.
     fn search_result(&self) -> Result<&wire::SearchResult>;
+    /// Borrow a checked prefix notice. Governed publications do not use local text limits.
+    fn index_notice(&self) -> Result<&str> {
+        Ok("")
+    }
 }
 
 /// Sort the retained BM25 hits by displayed score within each library and preserve original ties.
@@ -1049,6 +1053,9 @@ pub(crate) fn order_bm25_delivery(result: &mut wire::SearchResult) {
 impl SearchDelivery for NativeQueryController {
     fn search_result(&self) -> Result<&wire::SearchResult> {
         NativeQueryController::search_result(self)
+    }
+    fn index_notice(&self) -> Result<&str> {
+        NativeQueryController::index_notice(self)
     }
 }
 impl SearchDelivery for governed_query::PublishedDelivery {
@@ -1291,6 +1298,11 @@ impl<'a> NativeQueryReply<'a> {
                     } else {
                         serde_json::to_writer(&mut *checked, std::str::from_utf8(encoded)?)?;
                     }
+                    let notice = controller.index_notice()?;
+                    if !notice.is_empty() {
+                        checked.write_all(b"},{\"type\":\"text\",\"text\":")?;
+                        serde_json::to_writer(&mut *checked, notice)?;
+                    }
                     checked.write_all(b"}]")?;
                     if !legacy {
                         checked.write_all(b",\"structuredContent\":")?;
@@ -1370,6 +1382,20 @@ impl<'a> NativeQueryReply<'a> {
             )?;
             Ok(())
         })
+    }
+    /// Write a successful search's prefix notice to CLI stderr, if present.
+    /// Stop on access loss or an output failure, including a failed final flush.
+    pub fn write_index_notice(&self, output: &mut impl Write) -> Result<()> {
+        if let ReplyContent::Search { controller, .. } = &self.content {
+            let notice = controller.index_notice()?;
+            if !notice.is_empty() {
+                write_checked(output, *controller, |checked| {
+                    checked.write_all(notice.as_bytes())?;
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(())
     }
     /// Return a human-readable notice when any delivered group had partial enumeration.
     /// Rechecks the live delivery guard so non-canonical CLI notices cannot outlive access.

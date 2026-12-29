@@ -20,6 +20,8 @@ struct Inputs {
 /// Controllers keep this owner through all component consumers and bounded delivery.
 pub struct NativeTupleRead {
     pub(super) physical: Arc<Physical>,
+    /// Effective direct-text policy checked against this exact tuple's sealed fingerprint.
+    pub(super) text_limit: crate::IndexTextLimit,
     pub(super) permit: Arc<Permit>,
     pub(super) deadline: Instant,
 }
@@ -910,6 +912,7 @@ impl NativeLibraryService {
         });
         let mut reader = NativeTupleRead {
             physical,
+            text_limit: self.index_text_limit.clone(),
             permit: inputs.permit,
             deadline,
         };
