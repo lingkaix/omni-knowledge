@@ -139,6 +139,10 @@ Keywords are alternatives through independently selected methods; `required_tags
 For local governed Query, `include_sources` and `include_inactive` are optional booleans with default false.
 Governed query, notebook read/list, rule push, and publication commands honor the selected library manifest's `convention_version` (`0.2` or `0.3`) without changing wire DTO shapes; authorized inactive inspection reports readable OKF 0.3 `superseded_by` successors and distinct freshness/lifecycle facts.
 Notebook reads pinned to an earlier accepted revision apply the `convention_version` recorded in `omni-knowledge.json` at that pinned revision while keeping read rights decided against current access and current visible pages, and refuse revisions with a missing or unknown manifest convention as `unsupported`.
+Local notebook JSON reads include [backlinks](search.md#notebook-backlinks) in `facts.linked_from` at the returned `notebook_revision`.
+Each entry contains the logical `page_id` without the text root or `.md`, the authored `title`, and `eligible` for the default active selection.
+An empty array means no linking page is readable in this selection.
+Plain text reads return only the published page bytes.
 Source opt-in hits carry `governance: "ungoverned_source"`.
 The [retrieval contract](search.md#freshness-eligibility-and-completeness) owns eligibility and current access checks.
 An empty keyword list with no image query means browsing, not a failed search.

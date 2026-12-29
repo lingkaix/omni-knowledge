@@ -63,7 +63,7 @@ pub struct PublishedPage {
     pub generated: Option<Generated>,
     /// Advisory trust tier computed from current `verified` events (`verified.at >= generated.at`).
     pub trust_tier: TrustTier,
-    /// Bundle-relative Markdown page links normalized by the OKF validator.
+    /// Normalized Markdown page links and local OKF 0.2 page resources, excluding succession alone.
     pub local_links: BTreeSet<String>,
     /// True when the author explicitly records the absence of an enforcing check.
     pub unbacked: bool,
