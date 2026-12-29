@@ -33,6 +33,8 @@ pub enum CuratorSaveOutcome {
         content_digest: String,
         /// Whether this save made an accepted integration.
         changed: bool,
+        /// Actual substitutions for this submission, even if the result equals the base.
+        automatic_marks: Vec<okf::AutomaticMark>,
     },
     /// Competing bytes were preserved. The caller still owns the submitted draft.
     Conflict {
@@ -50,6 +52,8 @@ pub enum CuratorSaveError {
     NotAPage,
     /// Malformed request or invalid candidate content.
     Invalid,
+    /// The submitted layout does not support a proven automatic substitution.
+    AttributionUnsafe,
     /// The selected publication is missing or unavailable.
     Unavailable,
     /// The bounded operation cannot fit its allowance.
@@ -69,6 +73,7 @@ impl CuratorSaveError {
             Self::OwnerRequired => "owner_required",
             Self::NotAPage => "not_a_page",
             Self::Invalid => "invalid",
+            Self::AttributionUnsafe => okf::UNSAFE_ATTRIBUTION.code,
             Self::Unavailable => "unavailable",
             Self::BudgetExhausted => "budget_exhausted",
             Self::Busy => "busy",
@@ -195,12 +200,16 @@ impl CuratorSave {
                 version: base.clone(),
                 content_digest: base_digest,
                 changed: false,
+                automatic_marks: Vec::new(),
             });
         }
         if okf::authored_header(&base_body).is_none() {
             return Err(CuratorSaveError::NotAPage.into());
         }
-        let body = local.attribute_candidate(
+        let okf::AttributedPage {
+            text: body,
+            automatic_marks,
+        } = local.attribute_candidate(
             path,
             self.body,
             base,
@@ -217,6 +226,7 @@ impl CuratorSave {
                 version: base.clone(),
                 content_digest: base_digest,
                 changed: false,
+                automatic_marks,
             });
         }
 
@@ -278,6 +288,7 @@ impl CuratorSave {
                         version,
                         content_digest: digest,
                         changed: true,
+                        automatic_marks,
                     })
                 }
                 Phase::Conflict => Err(Error::Conflict.into()),

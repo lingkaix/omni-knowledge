@@ -81,8 +81,15 @@ There is no general branch create/delete/checkout/reset/rebase API.
 The service can prepare merge/rebase candidates internally but cannot expose an alternate model self-approval route.
 An agent-proposed integration always needs human confirmation bound to proposal ID, expected base, candidate commit, complete diff digest, and affected paths.
 For an OKF 0.3 library, the proposal owner validates drafts against the library's `convention_version: "0.3"` profile and stamps non-human `generated.by`, current UTC `generated.at`, and `x-openkit-review-state: "accepted"` on meaningful edits before preparing the proposal diff so confirmation binds the exact bytes to be accepted.
-Non-human proposals refuse `human:` actor claims and refuse adding or changing any `human:` `verified` entry; trusted native human saves (`CuratorSave`) stamp `human:curator` and `user-authored` and may update `human:` `verified` entries.
-Unchanged edits and exact restores of accepted historical revisions preserve their original `generated` attribution without manufacturing empty commits.
+Non-human proposals refuse `human:` actor claims and refuse adding or changing any `human:` `verified` entry; trusted native human saves (`CuratorSave`) stamp `human:curator` and `user-authored` on meaningful edits and may update `human:` `verified` entries.
+For direct saves, apply the [Storage attribution rules](storage.md#local-okf-validation) and compare the final bytes with the accepted base to decide whether to publish.
+When the final bytes equal the base, keep its revision and digest without creating a commit.
+A layout or comment change publishes with the original marks when meaning is unchanged.
+An exact same-path restore preserves the accepted revision's original marks.
+A successful local `saveText` reply includes the accepted version, content digest, `changed` flag and `automatic_marks` array.
+Each automatic substitution reports its `field`, `submitted` value and `saved` value from that save.
+Correcting only owned values can leave the accepted bytes unchanged and still report corrections.
+Identical input and exact restores return an empty array.
 For new OKF 0.3 page proposals, bind the original submission before attribution to the operation so changed input cannot replay an identical stamped result.
 Only the same authorized request can resume the retained tree and candidate after interruption.
 A prepared object alone grants no public read access.
