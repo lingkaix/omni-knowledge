@@ -219,6 +219,27 @@ pub fn extract_index_file_funded(
     })
 }
 
+/// Identifies a direct prefix cut in same-build extraction receipts for originals over `limit`.
+/// A positive limit can split the first scalar. Only accept the producer's exact cut receipt
+/// for that empty prefix, not an invalid UTF-8 diagnostic or an unrecognized binary format.
+pub fn capped_direct_text(format: &str, status: &str, limit: usize, warnings: &[String]) -> bool {
+    if !uses_direct_text(format) {
+        return false;
+    }
+    match (status, limit) {
+        ("partial", _) | ("metadata-only", 0) => true,
+        ("metadata-only", 1..=3) if format != "unknown" => {
+            warnings.first() == Some(&prefix_warning(limit))
+        }
+        _ => false,
+    }
+}
+
+/// Return the prefix-cut diagnostic shared by extraction and its empty-receipt check.
+fn prefix_warning(limit: usize) -> String {
+    format!("Indexed text was limited to the first {limit} bytes")
+}
+
 /// Decodes only the capped bytes and drops an incomplete trailing UTF-8 code point.
 fn parse_text_prefix(
     format: &str,
@@ -226,7 +247,7 @@ fn parse_text_prefix(
     bytes: &[u8],
     limit: usize,
 ) -> Result<Extraction> {
-    let warning = format!("Indexed text was limited to the first {limit} bytes");
+    let warning = prefix_warning(limit);
     if limit == 0 {
         return Ok(metadata_only(format, warning));
     }
@@ -363,7 +384,7 @@ fn classify(extension: &str) -> String {
 
 /// Returns whether the detected extraction format uses original bytes, not a parser's output.
 /// Use the observed format, not the filename: PDF detection can override a text suffix.
-pub fn uses_direct_text(format: &str) -> bool {
+fn uses_direct_text(format: &str) -> bool {
     !opaque_mode(format) && !matches!(format, "doc" | "rtf")
 }
 
