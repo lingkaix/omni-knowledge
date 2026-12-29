@@ -147,21 +147,33 @@ impl Fixture {
              source_refs: []\nx-fixture: unchanged extension\n---\n# Section\r\n\r\nOriginal café",
         );
         let base = with_claim(account, &library, "bridge-bootstrap", |scope| {
-            let history = History::init(&repo, &home, text_root, owner.clone(), scope.claim).unwrap();
+            let history =
+                History::init(&repo, &home, text_root, owner.clone(), scope.claim).unwrap();
             fs::set_permissions(&repo, fs::Permissions::from_mode(0o700)).unwrap();
             let store = open_store(&home, &library, text_root);
-            let mut changes: Vec<_> = [(PAGE_PATH, base_text.as_str()), (NESTED_PAGE_PATH, base_text.as_str())]
-                .into_iter().chain(NAVIGATION).map(|(path, text)| Change {
-                    path: path.replacen("pages", text_root, 1),
-                    text: Some(text.to_owned()),
-                }).collect();
+            let mut changes: Vec<_> = [
+                (PAGE_PATH, base_text.as_str()),
+                (NESTED_PAGE_PATH, base_text.as_str()),
+            ]
+            .into_iter()
+            .chain(NAVIGATION)
+            .map(|(path, text)| Change {
+                path: path.replacen("pages", text_root, 1),
+                text: Some(text.to_owned()),
+            })
+            .collect();
             if text_root == "wiki" {
                 let path = "omni-knowledge.json";
-                let mut marker: Value = serde_json::from_slice(&fs::read(home.join(path)).unwrap()).unwrap();
+                let mut marker: Value =
+                    serde_json::from_slice(&fs::read(home.join(path)).unwrap()).unwrap();
                 marker["text_root"] = json!(text_root);
-                changes.push(Change { path: path.into(), text: Some(marker.to_string()) });
+                changes.push(Change {
+                    path: path.into(),
+                    text: Some(marker.to_string()),
+                });
             }
-            let expected: Vec<_> = changes.iter()
+            let expected: Vec<_> = changes
+                .iter()
                 .map(|change| Expected {
                     path: change.path.clone(),
                     version: store.observe(&change.path, scope).unwrap(),
@@ -211,7 +223,11 @@ impl Fixture {
                 scope.claim,
             )
             .unwrap();
-            inspect(&history, &open_store(&self.home, &self.library, self.text_root), scope)
+            inspect(
+                &history,
+                &open_store(&self.home, &self.library, self.text_root),
+                scope,
+            )
         })
     }
 
@@ -411,26 +427,36 @@ fn refuses(reply: &Value, code: &str) {
 /// The declared wiki remains browsable and readable, but the pages-only writer cannot edit it.
 #[test]
 fn mapped_wiki_reads_the_accepted_page_without_edit() {
-    isolated_at("mapped_wiki_reads_the_accepted_page_without_edit", "wiki", |fixture| {
-        let bridge = fixture.bridge();
-        let path = "wiki/notebook/cited.md";
-        let root = answer(&bridge, &json!({"op":"browse", "path":""}));
-        assert_eq!(root["text_root"], "wiki");
-        assert!(root["entries"].as_array().unwrap().iter().any(|entry| entry["path"] == "wiki"));
-        let folder = answer(&bridge, &json!({"op":"browse", "path":"wiki/notebook"}));
-        assert_eq!(folder["entries"], json!([{"path":path,"kind":"governed"}]));
-        let page = answer(&bridge, &json!({"op":"read", "path":path}));
-        assert_eq!(page["label"], "accepted", "{page}");
-        assert_eq!(page["text_root"], "wiki");
-        assert_eq!(page["path"], path);
-        assert_eq!(page["page_id"], PAGE);
-        assert_eq!(page["library_id"], fixture.library);
-        assert_eq!(page["version"], fixture.base.as_str());
-        assert_eq!(page["text"], fixture.base_text);
-        assert_eq!(page["facts"]["eligible"], true);
-        assert_eq!(page["truncated"], false);
-        assert_eq!(page["editable"], false);
-    });
+    isolated_at(
+        "mapped_wiki_reads_the_accepted_page_without_edit",
+        "wiki",
+        |fixture| {
+            let bridge = fixture.bridge();
+            let path = "wiki/notebook/cited.md";
+            let root = answer(&bridge, &json!({"op":"browse", "path":""}));
+            assert_eq!(root["text_root"], "wiki");
+            assert!(
+                root["entries"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| entry["path"] == "wiki")
+            );
+            let folder = answer(&bridge, &json!({"op":"browse", "path":"wiki/notebook"}));
+            assert_eq!(folder["entries"], json!([{"path":path,"kind":"governed"}]));
+            let page = answer(&bridge, &json!({"op":"read", "path":path}));
+            assert_eq!(page["label"], "accepted", "{page}");
+            assert_eq!(page["text_root"], "wiki");
+            assert_eq!(page["path"], path);
+            assert_eq!(page["page_id"], PAGE);
+            assert_eq!(page["library_id"], fixture.library);
+            assert_eq!(page["version"], fixture.base.as_str());
+            assert_eq!(page["text"], fixture.base_text);
+            assert_eq!(page["facts"]["eligible"], true);
+            assert_eq!(page["truncated"], false);
+            assert_eq!(page["editable"], false);
+        },
+    );
 }
 
 /// Only trusted native binding authorizes the exact library, logical page, base and full Markdown.
