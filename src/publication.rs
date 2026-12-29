@@ -300,19 +300,19 @@ impl LocalHistory {
         review_state: okf::ReviewState,
         timestamp: Option<time::OffsetDateTime>,
         scope: &Scope<'_>,
-    ) -> Result<String> {
+    ) -> Result<okf::AttributedPage> {
         if self.convention == okf::Convention::V0_2 || path == okf::SCHEMA_PATH {
-            return Ok(text);
+            return Ok(okf::AttributedPage::unmarked(text));
         }
         let Some(relative) = path
             .strip_prefix(self.text_root.as_str())
             .and_then(|rest| rest.strip_prefix('/'))
             .filter(|rest| okf::is_page_path(rest))
         else {
-            return Ok(text);
+            return Ok(okf::AttributedPage::unmarked(text));
         };
         if matches!(relative.rsplit('/').next(), Some("index.md" | "log.md")) {
-            return Ok(text);
+            return Ok(okf::AttributedPage::unmarked(text));
         }
         actor.generated_by().map_err(|error| {
             anyhow::Error::from(Error::Invalid)
@@ -325,7 +325,7 @@ impl LocalHistory {
             scope.claim,
         )?;
         if previous.as_deref() == Some(text.as_str()) {
-            return Ok(text);
+            return Ok(okf::AttributedPage::unmarked(text));
         }
         if self.history.contains_accepted_ancestor_bytes(
             base,
@@ -339,8 +339,24 @@ impl LocalHistory {
                         .context(format!("candidate failed OKF attribution checks: {error}"))
                 },
             )?;
-            return Ok(text);
+            return Ok(okf::AttributedPage::unmarked(text));
         }
+        okf::prepare_page_attribution(
+            self.convention,
+            relative,
+            &text,
+            actor,
+            review_state,
+            previous.as_deref(),
+            timestamp.unwrap_or_else(time::OffsetDateTime::now_utc),
+        )
+        .map_err(|error| {
+            if error == okf::UNSAFE_ATTRIBUTION {
+                return CuratorSaveError::AttributionUnsafe.into();
+            }
+            anyhow::Error::from(Error::Invalid)
+                .context(format!("candidate failed OKF attribution checks: {error}"))
+        })
     }
 
     /// Publish an isolated proposal under the caller's exact selected base and draft bytes.
@@ -382,6 +398,7 @@ impl LocalHistory {
                     timestamp,
                     scope,
                 )
+                .map(|candidate| candidate.text)
             };
             let text = match retained {
                 Some(RetainedSubmission::Legacy(text)) => {

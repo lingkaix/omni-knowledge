@@ -4,7 +4,8 @@ mod attribution;
 mod governed;
 mod references;
 pub use attribution::{
-    extract_generated_at,
+    Actor, AttributedPage, AttributionError, AutomaticMark, ReviewState, UNSAFE_ATTRIBUTION,
+    assert_no_agent_human_verified_change, extract_generated_at, prepare_page_attribution,
 };
 pub use governed::{
     Generated, PageReference, PublishedPage, TrustTier, inspect_published_page,

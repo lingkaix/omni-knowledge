@@ -16,7 +16,10 @@ The [M1 native consumer freeze](m1-interface.md) gives compatible compiled calls
 `okf` checks caller-supplied page and schema bytes against the [local OKF contract](../../docs/specs/storage.md#local-okf-validation) for both retained OKF 0.2 (`openkit-knowledge-profile-v1` / `openkit-scope-knowledge-schema-v1`) and shared OKF 0.3 (`openkit-knowledge-profile-v2` / `openkit-scope-knowledge-schema-v2`) bundles.
 The default entry points stay pinned to OKF 0.2; callers validating or projecting an OKF 0.3 bundle select `Convention::V0_3` explicitly through the `*_with_convention` functions and supply bundle link checks.
 `AcceptedSnapshot::hidden_conflict_targets_with_convention` projects hidden unresolved Observation holds under the caller's admitted convention.
-For OKF 0.3 publication, `okf::attribute_page` and `okf::assert_no_agent_human_verified_change` stamp trusted `generated` and `x-openkit-review-state` metadata before diffing, preserve unchanged bytes, and refuse non-human `human:` actor claims or `verified` edits.
+`okf::prepare_page_attribution` returns the exact candidate text and the automatic changes to a human submission.
+It preserves unrelated bytes and refuses a substitution that cannot be confined to the owned values.
+Non-human proposals retain their canonical encoding for History retries.
+The attribution owner and `okf::assert_no_agent_human_verified_change` enforce the [actor and verification rules](../../docs/specs/storage.md#local-okf-validation) before diffing.
 The validator reports conformance and never installs or rewrites bytes.
 The body editor uses `okf::authored_header` to compare exact front matter, including delimiters and line endings.
 
