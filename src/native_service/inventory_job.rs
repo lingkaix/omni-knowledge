@@ -197,10 +197,7 @@ impl NativeRefreshJob {
         verification: Budget,
     ) -> Result<NativeProcessing> {
         self.cause.check()?;
-        anyhow::ensure!(
-            claim.stop_requested(self.key())?.is_none(),
-            "Refresh stopped"
-        );
+        crate::admitted::claim_checkpoint(claim, self.key())?;
         anyhow::ensure!(
             Arc::ptr_eq(&observed.page.inventory, &self.cause.inventory.owner),
             "foreign native inventory owner"

@@ -210,7 +210,7 @@ impl NativeSource {
         expected: Key<'_>,
     ) -> Result<Self> {
         Self::open_controlled(library, path, permit, budget, || {
-            admitted::refresh_checkpoint(claim, expected)
+            admitted::claim_checkpoint(claim, expected)
         })
     }
     fn open_controlled(
@@ -612,13 +612,7 @@ impl NativeProcessing {
     /// Use only an actual scheduler-returned Claim. M1 validates its exact generation/key and M3
     /// spends only via native split_claim; no independent debit or metadata-as-permission fallback.
     pub fn funding<'a>(&'a self, claim: &'a mut Claim) -> Result<Funding<'a>> {
-        self.source.check()?;
-        if let Some(cause) = &self.refresh {
-            cause.check()?;
-        }
-        if let Some(stop) = claim.stop_requested(self.key())? {
-            return Err(admitted::Stopped(stop).into());
-        }
+        self.check(claim)?;
         let funding = Funding::Claim {
             claim,
             expected: self.key(),
@@ -632,9 +626,6 @@ impl NativeProcessing {
         if let Some(cause) = &self.refresh {
             cause.check()?;
         }
-        if let Some(stop) = claim.stop_requested(self.key())? {
-            return Err(admitted::Stopped(stop).into());
-        }
-        Ok(())
+        admitted::claim_checkpoint(claim, self.key())
     }
 }

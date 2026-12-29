@@ -524,8 +524,8 @@ mod admitted {
         }
     }
     impl std::error::Error for Stopped {}
-    /// Checks the shared deadline and cancellation state of one actual refresh claim.
-    pub(super) fn refresh_checkpoint(
+    /// Check cancellation and the original wall deadline together, whoever holds the claim.
+    pub(super) fn claim_checkpoint(
         claim: &knowledge_core::jobs::Claim,
         key: knowledge_core::jobs::Key<'_>,
     ) -> Result<()> {
@@ -538,13 +538,13 @@ mod admitted {
         );
         Ok(())
     }
+    /// Recheck both the enclosing operation and any live scheduler loan before funded work.
     pub(super) fn funded_checkpoint(funding: &Funding<'_>) -> Result<()> {
         checkpoint()?;
         if let Funding::Claim { claim, expected } | Funding::ClaimStage { claim, expected } =
             funding
-            && let Some(stop) = claim.stop_requested(*expected)?
         {
-            return Err(Stopped(stop).into());
+            claim_checkpoint(claim, *expected)?;
         }
         Ok(())
     }

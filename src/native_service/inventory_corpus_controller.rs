@@ -461,7 +461,7 @@ impl NativeBm25Run {
             self.library,
             offset,
             Budget {
-                max_files: 64.min(budget.max_files),
+                max_files: query_page_size(budget),
                 max_bytes: budget.max_bytes,
                 max_millis: budget.max_millis,
                 max_memory_bytes: PAGE_MEMORY,
@@ -500,6 +500,29 @@ impl NativeBm25Run {
             Err(wire::authority::ScopeRejoinError::Released(code)) => Err(refused_error(code)),
         }
     }
+    /// Keep the current page loan until a different source page is required.
+    fn select_page(&mut self, offset: u64) -> Result<&NativeInventoryPage> {
+        if self
+            .data
+            .as_ref()
+            .expect("actual owner")
+            .page
+            .as_ref()
+            .is_none_or(|(start, _)| *start != offset)
+        {
+            self.release_page()?;
+            let page = self.read_inventory_page(offset)?;
+            self.data.as_mut().expect("actual owner").page = Some((offset, page));
+        }
+        Ok(&self
+            .data
+            .as_ref()
+            .expect("actual owner")
+            .page
+            .as_ref()
+            .expect("actual page")
+            .1)
+    }
     fn published_fast_path(&self, shard: &Shard) -> Result<bool> {
         if shard.parts.is_empty() {
             return Ok(false);
@@ -522,7 +545,10 @@ impl NativeBm25Run {
             let Some(locator) = expected.document.locator.as_deref() else {
                 return Ok(false);
             };
-            if library.inventory.owner.path_excluded(locator) {
+            if library.inventory.owner.path_excluded(locator)
+                || library.source_page(&self.claim, &expected.document.key.id, locator)
+                    != Some(shard.page_offset)
+            {
                 return Ok(false);
             }
             let Ok(relative) = wire::RelativePath::new(locator) else {
@@ -655,20 +681,10 @@ impl NativeBm25Run {
         let (shard, next) = read_frame_admitted::<Shard>(&catalog, at, &|n| {
             self.query.cause.admit_io(&self.claim, n)
         })?;
-        if self
-            .data
-            .as_ref()
-            .expect("actual owner")
-            .page
-            .as_ref()
-            .is_none_or(|(offset, _)| *offset != shard.page_offset)
-        {
-            self.release_page()?;
-            let page = self.read_inventory_page(shard.page_offset)?;
-            self.data.as_mut().expect("actual owner").page = Some((shard.page_offset, page));
-        }
         let mut fast_parts = None;
         if self.published_fast_path(&shard)? {
+            // Every member was independently located on this page of the current selection.
+            self.select_page(shard.page_offset)?;
             let cursor = self.data.as_ref().expect("actual owner").source;
             let (parts, end_cursor) = {
                 let library = &self.query.cause.libraries[self.library];
@@ -720,7 +736,7 @@ impl NativeBm25Run {
             for expected in &shard.parts {
                 let cursor = self.data.as_ref().expect("actual owner").source;
                 self.query.cause.admit_object(&self.claim)?;
-                let (part, after, locator, excluded, scan_drift) = {
+                let (part, after, locator, excluded, current_page) = {
                     let library = &self.query.cause.libraries[self.library];
                     let (part, after) = library
                         .reader
@@ -744,8 +760,9 @@ impl NativeBm25Run {
                             ),
                             Err(wire::ErrorCode::NotExposed)
                         );
-                    let scan_drift = library.inventory.scan() != library.reader.physical.data.scan;
-                    (part, after, locator, excluded, scan_drift)
+                    let current_page =
+                        library.source_page(&self.claim, &expected.document.key.id, &locator);
+                    (part, after, locator, excluded, current_page)
                 };
                 if excluded {
                     self.data.as_mut().expect("actual owner").source = after;
@@ -758,54 +775,18 @@ impl NativeBm25Run {
                     .expect("actual owner")
                     .coverage
                     .begin(source_id, &expected.status);
-                let mut observed = self
-                    .data
-                    .as_ref()
-                    .expect("actual owner")
-                    .page
-                    .as_ref()
-                    .expect("actual page")
-                    .1
-                    .sources()
-                    .find(|s| same_observed(s, source_id, &locator));
-                if observed.is_none() && scan_drift {
-                    self.release_page()?;
-                    let mut offset = 0u64;
-                    loop {
-                        let page = self.read_inventory_page(offset)?;
-                        let found = page
-                            .sources()
-                            .find(|s| same_observed(s, source_id, &locator));
-                        let complete = page.complete();
-                        let next_offset = page.next_offset();
-                        self.data.as_mut().expect("actual owner").page = Some((offset, page));
-                        if found.is_some() {
-                            observed = found;
-                            break;
-                        }
-                        if complete {
-                            break;
-                        }
-                        anyhow::ensure!(next_offset > offset, "inventory page made no progress");
-                        self.release_page()?;
-                        offset = next_offset;
-                    }
-                }
-                let Some(observed) = observed else {
-                    if scan_drift {
-                        if first_source {
-                            self.data
-                                .as_mut()
-                                .expect("actual owner")
-                                .coverage
-                                .unavailable += 1;
-                        }
-                        self.data.as_mut().expect("actual owner").unavailable_parts += 1;
-                        self.data.as_mut().expect("actual owner").source = after;
-                        continue;
-                    }
-                    bail!("actual M1 page source absent");
+                let Some(offset) = current_page else {
+                    let data = self.data.as_mut().expect("actual owner");
+                    data.coverage.unavailable += u64::from(first_source);
+                    data.unavailable_parts += 1;
+                    data.source = after;
+                    continue;
                 };
+                let observed = self
+                    .select_page(offset)?
+                    .sources()
+                    .find(|s| same_observed(s, source_id, &locator))
+                    .context("actual M1 page source absent")?;
                 let result = self.query.source_part(
                     library_id,
                     &self.claim,
@@ -1674,7 +1655,7 @@ impl NativeMetadataRun {
             self.library,
             offset,
             Budget {
-                max_files: 64.min(budget.max_files),
+                max_files: query_page_size(budget),
                 max_bytes: budget.max_bytes,
                 max_millis: budget.max_millis,
                 max_memory_bytes: PAGE_MEMORY,
@@ -2654,7 +2635,7 @@ impl NativeScanRun {
             self.library,
             offset,
             Budget {
-                max_files: 64.min(budget.max_files),
+                max_files: query_page_size(budget),
                 max_bytes: budget.max_bytes,
                 max_millis: budget.max_millis,
                 max_memory_bytes: PAGE_MEMORY,
@@ -2749,22 +2730,10 @@ impl NativeScanRun {
         let (shard, next) = read_frame_admitted::<Shard>(&catalog, at, &|n| {
             self.query.cause.admit_io(&self.claim, n)
         })?;
-        if self
-            .data
-            .as_ref()
-            .expect("actual owner")
-            .page
-            .as_ref()
-            .is_none_or(|(offset, _)| *offset != shard.page_offset)
-        {
-            self.release_page()?;
-            let page = self.read_inventory_page(shard.page_offset)?;
-            self.data.as_mut().expect("actual owner").page = Some((shard.page_offset, page));
-        }
         for expected in &shard.parts {
             let cursor = self.data.as_ref().expect("actual owner").source;
             self.query.cause.admit_object(&self.claim)?;
-            let (part, after, locator, excluded, scan_drift) = {
+            let (part, after, locator, excluded, current_page) = {
                 let library = &self.query.cause.libraries[self.library];
                 let (part, after) = library
                     .reader
@@ -2788,8 +2757,9 @@ impl NativeScanRun {
                         ),
                         Err(wire::ErrorCode::NotExposed)
                     );
-                let scan_drift = library.inventory.scan() != library.reader.physical.data.scan;
-                (part, after, locator, excluded, scan_drift)
+                let current_page =
+                    library.source_page(&self.claim, &expected.document.key.id, &locator);
+                (part, after, locator, excluded, current_page)
             };
             if excluded {
                 self.data.as_mut().expect("actual owner").source = after;
@@ -2802,7 +2772,26 @@ impl NativeScanRun {
                 .expect("actual owner")
                 .coverage
                 .begin(source_id, &expected.status);
-            let mut observed = self
+            let Some(offset) = current_page else {
+                let data = self.data.as_mut().expect("actual owner");
+                data.coverage.unavailable += u64::from(first_source);
+                data.unavailable_parts += 1;
+                data.source = after;
+                continue;
+            };
+            if self
+                .data
+                .as_ref()
+                .expect("actual owner")
+                .page
+                .as_ref()
+                .is_none_or(|(start, _)| *start != offset)
+            {
+                self.release_page()?;
+                let page = self.read_inventory_page(offset)?;
+                self.data.as_mut().expect("actual owner").page = Some((offset, page));
+            }
+            let observed = self
                 .data
                 .as_ref()
                 .expect("actual owner")
@@ -2811,45 +2800,8 @@ impl NativeScanRun {
                 .expect("actual page")
                 .1
                 .sources()
-                .find(|source| same_observed(source, source_id, &locator));
-            if observed.is_none() && scan_drift {
-                self.release_page()?;
-                let mut offset = 0u64;
-                loop {
-                    let page = self.read_inventory_page(offset)?;
-                    let found = page
-                        .sources()
-                        .find(|source| same_observed(source, source_id, &locator));
-                    let complete = page.complete();
-                    let next_offset = page.next_offset();
-                    self.data.as_mut().expect("actual owner").page = Some((offset, page));
-                    if found.is_some() {
-                        observed = found;
-                        break;
-                    }
-                    if complete {
-                        break;
-                    }
-                    anyhow::ensure!(next_offset > offset, "inventory page made no progress");
-                    self.release_page()?;
-                    offset = next_offset;
-                }
-            }
-            let Some(observed) = observed else {
-                if scan_drift {
-                    if first_source {
-                        self.data
-                            .as_mut()
-                            .expect("actual owner")
-                            .coverage
-                            .unavailable += 1;
-                    }
-                    self.data.as_mut().expect("actual owner").unavailable_parts += 1;
-                    self.data.as_mut().expect("actual owner").source = after;
-                    continue;
-                }
-                bail!("actual M1 page source absent");
-            };
+                .find(|source| same_observed(source, source_id, &locator))
+                .context("actual M1 page source absent")?;
             let result = self.query.source_part(
                 library_id,
                 &self.claim,

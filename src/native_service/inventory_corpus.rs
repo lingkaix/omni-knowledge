@@ -392,7 +392,7 @@ impl NativeCorpusDraft {
     fn check(&self) -> Result<()> {
         self.job.cause.check()?;
         self.job.permit.check().map_err(refused_error)?;
-        admitted::refresh_checkpoint(self.actual_claim()?, self.job.key())?;
+        admitted::claim_checkpoint(self.actual_claim()?, self.job.key())?;
         if let Some(files) = &self.files {
             files.check()?;
             if let Some(expected) = self.sealed_files {
@@ -1689,7 +1689,7 @@ impl DirectoryInputs {
     fn check(&self) -> Result<()> {
         self.job.cause.check()?;
         self.target.check()?;
-        admitted::refresh_checkpoint(&self.claim, self.job.key())?;
+        admitted::claim_checkpoint(&self.claim, self.job.key())?;
         anyhow::ensure!(
             stamp(&self.tape)? == self.version,
             "held representation changed"

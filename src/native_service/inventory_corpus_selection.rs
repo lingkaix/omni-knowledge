@@ -317,7 +317,7 @@ impl Selection {
         owner.check()?;
         self.check(owner)?;
         self.check_expected()?;
-        admitted::refresh_checkpoint(owner.actual_claim()?, owner.job.key())?;
+        admitted::claim_checkpoint(owner.actual_claim()?, owner.job.key())?;
         let inventory = &owner.job.cause.inventory.owner;
         inventory.store.check_view(&inventory.view)?;
         let candidate = self.candidate.as_ref().expect("actual candidate");

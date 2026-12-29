@@ -31,7 +31,24 @@ pub struct NativeQueryLibrary {
     inventory: NativeInventory,
     model: Option<NativeEmbeddingSelection>,
 }
+/// Use the same admitted row width for current source lookup and the page loan.
+fn query_page_size(budget: Budget) -> u64 {
+    64.min(budget.max_files)
+}
 impl NativeQueryLibrary {
+    /// Locate a tuple source in the current paid selection, not by a position from another view.
+    /// Live records form an ID-sorted prefix. A policy change can shift rows without a state write.
+    fn source_page(&self, claim: &Claim, id: &str, locator: &str) -> Option<u64> {
+        let rows = &self.inventory.owner.view.records;
+        let live = &rows[..rows.partition_point(|row| !row.deleted())];
+        let index = live
+            .binary_search_by(|row| row.source_id.as_str().cmp(id))
+            .ok()?;
+        let width = query_page_size(claim.budget());
+        (live[index].stat.path.as_str() == locator)
+            .then_some((index as u64).checked_div(width)? * width)
+    }
+
     /// Move already paid actual owners, not source-count-sized snapshots or permission DTOs.
     pub fn new(
         reader: NativeTupleRead,

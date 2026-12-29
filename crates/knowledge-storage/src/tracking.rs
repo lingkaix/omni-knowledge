@@ -605,7 +605,19 @@ impl<P: WritePolicy> Store<P> {
         effect: impl FnOnce() -> Result<T, E>,
     ) -> Result<T, E> {
         let c = self.gate()?;
-        self.selected(path, &c)?;
+        if c.raw_original_writes {
+            // The native action owner has already selected an ordinary original. It need not be
+            // in a publication directory, but can never be the marker or Storage's own evidence.
+            self.scoped(path, &c)?;
+            if path == "omni-knowledge.json"
+                || path.starts_with("journal/")
+                || path.split('/').any(|part| matches!(part, ".git" | ".omni"))
+            {
+                return Err(Error::Context.into());
+            }
+        } else {
+            self.selected(path, &c)?;
+        }
         let lane = self.lane()?;
         self.tracked_effect(&lane, path, removal, || self.live(&c), effect)
     }

@@ -386,7 +386,7 @@ impl ApprovedCapture<'_> {
                 &RelativePath::new(&pointer_path).map_err(|_| ErrorCode::Internal)?,
             )?;
             let data = json!({
-                "description":"Captured summary", "tags":["capture"]
+                "title":self.request.title, "description":"Captured summary", "tags":["capture"]
             });
             let yaml = serde_yaml::to_string(&data).map_err(|_| ErrorCode::Internal)?;
             let pointer = staging_file(scratch.path(), format!("---\n{yaml}---\n").as_bytes())?;

@@ -478,8 +478,8 @@ impl<P: WritePolicy> Store<P> {
         }
         Ok(())
     }
-    /// Check lexical confinement, selected text/raw mode and all exclusion boundaries.
-    fn selected(&self, path: &str, c: &WriteContext) -> Result<(), Error> {
+    /// Check relative syntax and the selected owner's exclusions before any path-specific decision.
+    fn scoped(&self, path: &str, c: &WriteContext) -> Result<(), Error> {
         knowledge_core::data::RelativePath::new(path.to_owned()).map_err(|_| Error::Invalid)?;
         if c.outside_scope
             .iter()
@@ -487,6 +487,11 @@ impl<P: WritePolicy> Store<P> {
         {
             return Err(Error::Context);
         }
+        Ok(())
+    }
+    /// Limit Storage publication and import to the selected authored layout and explicit raw mode.
+    fn selected(&self, path: &str, c: &WriteContext) -> Result<(), Error> {
+        self.scoped(path, c)?;
         let authored = path.starts_with(&format!("{}/", c.text_root))
             || path.starts_with("sources/")
             || matches!(
@@ -521,6 +526,13 @@ impl<P: WritePolicy> Store<P> {
         self.live(context)?;
         work.check()?;
         self.lane()
+    }
+    /// Resume an admitted writer without recreating a missing operation lane. Reclaim interrupted
+    /// tracking work under the same exclusive lock as a fresh writer, never during inspection.
+    fn resume_lane(&self) -> Result<Lane, Error> {
+        let lane = self.existing_lane()?;
+        tracking::initialize(&lane.journal, &self.library)?;
+        Ok(lane)
     }
     /// Open retained evidence without creating files during inspection.
     fn existing_lane(&self) -> Result<Lane, Error> {
@@ -1005,7 +1017,7 @@ impl<P: WritePolicy> Store<P> {
         let c = self.gate()?;
         history.check_home(&self.path)?;
         work.check()?;
-        let lane = self.existing_lane()?;
+        let lane = self.resume_lane()?;
         self.install_in_lane(history, operation, scope, &lane, &c, &work)
     }
 
@@ -1299,7 +1311,7 @@ impl<P: WritePolicy> Store<P> {
         let c = self.gate()?;
         history.check_home(&self.path)?;
         work.check()?;
-        let lane = self.existing_lane()?;
+        let lane = self.resume_lane()?;
         self.publish_in_lane(history, operation, scope, &lane, &c, &work)
     }
 

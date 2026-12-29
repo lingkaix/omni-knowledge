@@ -647,9 +647,8 @@ impl Stream<'_> {
             .expect("actual owner")
             .coverage
             .begin(&id, &tuple.data.status);
-        let page_offset = tuple.data.page_offset;
         let embedding_rows = tuple.data.embedding_rows;
-        let observed = self.run.observed_for(page_offset, &id, &locator)?;
+        let observed = self.run.observed_for(&id, &locator)?;
         let Some(observed) = observed else {
             if first_source {
                 self.run
@@ -851,7 +850,6 @@ impl Stream<'_> {
         Ok(())
     }
     fn reopen(&mut self, id: &str, tuple: TuplePart, after: u64) -> Result<()> {
-        let page_offset = tuple.data.page_offset;
         anyhow::ensure!(
             tuple.data.document.key.id == id,
             "winning source part differs"
@@ -864,7 +862,7 @@ impl Stream<'_> {
             .context("actual source logical path absent")?;
         let observed = self
             .run
-            .observed_for(page_offset, id, &locator)?
+            .observed_for(id, &locator)?
             .context("actual winning M1 source absent")?;
         let source = self.run.query.source_part(
             self.library_id,
@@ -1397,7 +1395,7 @@ impl NativeWholeSemanticRun {
             self.library,
             offset,
             Budget {
-                max_files: 64.min(budget.max_files),
+                max_files: query_page_size(budget),
                 max_bytes: budget.max_bytes,
                 max_millis: budget.max_millis,
                 max_memory_bytes: PAGE_MEMORY,
@@ -1447,15 +1445,12 @@ impl NativeWholeSemanticRun {
         }
         Ok(())
     }
-    fn observed_for(
-        &mut self,
-        page_offset: u64,
-        id: &str,
-        locator: &str,
-    ) -> Result<Option<NativeObservedSource>> {
-        let scan_drift = {
-            let library = &self.query.cause.libraries[self.library];
-            library.inventory.scan() != library.reader.physical.data.scan
+    /// Bind each current candidate or winner by ID and path before admitting its page.
+    fn observed_for(&mut self, id: &str, locator: &str) -> Result<Option<NativeObservedSource>> {
+        let Some(page_offset) =
+            self.query.cause.libraries[self.library].source_page(&self.claim, id, locator)
+        else {
+            return Ok(None);
         };
         let mismatched = self
             .data
@@ -1466,37 +1461,12 @@ impl NativeWholeSemanticRun {
             .is_none_or(|(offset, _)| *offset != page_offset);
         if mismatched {
             self.release_page()?;
-            if !scan_drift {
-                let page = self.read_inventory_page(page_offset)?;
-                self.data.as_mut().expect("actual owner").page = Some((page_offset, page));
-            }
+            let page = self.read_inventory_page(page_offset)?;
+            self.data.as_mut().expect("actual owner").page = Some((page_offset, page));
         }
-        if let Some(found) = self.find_observed(id, locator) {
-            return Ok(Some(found));
-        }
-        if !scan_drift {
-            bail!("actual M1 page source absent");
-        }
-        self.release_page()?;
-        let mut offset = 0u64;
-        loop {
-            let page = self.read_inventory_page(offset)?;
-            let found = page
-                .sources()
-                .find(|source| same_observed(source, id, locator));
-            let complete = page.complete();
-            let next_offset = page.next_offset();
-            self.data.as_mut().expect("actual owner").page = Some((offset, page));
-            if found.is_some() {
-                return Ok(found);
-            }
-            if complete {
-                return Ok(None);
-            }
-            anyhow::ensure!(next_offset > offset, "inventory page made no progress");
-            self.release_page()?;
-            offset = next_offset;
-        }
+        self.find_observed(id, locator)
+            .context("actual M1 page source absent")
+            .map(Some)
     }
     fn find_observed(&self, id: &str, locator: &str) -> Option<NativeObservedSource> {
         self.data
