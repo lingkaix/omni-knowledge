@@ -14,6 +14,38 @@ pub struct AcceptedSnapshot<'a, P: WritePolicy> {
     revision: Oid,
 }
 
+impl<P: WritePolicy> AcceptedSnapshot<'_, P> {
+    /// Select the current file state for a governed citation under the caller's native read policy.
+    /// The revision supplies only the bound home. It does not authorize a current source read.
+    pub fn source_view<R: knowledge_local::LocalReadPolicy>(
+        &self,
+        policy: R,
+        limit: u64,
+    ) -> Result<(TrackingSnapshot, knowledge_local::LocalMount<R>), Error> {
+        let work = self.store.work(self.scope)?;
+        let mount = knowledge_local::LocalMount::from_selected_directory(
+            &self.store.path,
+            self.store.root.try_clone().map_err(|_| Error::Io)?,
+            &self.store.library,
+            None,
+            policy,
+        )
+        .map_err(|_| Error::Context)?;
+        let mut budget = self.scope.claim.budget();
+        budget.max_bytes = budget.max_bytes.min(limit);
+        budget.max_memory_bytes = work.memory;
+        let view = self.store.snapshot(
+            &mount,
+            &Preflight {
+                holding: &work.holding,
+                budget,
+            },
+        )?;
+        work.check()?;
+        Ok((view, mount))
+    }
+}
+
 impl<P: WritePolicy> Store<P> {
     /// Select the current accepted revision and verify its synchronized Storage publication proof.
     /// The native host admits read access before calling. An adopted baseline has no publication receipt.

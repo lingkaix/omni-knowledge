@@ -1,5 +1,6 @@
 //! Capture through the local owner's terminal and the existing confined Storage writer.
 
+use crate::annotations::IMPORT_BUDGET;
 use crate::mcp_native::{NativeQueryHost, holding};
 use knowledge_core::{
     backend::Budget,
@@ -10,9 +11,7 @@ use knowledge_core::{
 use knowledge_local::{
     CurrentAdmission, LocalMount, LocalReadPolicy, LocalityPremise, ReadDecision,
 };
-use knowledge_storage::{
-    Observation, Preflight, ReconcileOptions, Schedule, Store, WriteContext, WritePolicy,
-};
+use knowledge_storage::{Preflight, ReconcileOptions, Schedule, Store, WriteContext, WritePolicy};
 use omni_service::{ErrorCode, Id, RelativePath, authority::Permit};
 use rustix::{
     event::{self, PollFd, PollFlags, Timespec},
@@ -26,16 +25,9 @@ use std::fs::{File, OpenOptions};
 use std::io::{IsTerminal, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const MAX_SUMMARY_BYTES: usize = 16 * 1024;
-const CAPTURE_BUDGET: Budget = Budget {
-    max_files: 1000,
-    max_bytes: 64 * 1024 * 1024,
-    max_millis: 120_000,
-    max_memory_bytes: 8 * 1024 * 1024,
-};
 
 /// Untrusted summary data. No path, consent field, or publication operation enters this request.
 #[derive(Deserialize)]
@@ -315,13 +307,13 @@ impl ApprovedCapture<'_> {
     /// Installs the exclusive raw file and completes its M1 pointer before issuing a receipt.
     fn install(self) -> Result<Value, ErrorCode> {
         let mut credit = holding(Reservation {
-            memory_bytes: CAPTURE_BUDGET.max_memory_bytes,
+            memory_bytes: IMPORT_BUDGET.max_memory_bytes,
             temporary_bytes: 16 * 1024 * 1024,
         })
         .map_err(|_| ErrorCode::Busy)?;
         let preflight = Preflight {
             holding: &credit,
-            budget: CAPTURE_BUDGET,
+            budget: IMPORT_BUDGET,
         };
         let result = self.install_with(&preflight);
         credit.finish().map_err(|_| ErrorCode::Indeterminate)?;
@@ -344,7 +336,7 @@ impl ApprovedCapture<'_> {
                 .reconcile_local(
                     &mount,
                     ReconcileOptions {
-                        verify_bytes: false,
+                        verify_bytes: true,
                         schedule: Schedule::Manual,
                     },
                     preflight,
@@ -353,6 +345,19 @@ impl ApprovedCapture<'_> {
             if !scan.complete {
                 return Err(ErrorCode::Indeterminate);
             }
+            let view = store.snapshot(&mount, preflight).map_err(storage_error)?;
+            if view.generation != scan.generation {
+                return Err(ErrorCode::Changed);
+            }
+            let observed = view
+                .records
+                .iter()
+                .find(|r| {
+                    r.availability == knowledge_core::backend::Availability::Available
+                        && r.stat.path.as_str() == imported.path
+                })
+                .ok_or(ErrorCode::Indeterminate)?;
+            let source_id = &observed.source_id;
             let raw_path = StoragePath::new(&imported.path).map_err(|_| ErrorCode::Internal)?;
             let confirmed = mount
                 .verify(

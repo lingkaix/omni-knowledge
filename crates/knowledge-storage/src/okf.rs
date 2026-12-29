@@ -8,11 +8,11 @@ pub use attribution::{
     extract_generated_at,
 };
 pub use governed::{
-    Generated, LocalSourcePointer, PageReference, PublishedPage, TrustTier, inspect_published_page,
+    Generated, PageReference, PublishedPage, TrustTier, inspect_published_page,
     inspect_published_page_with_convention, local_page_reference, local_page_reference_in_root,
-    local_rg_page_current, local_rg_page_current_with_convention, local_source_pointer,
-    observation_conflict_subjects, observation_conflict_subjects_with_convention, page_id_path,
-    page_reference, page_reference_in_root,
+    local_rg_page_current, local_rg_page_current_with_convention, observation_conflict_subjects,
+    observation_conflict_subjects_with_convention, page_id_path, page_reference,
+    page_reference_in_root,
 };
 pub use references::{registered_source_reference, resolve_bundle_page_path};
 mod schema;

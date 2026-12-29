@@ -333,7 +333,7 @@ impl TuplePart {
         self.physical.check_components()?;
         anyhow::ensure!(
             stamp(&self.source_rows)? == self.rows_version
-                && stamp(file)? == self.data.original_version,
+                && knowledge_local::source_stamp(&file.metadata()?) == self.data.original_version,
             "cached source/component dependency changed"
         );
         Ok(())
@@ -578,10 +578,10 @@ impl NativeTupleRead {
             .map(|descriptions| serde_json::from_str::<Vec<String>>(descriptions))
             .transpose()?
             .unwrap_or_default();
-        let modified = u64::try_from(source.original_version[3] as i64)
+        let modified = u64::try_from(source.original_version[2] as i64)
             .unwrap_or(0)
             .saturating_mul(1000)
-            .saturating_add(source.original_version[4] / 1_000_000);
+            .saturating_add(source.original_version[3] / 1_000_000);
         visit(serde_json::json!({
             "path": path.as_str(),
             "title": metadata.get("frontmatter_title").unwrap_or(&document.title),

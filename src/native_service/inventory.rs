@@ -1,3 +1,4 @@
+//! Selected native file views and admitted record pages. IDs alone never grant access.
 #[path = "inventory_job.rs"]
 mod job;
 #[cfg(test)]
@@ -24,7 +25,7 @@ use knowledge_local::{
     CurrentAdmission, LocalMount, LocalReadPolicy, LocalityPremise, ReadDecision,
 };
 use knowledge_storage::{
-    ChangeKind, Observation, Preflight, ReconcileOptions, Reconciled, Replay, Schedule, Store,
+    Preflight, ReconcileOptions, Reconciled, Schedule, Store, TrackedSource, TrackingSnapshot,
     WriteContext, WritePolicy,
 };
 use omni_service::authority::SelectionLease;
@@ -65,6 +66,7 @@ impl Drop for InventoryCredit {
         }
     }
 }
+/// Quote the policy and path copies retained alongside the separately quoted state.
 fn inventory_context_memory(
     root: &Path,
     library: &wire::Id,
@@ -88,8 +90,10 @@ fn inventory_context_memory(
         })
         .and_then(|n| n.checked_add(1024 * 1024))
 }
+/// Keep the selection, read lease and actual credit alive through the last dependent source.
 struct InventoryOwner {
     store: Store<InventoryPolicy>,
+    view: TrackingSnapshot,
     mount: LocalMount<InventoryPolicy>,
     policy: InventoryPolicy,
     scan: String,
@@ -115,8 +119,10 @@ impl InventoryOwner {
 }
 #[derive(Clone)]
 struct InventoryPolicy(Arc<PolicyOwner>);
+/// Bind both Storage and Local admission to the same native selection epoch.
 struct PolicyOwner {
     lease: SelectionLease,
+    context_bytes: u64,
     write: WriteContext,
     read: CurrentAdmission,
 }
@@ -138,21 +144,50 @@ impl LocalReadPolicy for InventoryPolicy {
         }
     }
 }
+/// Bounded range of records within one immutable, paid view.
 pub struct NativeInventoryPage {
     page: Arc<PageOwner>,
 }
+/// A prepaid window of record ordinals and the selection status at page admission.
 struct PageOwner {
+    range: std::ops::Range<usize>,
+    issue: Option<knowledge_storage::Error>,
+    newer: bool,
     inventory: Arc<InventoryOwner>,
     _funding: InventoryCredit,
 }
-/// An actual row read from the selected M1 journal, not a caller-manufactured ID/stat DTO.
+/// An actual row in the selected state, not a caller-manufactured ID/stat DTO.
 /// Its stable asset identity is still DATA; opening requires a separate current native read permit.
 pub struct NativeObservedSource {
     page: Arc<PageOwner>,
     row: usize,
 }
 impl NativeInventoryPage {
-    /// Consume the page once; old scans/tombstones never become current producer inputs.
+    /// Next ordinal within this view. Never a file position.
+    pub fn next_offset(&self) -> u64 {
+        self.page.range.end as u64
+    }
+    /// Paging the already charged view does no further payload I/O.
+    pub fn read_bytes(&self) -> u64 {
+        0
+    }
+    /// Records visited by this page.
+    pub fn read_objects(&self) -> u64 {
+        self.page.range.len() as u64
+    }
+    /// True after the last admitted record of this view.
+    pub fn complete(&self) -> bool {
+        self.page.range.end == self.page.inventory.view.records.len()
+    }
+    /// A newer selection exists. This page still contains only the original pinned records.
+    pub fn newer_available(&self) -> bool {
+        self.page.newer
+    }
+    /// Selection failures other than ordinary replacement prevent consumption.
+    pub fn issue(&self) -> Option<&knowledge_storage::Error> {
+        self.page.issue.as_ref()
+    }
+    /// Consume the page once; unavailable claims never become current producer inputs.
     /// Metadata remains shared/paid rather than copied into a resident corpus table.
     pub fn into_sources(self) -> impl Iterator<Item = NativeObservedSource> {
         Self::source_rows(self.page)
@@ -162,38 +197,33 @@ impl NativeInventoryPage {
     pub fn sources(&self) -> impl Iterator<Item = NativeObservedSource> {
         Self::source_rows(self.page.clone())
     }
-    /// Current-scan rows that are not deleted or excluded, including unavailable observations.
+    /// Live metadata includes unverified and unreadable bodies but never a withdrawn name.
     pub fn observations(&self) -> impl Iterator<Item = NativeObservedSource> {
-        Self::current_rows(self.page.clone(), false)
+        self.sources()
     }
     /// Recover this ONE actual holding without global release/reserve, only after every row/source
     /// dependent is gone. Refusal returns the owning page unchanged. No credit refund/pool exists.
     pub fn into_funding(self) -> std::result::Result<Holding, Self> {
         let owner = Arc::try_unwrap(self.page).map_err(|page| Self { page })?;
         let PageOwner {
-            replay,
             inventory,
             _funding,
+            ..
         } = owner;
-        drop(replay);
         drop(inventory);
         Ok(_funding.into_holding())
     }
+    /// Borrow only live rows from this page without copying the resident metadata.
     fn source_rows(page: Arc<PageOwner>) -> impl Iterator<Item = NativeObservedSource> {
-        Self::current_rows(page, true)
-    }
-    fn current_rows(
-        page: Arc<PageOwner>,
-        available_only: bool,
-    ) -> impl Iterator<Item = NativeObservedSource> {
-        (0..page.replay.observations.len()).filter_map(move |row| {
-            let observation = &page.replay.observations[row];
-                && !page.inventory.path_excluded(observation.stat.path.as_str())
-                && (!available_only || observation.availability == Availability::Available))
-                .then(|| NativeObservedSource {
-                    page: page.clone(),
-                    row,
-                })
+        page.range.clone().filter_map(move |row| {
+            let observation = &page.inventory.view.records[row];
+            (page.issue.is_none()
+                && observation.availability == Availability::Available
+                && !page.inventory.path_excluded(observation.stat.path.as_str()))
+            .then(|| NativeObservedSource {
+                page: page.clone(),
+                row,
+            })
         })
     }
 }
@@ -203,8 +233,8 @@ impl NativeObservedSource {
         &self.observation().source_id
     }
     /// Actual metadata observation; borrowing it creates no source read/write permission.
-    pub fn observation(&self) -> &Observation {
-        &self.page.replay.observations[self.row]
+    pub fn observation(&self) -> &TrackedSource {
+        &self.page.inventory.view.records[self.row]
     }
     pub(super) fn check_file(&self, file: &File) -> Result<()> {
         let inventory = &self.page.inventory;
@@ -235,37 +265,78 @@ impl NativeInventory {
         budget: Budget,
         funding: Holding,
     ) -> Result<NativeInventoryPage> {
-        let funding = InventoryCredit(Some(funding));
-        let replay = self.replay_page(offset, budget, &funding)?;
-        Ok(self.paid_page(replay, funding))
+        self.page_owning(offset, budget, funding)
+            .map_err(|(cause, funding)| {
+                drop(InventoryCredit(Some(funding)));
+                cause
+            })
     }
-    // SAME decoder/FD/permissions, but an aggregate caller gets its actual incoming loan back.
+    /// Return the incoming loan on refusal so the aggregate caller can recover it.
     pub(super) fn page_owning(
         &self,
         offset: u64,
         budget: Budget,
         funding: Holding,
     ) -> std::result::Result<NativeInventoryPage, (anyhow::Error, Holding)> {
-        match self.replay_page(offset, budget, &funding) {
-            Ok(replay) => Ok(self.paid_page(replay, InventoryCredit(Some(funding)))),
-            Err(error) => Err((error, funding)),
-        }
-    }
-    fn paid_page(&self, replay: Replay, funding: InventoryCredit) -> NativeInventoryPage {
-        NativeInventoryPage {
+        let range = (|| -> Result<_> {
+            anyhow::ensure!(
+                funding.remaining()?.memory_bytes
+                    >= budget
+                        .max_memory_bytes
+                        .checked_add(128 * 1024)
+                        .context("inventory page envelope overflow")?,
+                "native inventory page is not fully prepaid"
+            );
+            self.owner.policy.0.lease.check().map_err(refused_error)?;
+            let start = usize::try_from(offset)?;
+            let count = self.owner.view.records.len();
+            anyhow::ensure!(
+                start <= count && budget.max_files > 0 && budget.max_millis > 0,
+                knowledge_storage::Error::Budget
+            );
+            Ok(start
+                ..start
+                    .saturating_add(usize::try_from(budget.max_files)?)
+                    .min(count))
+        })();
+        let range = match range {
+            Ok(value) => value,
+            Err(error) => return Err((error, funding)),
+        };
+        let (newer, issue) = match self.owner.store.check_view(&self.owner.view) {
+            Ok(()) => (false, None),
+            Err(knowledge_storage::Error::Backend(
+                knowledge_core::backend::BackendError::Unavailable(
+                    knowledge_core::backend::Unavailable::Changed,
+                ),
+            )) => (true, None),
+            Err(error) => (false, Some(error)),
+        };
+        Ok(NativeInventoryPage {
             page: Arc::new(PageOwner {
-                replay,
+                range,
+                issue,
+                newer,
                 inventory: self.owner.clone(),
-                _funding: funding,
+                _funding: InventoryCredit(Some(funding)),
             }),
-        }
+        })
     }
-    /// Actual complete durable scan ID for progress, never authorization or a global writer clock.
+    /// The generation and effective corpus rules as one label for tuple binding, never authorization.
     pub fn scan(&self) -> &str {
         &self.owner.scan
     }
 }
 impl NativeLibraryService {
+    /// Bind a file generation to the effective corpus selection. Editing an index rule
+    /// changes its public view, not the identities of the excluded files.
+    fn inventory_label(&self, generation: u64) -> String {
+        use sha2::{Digest, Sha256};
+        let filter = self.corpus_filter.fingerprint().unwrap_or_default();
+        let limit = self.index_text_limit.fingerprint();
+        hex::encode(Sha256::digest(format!("{generation}:{filter}:{limit}")))
+    }
+
     // One root/policy/copy-quote path for actual Refresh and actual readonly Query intent.
     fn inventory_bindings(
         &self,
@@ -352,6 +423,7 @@ impl NativeLibraryService {
                     root.try_clone().map_err(refused)?,
                     InventoryPolicy(Arc::new(PolicyOwner {
                         lease: lease.clone(),
+                        context_bytes: needed,
                         write,
                         read,
                     })),
@@ -378,7 +450,7 @@ impl NativeLibraryService {
     }
     /// Bind an existing complete M1 snapshot under actual Query read intent, without filesystem
     /// reconciliation, journal creation/upgrade, or a manufactured writable policy. Scan labels grant nothing.
-    /// Context/replay scratch are prepaid; existing checkpoint evidence and total read bounds are checked.
+    /// View storage and context are paid before exposing the selected rows.
     /// The caller retains the borrowed actual Query owner through subsequent paging and delivery.
     pub fn inventory_for_query(
         &self,
@@ -386,6 +458,27 @@ impl NativeLibraryService {
         permit: &Permit,
         text_root: &str,
         scan: &str,
+        context_funding: Holding,
+        preflight: &Preflight<'_>,
+    ) -> Result<NativeInventory> {
+        self.select_query_inventory(
+            owner,
+            permit,
+            text_root,
+            Some(scan),
+            context_funding,
+            preflight,
+        )
+    }
+
+    /// Select the current inventory. Require an exact label only for an explicit selection.
+    /// A published tuple may be older; Query compares its label and rebinds by ID and path.
+    fn select_query_inventory(
+        &self,
+        owner: &Owner,
+        permit: &Permit,
+        text_root: &str,
+        expected: Option<&str>,
         context_funding: Holding,
         preflight: &Preflight<'_>,
     ) -> Result<NativeInventory> {
@@ -409,16 +502,37 @@ impl NativeLibraryService {
         let (store, mount, policy) =
             self.inventory_bindings(owner, permit, text_root, &context_funding, false)?;
         let root = mount.root_identity()?;
+        let deadline = Instant::now()
+            .checked_add(Duration::from_millis(requested.max_millis))
+            .context("inventory deadline")?;
+        let view = store.snapshot_funded(
+            &mount,
+            preflight,
+            Some((&context_funding, policy.0.context_bytes)),
+        );
+        anyhow::ensure!(Instant::now() < deadline, job::QueryBudgetExhausted::Millis);
+        let mut view = view?;
+        // Match the producer's live prefix. Historical losses are not Query input files.
+        view.records
+            .retain(|r| r.availability == Availability::Available);
+        let scan = self.inventory_label(view.generation);
+        anyhow::ensure!(
+            expected.is_none_or(|selected| selected == scan),
+            knowledge_core::backend::BackendError::Unavailable(
+                knowledge_core::backend::Unavailable::Changed
+            )
+        );
         permit.check().map_err(refused_error)?;
         Ok(NativeInventory {
             owner: Arc::new(InventoryOwner {
                 store,
                 mount,
                 policy,
-                scan: scan.to_owned(),
+                scan,
                 root,
-                input_bytes: 0,
-                input_objects: 0,
+                input_bytes: view.read_bytes()?,
+                input_objects: 1,
+                view,
                 excluded: 0,
                 check_budget: Budget {
                     max_files: 1,
@@ -430,8 +544,8 @@ impl NativeLibraryService {
             }),
         })
     }
-    /// Pure DATA quote from this actual Query's selected policy; no input FD/page opens and
-    /// no resource reservation or source grant. Call outside LibraryHost's mutex.
+    /// Quote current policy and tracking extent without reading any payload or reserving credit.
+    /// Call outside LibraryHost's mutex.
     pub fn query_inventory_requirement(
         &self,
         permit: &Permit,
@@ -450,8 +564,10 @@ impl NativeLibraryService {
             .lock()
             .map_err(|_| anyhow::anyhow!("native library unavailable"))?;
         let memory_bytes = permit
-            .with_selected_context(&self.library, |_, actual, _| {
+            .with_selected_context(&self.library, |root, actual, _| {
+                let view = knowledge_storage::tracking_memory(root).map_err(refused)?;
                 inventory_context_memory(&host.kb.root, &self.library, text_root, actual)
+                    .and_then(|base| base.checked_add(view))
                     .ok_or(wire::ErrorCode::BudgetExhausted)
             })
             .map_err(refused_error)?;
@@ -516,6 +632,22 @@ impl NativeLibraryService {
         )?;
         permit.check().map_err(refused_error)?;
         anyhow::ensure!(reconciled.complete, IncompleteInventory);
+        let mut view = store.snapshot_funded(
+            &mount,
+            preflight,
+            Some((&context_funding, policy.0.context_bytes)),
+        )?;
+        // Persist deletion coverage after the live prefix without shifting any Query ordinal.
+        view.records
+            .retain(|r| r.availability == Availability::Available || r.deleted());
+        view.records.sort_by_key(TrackedSource::deleted);
+        anyhow::ensure!(
+            view.generation == reconciled.generation,
+            knowledge_core::backend::BackendError::Unavailable(
+                knowledge_core::backend::Unavailable::Changed
+            )
+        );
+        let scan = self.inventory_label(view.generation);
         let check_budget = Budget {
             max_files: 1,
             max_bytes: 128 * 1024,
@@ -529,6 +661,7 @@ impl NativeLibraryService {
                     mount,
                     policy,
                     scan,
+                    view,
                     root,
                     input_bytes: 0,
                     input_objects: 0,

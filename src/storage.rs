@@ -395,6 +395,8 @@ struct LegacyMetadataOwner {
     after: Option<serde_json::Value>,
     /// Local operation qualifier only; not a portable permission or discovered source identity.
     library: String,
+    /// Set only for an explicit native file action, not ordinary metadata or pointer writes.
+    original_effect: bool,
     /// Import's actual selected M1/original witness, retained through every pointer install phase.
     source: Option<Arc<crate::native_service::NativeSource>>,
 }
@@ -431,11 +433,40 @@ impl knowledge_storage::WritePolicy for LegacyMetadataOwner {
                 .unwrap_or("wiki")
                 .into(),
             writable: true,
-            raw_original_writes: false,
+            raw_original_writes: self.original_effect,
             outside_scope: vec![],
         })
     }
 }
+/// Bind the actual v2 library through an explicit create or removal. The caller holds the
+/// desktop writer gate and has already checked ownership; Storage serializes tracking changes.
+pub(crate) fn file_effect<T>(
+    kb: &KnowledgeBase,
+    path: &str,
+    removal: bool,
+    effect: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    if kb.config.version != 2 {
+        return effect();
+    }
+    native_account(Some(&kb.root))?;
+    let library = kb
+        .config
+        .library_id
+        .as_deref()
+        .context("file action requires a library identity")?;
+    let policy = LegacyMetadataOwner {
+        root: kb.root.clone(),
+        before: read_json(&kb.root.join(CONFIG_FILE))?,
+        after: None,
+        library: library.into(),
+        original_effect: true,
+        source: None,
+    };
+    knowledge_storage::Store::open(&kb.root, library, "file-action", policy)?
+        .with_tracking_effect(path, removal, effect)
+}
+
 /// Synchronous owned scratch; later declared buffers/handles drop before its actual settlement.
 struct JsonResources(knowledge_core::admission::Holding);
 impl Drop for JsonResources {
@@ -499,6 +530,7 @@ pub(crate) fn import_pointer(
             before,
             after: None,
             library: library.into(),
+            original_effect: false,
             source: Some(source),
         },
     )?;
@@ -610,6 +642,7 @@ fn write_json_using<T: Serialize>(
             before,
             after,
             library: library.clone(),
+            original_effect: false,
             source: None,
         },
     )?;

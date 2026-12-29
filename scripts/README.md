@@ -5,6 +5,8 @@ Read [the root guide](../README.md) and [toolchain](../docs/toolchain.md) first.
 
 ## Deterministic CI Gate
 
+All modes reject retired file-tracking projection, journal and checkpoint paths before running commands.
+
 `python3 scripts/gate.py self-test` admits command success, deliberate failure, timeout, and test-accounting refusals with stable stand-ins.
 It does not prove product behavior.
 `python3 scripts/gate.py headless` runs workspace formatting, all headless tests including doctests, Clippy with warnings denied, a workspace release build, and release CLI smoke.

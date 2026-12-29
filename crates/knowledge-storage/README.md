@@ -90,37 +90,22 @@ No original or unknown recovery artifact is deleted.
 
 Native watches are hints, not content/version or absence evidence.
 Startup/lost continuity/overflow triggers bounded current-source reconciliation, and only a complete successful relevant scan may infer deletion.
-Qualified birth/generation/volume identity can support continuity; equal digests, inode alone or restored mtime cannot merge assets or establish absence.
+Qualified inode and birth or generation evidence support continuity. A device number, digest, bare inode or restored mtime cannot establish a move or a loss.
 Previous complete generations and live pins remain the cache owner's responsibility; this module never evicts them to obtain capacity.
 Builder checks use actual private files, competing native destinations, interrupted/reopened operations and real Git; they are not independent admission/durability acceptance.
 The local adapter supplies admitted full-source verification, admitted stat-first enumeration and the shared inotify/FSEvents watch interface.
-Store::reconcile_watched consumes the exact watch-owned mount and appends an optional typed event_cursor only after its complete inventory checkpoint is synchronized and current root, scope, and hint generation still agree.
-The event_cursor contains root, backend/library/mount, read_scope, scan, native volume UUID, and device-relative event ID.
-Old records remain readable; older binaries that reject the new optional field must not be used as event-cursor readers.
-Replay::event_cursors exposes these retained observations, not native replay permission.
-Restart always opens a fresh stream and performs real bounded catch-up with known-descendant inspection; no persisted cursor authorizes pruning.
-A post-scan watch failure can return an error while the already synchronized inventory remains visible; no rollback is implied.
-## Durable Inventory And Replay
+`Store::reconcile_watched` acknowledges only a complete reconciliation without intervening hints. Startup always reconciles without assuming event continuity.
 
-Store::reconcile_local streams eager metadata with finite working memory, optionally verifies actual bodies, and appends version-1 observations to the selected writer journal.
-Observations contain source_id, qualified backend/native root, actual stat and nullable verified Version, separate Verification pending/budget/failed/unsupported outcomes, change class and identity ambiguity.
-Equal content never merges source IDs; rename continuity requires qualified reuse-resistant identity, absent old path and no hard-link ambiguity.
-Complete scoped scans append durable Checkpoint records with actual read-policy revision/exclusion fingerprint, UTC time and explicit startup/change/quiet/daily/manual Schedule.
-Partial or failed scans preserve observations and never infer absence from quiet, denial, unavailable storage or omitted coverage.
-Checkpoint fingerprints and declared scopes are correlation evidence, not approvals.
-M6 owns when caller-driven checks run; no background scheduler or event-replay claim is invented.
+## File State
 
-The external selected-volume projection is disposable and qualified by root, mount/backend and writer.
-Reconciliation rebuilds relevant identity evidence from all visible writer streams, preserves unchanged asset IDs across sequential writers, and refuses contradictory mappings without comparing cross-writer sequences.
-Every reused projection frame binds an exact actual visible journal proof; rebuild replays bounded lines sequentially without retaining whole inventory in RAM.
-The generated namespace also binds the bounded validated first record of the actual visible writer stream, so native root-inode reuse cannot select an earlier stream's cache frames.
-An empty stream receives a fresh disposable projection generation; later scans rebuild from its actual visible records, not from the old generated cache.
-Old generated generations remain cache-owned and are not deleted or promoted to authored history by reconciliation.
-Eviction does not lose source identities or annotation authority; replay reports exact byte cursors, bounded progress and malformed tails without truncation.
-Resumed replay validates the bounded predecessor and writer-local sequence, including at EOF, before reporting progress or completion.
-Large histories require explicit sufficient replay/work budgets; budget refusal is not a corpus-size prohibition or empty success.
-Generated projection bytes reserve and reconcile through the same Account before publication.
-Generated state must be outside both the home and selected source tree; actual descriptor ancestry is checked.
+`tracking` alone reads and replaces `journal/tracking.json`. It is authoritative, not cache data.
+`Store::reconcile_local` groups current hard links and assigns one ID per file. It uses qualified file evidence before matching unclaimed names. Equal bytes never transfer an ID.
+The state contains the library ID, generation and records sorted by source ID. The first name is the stat path. `links` holds the remaining names in order. A nullable digest belongs to that stat.
+Writers share the home lane. They sync and rename a whole replacement only on change and sync the directory. Only the next writer reclaims interrupted scratch.
+A nonempty operation stream without file state requires conversion or restoration. The product does not decode old tracking streams.
+`Store::snapshot` reads an immutable descriptor under live selection and exclusion checks. The consumer retains the paid view and checks for a newer selection before continuing. The state size, not the number of past runs, determines working memory.
+`Store::with_tracking_effect` protects explicit creates and removals. A missing last claim remains unavailable until complete reconciliation proves the result. A removed file keeps its ID as a tombstone, not a candidate for name matching.
+If a stop precedes removal, an untouched original can recover its ID only with birth or generation evidence. Otherwise its old ID stays deleted and the file gets a new ID.
 
 ## Retained Root Adapter And Migration
 

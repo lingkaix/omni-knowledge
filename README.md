@@ -42,7 +42,8 @@ Foreground search in an ordinary library uses the published native corpus; run `
 Canonical JSON includes library identity, coverage, and source evidence; omit `--canonical` for the retained result-array format.
 Repeated `--tag` filters require every complete tag, ignoring case unless `--case-sensitive` is set.
 Markdown front-matter tags and `add --tag` both reach these filters.
-Import writes asset tags to the canonical `sources/<source-id>.md` pointer, using the actual inventory UUID; preserve that filename when editing its annotations.
+Import writes tags to `sources/<source-id>.md`. Keep that filename when you edit annotations. The current path and version come from `journal/tracking.json`.
+If Omni stops after withdrawing the last name but before removing a file, a filesystem without birth time or generation cannot prove continuity: the unchanged file gets a new ID and the old links no longer resolve to it.
 Use `--mode regex` (or `grep`) for regular expressions and `--mode files` for metadata discovery.
 The installed parser succeeded on a small DEFLATE DOCX, refused a new source while its sibling was absent, and succeeded after restoration.
 Do not remove the parser for normal use.

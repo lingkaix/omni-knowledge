@@ -68,7 +68,7 @@ pub enum NativeCorpusProgress {
 }
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct SourcePart {
-    original_version: [u64; 8],
+    original_version: [u64; 7],
     page_offset: u64,
     slot: usize,
     embedding_rows: u64,
@@ -995,8 +995,8 @@ impl NativeCorpusDraft {
             let page = Arc::new(self.job.page(offset, budget, funding)?);
             self.page = Some(page.clone());
             anyhow::ensure!(
-                page.issue().is_none(),
-                "corpus requires complete actual inventory replay"
+                page.issue().is_none() && !page.newer_available(),
+                "inventory changed during corpus construction"
             );
             self.persist_inventory_page(&page, progress)?;
             let next = page.next_offset();
@@ -1069,7 +1069,7 @@ impl NativeCorpusDraft {
                 self.finish_processing(processing)?;
                 written.context("corpus: persist actual M3 representation")?;
                 self.sources += 1;
-                // Read one bounded actual metadata frame at a time; never retain a corpus inventory.
+                // Read one bounded frame at a time without a second resident inventory.
                 let end = self
                     .files
                     .as_ref()
@@ -1128,7 +1128,7 @@ impl NativeCorpusDraft {
             if complete {
                 break;
             }
-            anyhow::ensure!(next > offset, "inventory replay made no progress");
+            anyhow::ensure!(next > offset, "inventory page made no progress");
             offset = next;
         }
         self.files.as_ref().expect("files").tape.sync_all()?;
@@ -1150,7 +1150,7 @@ impl NativeCorpusDraft {
         page: &NativeInventoryPage,
         progress: &mut impl FnMut(NativeCorpusProgress),
     ) -> Result<()> {
-        for row in &page.page.replay.observations {
+        for row in &page.page.inventory.view.records[page.page.range.clone()] {
             self.check()?;
             let inventory = &page.page.inventory;
             let path = row.stat.path.as_str();
@@ -1167,7 +1167,9 @@ impl NativeCorpusDraft {
                 .check_path(library_id, &wire::RelativePath::new(path)?)
                 .map_err(refused_error)?;
             anyhow::ensure!(
-                self.coverage.observations < self.actual_claim()?.budget().max_files,
+                row.deleted()
+                    || self.coverage.observations - self.coverage.tombstones
+                        < self.actual_claim()?.budget().max_files,
                 "aggregate metadata observation budget exhausted"
             );
             let bytes = frame_bytes(row)?;
@@ -1183,7 +1185,7 @@ impl NativeCorpusDraft {
             )?;
             result?;
             self.coverage.observations += 1;
-            if row.change == ChangeKind::Deleted {
+            if row.deleted() {
                 self.coverage.tombstones += 1;
             } else if metadata_only(row) {
                 self.coverage.unavailable += 1;
@@ -1211,8 +1213,8 @@ impl NativeCorpusDraft {
         let extraction = input.extraction()?;
         let text = input.text()?;
         let source = input.source()?;
-        let original_version = stamp(source.file()?)?;
-        let raw_size = original_version[2];
+        let original_version = knowledge_local::source_stamp(&source.file()?.metadata()?);
+        let raw_size = original_version[1];
         let source_id = input.source_id()?;
         let source_digest = input.source_digest()?;
         let representation = input.representation()?;
@@ -1518,7 +1520,8 @@ impl Drop for NativeCorpusDraft {
         }
     }
 }
-fn metadata_only(row: &Observation) -> bool {
+/// Keep discovery metadata without admitting a withdrawn file or retrying a failed body check.
+fn metadata_only(row: &TrackedSource) -> bool {
     row.availability != Availability::Available
         || matches!(row.verification, knowledge_storage::Verification::Failed(_))
 }

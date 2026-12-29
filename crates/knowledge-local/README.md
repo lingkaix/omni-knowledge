@@ -52,7 +52,8 @@ Any presented cursor is `InvalidRequest`. This adapter issues none.
 A missing final node is an available observation of `Deleted`.
 A symlink or special node is an available observation of `Unsupported`.
 An excluded path is `Unavailable::Denied` before lookup, so denial is not an existence answer.
-Inode, device, birth, and generation are copied only into `FileIdEvidence` when birth or generation was actually reported.
+`FileIdEvidence` carries the backend and inode only with actual birth time or generation. Device numbers do not qualify stored evidence. The live descriptor checks still enforce root containment.
+`listing_inode` groups names within one listing only. Use `tracking_visible` to filter stored metadata under actual read exclusions before exposing it.
 Linux `statx` birth time is used when the kernel mask includes it. Linux generation is not observed.
 macOS uses `st_birthtime` and nonzero `st_gen`. Zero birth and zero generation stay `None`.
 `stable_file_id` stays false because an inode is not a reuse proof.

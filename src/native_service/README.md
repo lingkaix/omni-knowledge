@@ -17,7 +17,7 @@ Public types: `omni_knowledge::native_service::{NativeLibraryService, NativeSour
 
 `reconcile_inventory(owner, actual_refresh_permit, native_text_root, context_holding, &Preflight)` consumes the existing M1 Store/LocalMount with the **actual selected directory FDs** and current owner policy/exclusions. Both context and scan scratch are prepaid before inspection; legacy homes require explicit durable library identity upgrade. Actual `StatFirst` remains metadata-only; actual `FullHash` requests bounded verification. Child-owned homes and native bookkeeping are outside the parent source inventory.
 
-`inventory.page(actual_offset, budget, holding)` retains one bounded actual journal page. Follow `next_offset`/progress/issue/EOF, not an assumed first-page corpus. Consuming `page.into_sources()` yields opaque `NativeObservedSource` handles ONLY for that complete durable scan; the real page/context credit survives their last dependent source/delivery. Decoded observations/UUIDs do not construct them.
+`inventory.page(ordinal, budget, holding)` selects records in a single paid, immutable Storage view. Follow `next_offset`, `issue` and `complete` within that view. `newer_available()` signals replacement without changing the selected rows. Only live admitted rows yield `NativeObservedSource` handles. Their credit survives the final dependent delivery.
 
 `source_for_observed(&actual_permit, observed, verification_budget)` checks actual Process/Refresh intention before body access and binds M1's independent UUID to the existing exact native FD. Current backend metadata must also match that SAME FD, not an equal-byte replacement. Process selects its exact UUID; Refresh extraction is allowed, but provider transmission requires actual `embeddings:true` (or Process/Embed). The SAME actual Refresh frame is supported without recursive guards/pin cycles. This consumer does **not** activate complete application startup/Refresh jobs or replace compatibility resident Root search/browse. See `docs/changes/2026-11-06-native-inventory-source-consumer.md`.
 
@@ -207,7 +207,7 @@ These ports do not assert automatic CLI/MCP routing, installed artifact acceptan
 
 `governed_query` requires an accepted Storage snapshot before ranking.
 It resolves page evidence against admitted, conforming bytes from that revision.
-Registered Source evidence uses the current local pointer digest and the native permit for the raw original.
+Registered Source evidence uses the tracking view for the current path, availability and verified digest. The native permit must admit the authored pointer and current original.
 The permit retains the source descriptors through delivery.
 `governed_query::accepted_history` uses the same selected-library permit and one bounded foreground claim, then reads commits only through `LocalHistory`.
 It keeps absent, denied, and failed outcomes distinct and returns the redacted publication projection rather than Git identity strings.

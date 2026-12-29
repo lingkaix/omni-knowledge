@@ -2350,6 +2350,9 @@ impl KnowledgeBase {
         loop {
             if storage::has_marker(&directory)? {
                 let config = storage::read_config(&directory)?;
+                if config.version == 2 {
+                    knowledge_storage::check_tracking_format(&File::open(&directory)?)?;
+                }
                 storage::check_components(&directory, Path::new(".omni"), false)?;
                 return Ok(Self {
                     root: directory,
@@ -2421,10 +2424,12 @@ impl KnowledgeBase {
                 let mut output = tempfile::NamedTempFile::new_in(self.root.join("raw"))?;
                 let digest = copy_hashed(source, output.as_file_mut(), length)?;
                 self.record_import_proof(&relative, length, &digest)?;
-                output
-                    .persist_noclobber(&destination)
-                    .map_err(|error| error.error)
-                    .context("destination already exists or cannot be created")?;
+                storage::file_effect(self, &relative, false, || {
+                    output
+                        .persist_noclobber(&destination)
+                        .map_err(|error| error.error)
+                        .context("destination already exists or cannot be created")
+                })?;
             }
             Ok(metadata) if metadata.is_file() => {
                 self.finish_interrupted_import(source, &relative, length)?;

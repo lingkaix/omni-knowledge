@@ -11,8 +11,8 @@ pub use auxiliary::{JsonSize, start_resources};
 pub use migration::{MigrationInventory, MigrationItem, MigrationKind};
 pub use snapshot::AcceptedSnapshot;
 pub use tracking::{
-    ChangeKind, Checkpoint, EventCursor, Observation, ReconcileOptions, Reconciled, Replay,
-    Schedule, Verification,
+    ReconcileOptions, Reconciled, Schedule, TrackedSource, TrackingSnapshot, Verification,
+    check_tracking_format, tracking_memory, tracking_stamp,
 };
 mod journal;
 mod native;
@@ -41,6 +41,8 @@ use std::{
 pub enum Error {
     /// Invalid normalized input or unsupported durable encoding.
     Invalid,
+    /// Operation streams already exist but the library has no current file state.
+    OldTracking,
     /// Current native root/library/policy does not match; data declarations are not grants.
     Context,
     /// Current selected file/ref differs or an exclusive destination already exists.
@@ -77,6 +79,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::History(error) => write!(f, "storage History({error})"),
+            Self::OldTracking => f.write_str("This library has old or missing file tracking. Convert or restore the library before use."),
             _ => write!(f, "storage {self:?}"),
         }
     }
@@ -442,6 +445,7 @@ impl<P: WritePolicy> Store<P> {
             return Err(Error::Invalid);
         }
         native::bound(path, &root)?;
+        check_tracking_format(&root)?;
         Ok(Self {
             path: path.to_owned(),
             root,
@@ -504,6 +508,7 @@ impl<P: WritePolicy> Store<P> {
         let journal = native::private_child(&self.root, "journal")?;
         let lock = native::append_file(&journal, ".write.lock")?;
         let lock = LaneLock::take(lock, FileExt::try_lock_exclusive)?;
+        tracking::initialize(&journal, &self.library)?;
         let recovery = native::private_child(&journal, "recovery")?;
         Ok(Lane {
             _lock: lock,
@@ -1080,7 +1085,21 @@ impl<P: WritePolicy> Store<P> {
             if state == InstallState::Unstarted
                 && let Some(expected) = &entry.expected.version
             {
-                native::displace(&parent, &name, &dir, &format!("old-{n}"))?;
+                let displace = || native::displace(&parent, &name, &dir, &format!("old-{n}"));
+                if entry.digest.is_none() {
+                    self.tracked_effect(
+                        lane,
+                        path,
+                        true,
+                        || {
+                            self.admit_intent(&intent, c, work)?;
+                            self.parent_live(path, &parent, &name, work)
+                        },
+                        displace,
+                    )?;
+                } else {
+                    displace()?;
+                }
                 let old = work
                     .version(native::regular(&dir, &format!("old-{n}"))?.ok_or(Error::Recovery)?)?;
                 if !same_displaced(expected, &old) {
@@ -1124,7 +1143,12 @@ impl<P: WritePolicy> Store<P> {
                     return Err(Error::Conflict);
                 }
                 check()?;
-                native::displace(&dir, &name_in_recovery, &parent, &name)?;
+                let create = || native::displace(&dir, &name_in_recovery, &parent, &name);
+                if entry.expected.version.is_none() {
+                    self.tracked_effect(lane, path, false, check, create)?;
+                } else {
+                    create()?;
+                }
             }
         }
         self.live(c)?;

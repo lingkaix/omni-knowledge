@@ -616,6 +616,8 @@ fn refresh_pages(
         text_root,
         pages: &reference_pages,
         registered: BTreeMap::new(),
+        snapshot,
+        sources: None,
         reference_paths: BTreeSet::new(),
         scope,
         spend,
@@ -1416,7 +1418,13 @@ struct ReferenceResolver<'a> {
     workspace: &'a str,
     text_root: &'a str,
     pages: &'a BTreeMap<String, wire::Digest>,
-    registered: BTreeMap<String, Option<okf::LocalSourcePointer>>,
+    /// Cache both refusals (None) and admitted registrations, whose digest may still be unknown.
+    registered: BTreeMap<String, Option<Option<ContentDigest>>>,
+    snapshot: &'a AcceptedSnapshot<'a, LocalHistoryPolicy>,
+    sources: Option<(
+        knowledge_storage::TrackingSnapshot,
+        LocalMount<BucketPolicy<'a>>,
+    )>,
     reference_paths: BTreeSet<String>,
     scope: &'a Scope<'a>,
     spend: &'a mut InputSpend,
@@ -1444,8 +1452,8 @@ impl ReferenceResolver<'_> {
                     let verified = self.read_registration(id)?;
                     self.registered.insert(id.into(), verified);
                 }
-                if !self.registered[id].as_ref().is_some_and(|pointer| {
-                    pin.is_none_or(|pin| pointer.digest.as_deref() == Some(pin))
+                if !self.registered[id].as_ref().is_some_and(|digest| {
+                    pin.is_none_or(|pin| digest.as_ref().map(ContentDigest::as_str) == Some(pin))
                 }) {
                     return Ok(false);
                 }
@@ -1459,7 +1467,7 @@ impl ReferenceResolver<'_> {
 
     /// Read bounded pointer metadata and admit the actual raw original without reading its body.
     /// Pin both current descriptors for the lifetime of the disclosure permit.
-    fn read_registration(&mut self, id: &str) -> Result<Option<okf::LocalSourcePointer>> {
+    fn read_registration(&mut self, id: &str) -> Result<Option<Option<ContentDigest>>> {
         let path = wire::RelativePath::new(format!("sources/{id}.md"))?;
         let Some(pointer) = self.open_file(&path)? else {
             return Ok(None);
@@ -1474,8 +1482,60 @@ impl ReferenceResolver<'_> {
         if bytes.len() as u64 != stat.len() {
             return Err(refused_error(wire::ErrorCode::Changed));
         }
+        if !std::str::from_utf8(&bytes)
+            .is_ok_and(|text| inventory::parse_frontmatter_fields(text).3)
+        {
+            return Ok(None);
+        }
+        if self.sources.is_none() {
+            let prefix = wire::RelativePath::new("raw")?;
+            if !readable(self.permit, self.library, &prefix)? {
+                return Ok(None);
+            }
+            let outside = self
+                .permit
+                .with_selected_context(self.library, |_, policy, _| {
+                    policy
+                        .excluded_paths
+                        .iter()
+                        .map(|p| BackendPath::new(p.as_str()).map_err(refused))
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                })
+                .map_err(refused_error)?;
+            let policy = BucketPolicy {
+                permit: self.permit,
+                library: self.library,
+                prefix,
+                outside,
+            };
+            let selected = self
+                .snapshot
+                .source_view(policy, self.spend.remaining(self.scope))?;
+            self.spend.add(self.scope, 1, selected.0.read_bytes()?)?;
+            self.sources = Some(selected);
+        }
+        let (view, mount) = self.sources.as_ref().expect("selected source view");
+        let Some(record) = view.records.iter().find(|r| {
+            r.source_id == id && r.availability == knowledge_core::backend::Availability::Available
+        }) else {
             return Ok(None);
         };
+        // A hard link under another admitted prefix can sort before the original's raw name.
+        let Some(name) = record.paths.iter().find(|path| path.starts_with("raw/")) else {
+            return Ok(None);
+        };
+        let raw = wire::RelativePath::new(name.as_str())?;
+        let Some(original) = self.open_file(&raw)? else {
+            return Ok(None);
+        };
+        let mut expected = record.stat.clone();
+        expected.path = BackendPath::new(name.as_str())?;
+        if mount
+            .check_held_snapshot(&original, &expected, self.scope.claim.budget())
+            .is_err()
+        {
+            return Ok(None);
+        }
         let original_stat = original.metadata()?;
         if !original_stat.is_file() {
             return Ok(None);
@@ -1491,7 +1551,7 @@ impl ReferenceResolver<'_> {
             self.permit,
         )
         .map_err(refused_error)?;
-        Ok(Some(parsed))
+        Ok(Some(record.version.as_ref().map(|v| v.digest.clone())))
     }
 
     /// Check native path access and open through the selected descriptor with child-root confinement.

@@ -549,7 +549,9 @@ impl NativeBm25Run {
                 Ok(shard.parts.iter().all(|part| {
                     part.document.locator.as_deref().is_some_and(|path| {
                         LibraryHost::open_root(root, path).is_ok_and(|file| {
-                            stamp(&file).is_ok_and(|now| now == part.original_version)
+                            file.metadata().is_ok_and(|now| {
+                                knowledge_local::source_stamp(&now) == part.original_version
+                            })
                         })
                     })
                 }))
@@ -784,7 +786,7 @@ impl NativeBm25Run {
                         if complete {
                             break;
                         }
-                        anyhow::ensure!(next_offset > offset, "inventory replay made no progress");
+                        anyhow::ensure!(next_offset > offset, "inventory page made no progress");
                         self.release_page()?;
                         offset = next_offset;
                     }
@@ -1791,7 +1793,7 @@ impl NativeMetadataRun {
             self.data.as_mut().expect("actual owner").done = true;
             return Ok(true);
         }
-        anyhow::ensure!(next_offset > offset, "inventory replay made no progress");
+        anyhow::ensure!(next_offset > offset, "inventory page made no progress");
         self.data.as_mut().expect("actual owner").offset = next_offset;
         Ok(false)
     }
@@ -2334,8 +2336,9 @@ fn open_pointer(
         },
     }
 }
+/// Return a digest only for a verified version of this admitted observation.
 fn verified_digest(
-    obs: &knowledge_storage::Observation,
+    obs: &knowledge_storage::TrackedSource,
 ) -> Result<(Option<wire::Digest>, wire::DigestState)> {
     if obs.verification == knowledge_storage::Verification::Verified
         && let Some(version) = &obs.version
@@ -2348,7 +2351,8 @@ fn verified_digest(
         Ok((None, wire::DigestState::Unverified))
     }
 }
-fn map_unavailable(obs: &knowledge_storage::Observation) -> wire::Availability {
+/// Distinguish a failed body check from an unavailable name in the wire response.
+fn map_unavailable(obs: &knowledge_storage::TrackedSource) -> wire::Availability {
     use knowledge_core::backend::{Availability, BackendError, Unavailable};
     let kind = match obs.availability {
         Availability::Unavailable(kind) => Some(kind),
@@ -2826,7 +2830,7 @@ impl NativeScanRun {
                     if complete {
                         break;
                     }
-                    anyhow::ensure!(next_offset > offset, "inventory replay made no progress");
+                    anyhow::ensure!(next_offset > offset, "inventory page made no progress");
                     self.release_page()?;
                     offset = next_offset;
                 }

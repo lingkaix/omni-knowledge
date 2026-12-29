@@ -616,7 +616,16 @@ impl<P: WritePolicy> Store<P> {
         native::control_new(&dir, "verified.json", &digest)?;
         self.live(&c)?;
         let (parent, name) = native::parent(&self.root, &path, true)?;
-        native::install(&dir, "new-0", &parent, &name)?;
+        self.tracked_effect(
+            &lane,
+            &path,
+            false,
+            || {
+                b.check()?;
+                self.live(&c)
+            },
+            || native::install(&dir, "new-0", &parent, &name),
+        )?;
         let version =
             native::observe(&self.root, &path, b.bytes, b.deadline)?.ok_or(Error::Indeterminate)?;
         if version.digest != digest {

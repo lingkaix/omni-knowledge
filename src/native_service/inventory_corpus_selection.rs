@@ -318,6 +318,8 @@ impl Selection {
         self.check(owner)?;
         self.check_expected()?;
         admitted::refresh_checkpoint(owner.actual_claim()?, owner.job.key())?;
+        let inventory = &owner.job.cause.inventory.owner;
+        inventory.store.check_view(&inventory.view)?;
         let candidate = self.candidate.as_ref().expect("actual candidate");
         rustix::fs::renameat(
             &self.namespace,
@@ -498,6 +500,14 @@ impl NativeLibraryService {
         {
             return Ok(false);
         }
+        let Some((generation, observed)) =
+            knowledge_storage::tracking_stamp(&root, self.library.as_str())?
+        else {
+            return Ok(false);
+        };
+        if header.scan != self.inventory_label(generation) {
+            return Ok(false);
+        }
         let pages = directory_freshness(&root, "pages", observed, &self.corpus_filter)?;
         let wiki = directory_freshness(&root, "wiki", observed, &self.corpus_filter)?;
         let raw = directory_freshness(&root, "raw", observed, &self.corpus_filter)?;
@@ -559,7 +569,7 @@ fn directory_freshness(
         Err(errno) if errno == rustix::io::Errno::NOENT => return Ok(Freshness::Missing),
         Err(errno) => return Err(std::io::Error::from(errno).into()),
     };
-    if newer_than_checkpoint(&stat, observed)? {
+    if newer_than_state(&stat, observed)? {
         return Ok(Freshness::Newer);
     }
     if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::Directory {
@@ -573,7 +583,7 @@ fn directory_freshness(
     }
 }
 /// Directory change time also records membership changes after an archive restores mtime.
-fn newer_than_checkpoint(stat: &rustix::fs::Stat, observed: std::time::SystemTime) -> Result<bool> {
+fn newer_than_state(stat: &rustix::fs::Stat, observed: std::time::SystemTime) -> Result<bool> {
     let observed = observed.duration_since(std::time::UNIX_EPOCH)?;
     let observed = (
         i128::from(observed.as_secs()),
@@ -593,7 +603,7 @@ fn file_clock(sec: impl Into<i128>, nsec: impl TryInto<u64>) -> Option<(i128, u6
     let nsec = nsec.try_into().ok()?;
     Some((sec.into(), nsec))
 }
-/// Walks only retained corpus paths while checking for changes since the checkpoint.
+/// Walk retained corpus paths for changes since installation of the tracking state.
 fn tree_newer(
     dir: &File,
     prefix: &std::path::Path,
@@ -616,7 +626,7 @@ fn tree_newer(
         {
             continue;
         }
-        if newer_than_checkpoint(&stat, observed)? {
+        if newer_than_state(&stat, observed)? {
             return Ok(true);
         }
         if kind == rustix::fs::FileType::Symlink || kind != rustix::fs::FileType::Directory {

@@ -33,6 +33,22 @@ use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+/// Capture the freshness witness for a cached original from its open descriptor.
+/// The inode, size, modification and change clocks and link count detect drift, not a move.
+/// Check the admitted file evidence separately before associating the source with an ID.
+pub fn source_stamp(metadata: &std::fs::Metadata) -> [u64; 7] {
+    use std::os::unix::fs::MetadataExt;
+    [
+        metadata.ino(),
+        metadata.len(),
+        metadata.mtime() as u64,
+        metadata.mtime_nsec() as u64,
+        metadata.ctime() as u64,
+        metadata.ctime_nsec() as u64,
+        metadata.nlink(),
+    ]
+}
+
 /// Fixed reservation for one retained observation struct.
 /// Variable path and qualifier copies are added before those copies are allocated.
 /// This is not a measured RSS value.
@@ -343,26 +359,6 @@ impl<P: LocalReadPolicy> LocalMount<P> {
         }
         Ok(())
     }
-    /// Inspect real link multiplicity under current admission before using file identity as rename evidence.
-    /// Multiple/changed/unknown links cannot select one annotation identity among ambiguous paths.
-    pub fn link_count(
-        &self,
-        path: &RelativePath,
-        budget: Budget,
-        holding: &knowledge_core::admission::Holding,
-    ) -> Result<u64, BackendError> {
-        use std::os::unix::fs::MetadataExt;
-        admitted_budget(holding, budget)?;
-        let before = self.stat(path, budget)?;
-        let root = self.root()?;
-        let (parent, name) = open_parent(&root, path)?;
-        let file = native::open_regular(&parent, &name).map_err(map_native)?;
-        let links = file.metadata().map_err(|_| BackendError::Io)?.nlink();
-        if before != self.stat(path, budget)? {
-            return Err(BackendError::Unavailable(Unavailable::Changed));
-        }
-        Ok(links)
-    }
     /// Enumerate only after the actual process account has prepaid the declared working-memory ceiling.
     pub fn list_admitted(
         &self,
@@ -404,7 +400,7 @@ impl<P: LocalReadPolicy> LocalMount<P> {
             dir = parent;
         }
     }
-    /// Fingerprint actual current native read revision/exclusions for a scoped durable scan boundary.
+    /// Fingerprint the current read revision and exclusions for comparison within an operation.
     /// This correlation string is NOT a source digest, approval token or permission to skip source checks.
     pub fn read_scope(
         &self,
@@ -431,6 +427,16 @@ impl<P: LocalReadPolicy> LocalMount<P> {
         }
         Ok(format!("{:x}", h.finalize()))
     }
+    /// Test a stored name against the current read exclusions without probing the source.
+    /// This filters metadata only and never authorizes reading bytes.
+    pub fn tracking_visible(&self, path: &str) -> Result<bool, BackendError> {
+        match gate(&self.policy, &self.library_id, &self.mount_id, self.kind)? {
+            Gate::Proceed(a) => Ok(!outside(path, &a.outside) && !self.corpus_excludes(path)),
+            Gate::Cancel => Err(BackendError::Unavailable(Unavailable::Unknown)),
+            Gate::Refuse(e) => Err(e),
+        }
+    }
+
     /// Measure owned qualifier-copy costs before a native consumer allocates its context projection.
     pub fn context_bytes(&self) -> Option<u64> {
         (self.library_id.len() as u64)
@@ -1199,12 +1205,13 @@ fn snapshot_from<P: LocalReadPolicy>(
 }
 
 fn file_evidence(backend: &BackendIdentity, observed: &native::Observed) -> Option<FileIdEvidence> {
-    if observed.birth_ns.is_none() && observed.generation.is_none() {
+    if !retains_file_id(observed) {
         return None;
     }
     Some(FileIdEvidence {
         backend: backend.clone(),
         file_id: observed.inode.to_string(),
+        volume_id: None,
         generation: observed.generation.clone(),
         birth_ns: observed.birth_ns,
     })
@@ -1274,7 +1281,6 @@ fn stat_charge(
     if retains_file_id(observed) {
         charge = charge.checked_add(qual)?;
         charge = charge.checked_add(decimal_len(observed.inode))?;
-        charge = charge.checked_add(decimal_len(observed.device))?;
         if let Some(generation) = &observed.generation {
             charge = charge.checked_add(generation.len() as u64)?;
         }
@@ -1302,23 +1308,7 @@ fn same_content(snapshot: &StatSnapshot, observed: &native::Observed) -> bool {
     snapshot.size_bytes == observed.size
         && snapshot.modified_ns == observed.modified_ns
         && snapshot.changed_ns == observed.changed_ns
-        && same_file_id(&snapshot.file_id, observed)
-}
-
-fn same_file_id(evidence: &Option<FileIdEvidence>, observed: &native::Observed) -> bool {
-    if !retains_file_id(observed) {
-        return evidence.is_none();
-    }
-    let Some(evidence) = evidence else {
-        return false;
-    };
-    evidence.birth_ns == observed.birth_ns
-        && evidence.generation == observed.generation
-        && decimal_eq(&evidence.file_id, observed.inode)
-        && evidence
-            .volume_id
-            .as_deref()
-            .is_some_and(|text| decimal_eq(text, observed.device))
+        && snapshot.file_id == file_evidence(&snapshot.backend, observed)
 }
 
 fn decimal_len(value: u64) -> u64 {
@@ -1326,21 +1316,6 @@ fn decimal_len(value: u64) -> u64 {
         Some(exp) => u64::from(exp) + 1,
         None => 1,
     }
-}
-
-fn decimal_eq(text: &str, value: u64) -> bool {
-    let mut buf = [0u8; 20];
-    let mut rest = value;
-    let mut cursor = buf.len();
-    loop {
-        cursor -= 1;
-        buf[cursor] = b'0' + (rest % 10) as u8;
-        rest /= 10;
-        if rest == 0 {
-            break;
-        }
-    }
-    text.as_bytes() == &buf[cursor..]
 }
 
 /// Measure the next UTF-8 path from borrowed components before allocation; overflow refuses admission.

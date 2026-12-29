@@ -23,6 +23,7 @@ home/
   sources/<source-id>.md
   AGENTS.md
   schema.yaml
+  journal/tracking.json
   journal/<writer-id>.jsonl
 ```
 
@@ -187,16 +188,15 @@ All unknown optional YAML, including nested keys inside `sources`, `generated`, 
 
 Page frontmatter owns page annotations; `sources/<source-id>.md` owns asset annotations and its Markdown body is the authored summary.
 The source ID comes from the pointer filename, not a content hash.
-Pointer frontmatter contains `mount_id`, `path`, `digest_state`, `digest`, `size_bytes`, `media_type`, `file_id`, `availability`, `title`, `description`, and `tags`.
-It may preserve optional origin/capture facts and authored extensions when known, but never fabricates them.
-A verified `digest` is lowercase SHA-256; an unverified pointer uses `digest_state: unverified` and `digest: null`.
-Digest-required operations hash first or return missing coverage; neither size nor a placeholder supplies a digest.
-Backend-qualified file ID evidence may be null and is never content version identity.
+New pointer frontmatter carries authored fields such as `title`, `description`, `tags`, optional capture facts and extensions.
+Do not rewrite existing pages to remove legacy location, version or availability fields. Ignore those fields.
+Resolve a registered ID against current tracking, then check the actual selected pointer and original under current access rules.
+Digest-required operations need verified bytes or report missing coverage. Neither size nor a placeholder supplies a digest.
 Raw frontmatter and authored extension fields survive annotation updates; rewrite only the requested recognized fields.
 Preserve exact tag spelling; retrieval can compare whole tags case-insensitively without changing the authored values.
 Pre-release hidden sidecars are not an annotation authority for version 2.
 Cheap discovery does not require a pointer file for every unannotated NAS object.
-Durable annotations create/update a pointer; journal/inventory mappings support unannotated discovery without a second authored annotation registry.
+Durable annotations create or update a pointer. File tracking supports unannotated discovery without a second annotation registry.
 Deleted/unavailable assets retain their pointers and annotations as tombstones, not garbage-collectable cache.
 User-supplied or corrected timed transcripts are visible authored companion files with their own digest and recording link.
 Generated ASR remains derived cache data until the user explicitly adopts/corrects it.
@@ -225,17 +225,25 @@ Parent operations exclude child-owned paths; recursive search returns distinct l
 Captured work binds the opened root and library identity; root replacement/removal must not redirect work to an ancestor.
 
 Content digest identifies a byte version; source ID identifies an asset; file ID is move/rename evidence.
-Qualify file IDs with mount/backend and available volume, generation, or birth-time facts to guard against inode reuse.
-Within a backend, reliable continuity plus current observations preserves annotations through moves/renames.
+Group hard-link names within the listing. Across listings, first match the same backend and inode with known matching birth time or generation. Device numbers are not file evidence.
+Then match unclaimed live records by an unchanged path. In a split prefer the first surviving name in sorted order. In a merge prefer the smallest eligible ID.
+An ordinary same-path save retains its ID unless the prior loss was observed or either file is identified elsewhere. Deletion and recreation between observations can be indistinguishable from a save.
 Across mounts, preserve source identity only for an explicit transfer or confirmed association.
 Equal digests prove equal bytes, not that two duplicate files are the same asset.
-If IDs are unstable/unavailable, retain distinct paths and offer association; never infer a rename from names alone.
+Give unmatched files new `ks_` UUIDv7 IDs. A copy followed by deletion without file evidence is not a rename.
 Stat snapshots retain size, high-resolution modification/change times, file-ID evidence, provider version, and residency facts.
-A same-name new file must not revive a deleted asset's annotations without identity evidence.
+Never reactivate a deleted ID.
 
 ## Observation Journal And Rebuildable State
 
-Append one visible JSONL stream per writer at `journal/<writer-id>.jsonl`.
+Storage owns one authoritative `journal/tracking.json` per library. It contains the format, library ID, generation and records sorted by ID, one per file or tombstone.
+Each record stores the first name in its stat, other sorted names, availability, verification and optional digest. Unavailable records do not own names.
+Serialize changes under the home lane. Replace a changed state as a whole after file sync, then sync the parent. Only the next writer reclaims interrupted scratch.
+Readers keep one immutable selection and detect replacement before continuing. A record ordinal belongs only to that selection.
+The native inventory label binds the selected generation to the index filter and text limits, so changing an index rule does not require a tracking write.
+An unchanged listing writes nothing. Initialize state before the first operation stream. Refuse a nonempty operation stream without state; there is no in-product conversion.
+
+Append operations only to one visible JSONL stream per writer at `journal/<writer-id>.jsonl`.
 Every record contains `writer_id`, `sequence`, `observation_id`, `operation_id` when applicable, `source_id`, old/new digest and path, `availability`, `evidence_kind`, and `observed_at`.
 Digest fields are null for unverified observations; a digest timeline is not retention of historical media bytes.
 Operation records also bind intent/affected digests and final outcome/commit where applicable.
@@ -244,8 +252,7 @@ Per-writer streams avoid concurrent append races in synced folders.
 A truncated final record is recoverable, but retain/report malformed bytes and never silently discard observations.
 Do not journal source bodies, query text, raw tool arguments, private keys, or credentials.
 Journal append traffic is not an automatic text-commit trigger.
-SQLite projections of inventory, event cursors, jobs, and lookup are rebuildable from visible files/journal plus scans.
-They are not a hidden annotation authority, and cache eviction cannot delete visible journal history.
+Jobs and lookup data are rebuildable. Eviction cannot delete file identities, annotations or operation proofs.
 
 ## Four Tracking Layers
 
@@ -255,11 +262,11 @@ All four layers are required together.
 | --- | --- |
 | Verify on read | Before delivering hits or bytes, check current mount availability and source stat/version. Rehash changed/uncertain candidates, withhold stale hits, and recheck after reads for detected concurrent drift. Cached vectors do not make changed originals current. |
 | Reliable events | Debounce FSEvents/inotify hints, wait for a quiet period and stable before/after observations, then process. Start/resume catches up or scans when continuity is lost. |
-| Reconciliation | Stat-first bounded enumeration and known-descendant inspection; hash new/changed/uncertain candidates or explicit verification requests. Local startup/periodic catch-up; NAS defaults nightly/manual with visible schedule and last-complete time. |
+| Reconciliation | Stat-first bounded enumeration and known-descendant inspection; hash new/changed/uncertain candidates or explicit verification requests. Local startup/periodic catch-up; NAS defaults nightly/manual with schedule and completion reported by the caller. |
 | Cost tiers | Eager metadata, prioritized text extraction, lazy/budgeted idle-time or selected media/ASR/embedding work; pinned/project-priority sources first. Show pending, unsupported, failed, and partial work independently of matches. |
 
-FSEvents persists event IDs with volume/root identity only after the corresponding inventory transaction is durable.
-Dropped/coalesced/must-scan/root-change events require affected-tree reconciliation; changed volumes invalidate old cursors.
+Acknowledge live hints only after complete reconciliation. Never persist event cursors.
+Dropped, coalesced, must-scan and root-change events require affected-tree reconciliation.
 Inotify has no durable replay; startup, overflow, and watch-limit exhaustion require reconciliation even after a previously healthy watch.
 Directory mtime is not proof that descendant content is unchanged.
 Prune a subtree only with trustworthy event/delta continuity; otherwise inspect known descendant metadata and perform bounded enumeration.
@@ -267,9 +274,11 @@ Coarse timestamps, unreliable IDs, and forced verification enter the hash-candid
 Offer full hash verification because restored-stat unobserved edits can defeat cheap freshness checks.
 Do not claim stat-only detection of a stat-preserved edit.
 
-Only a complete successful relevant enumeration establishes absence and emits deletion tombstones.
-An incomplete, denied, offline, or cancelled scan cannot infer deletion.
-Reconnect reconciles tombstones with current identity, not just path names.
+Only complete relevant coverage and a final stat can retire an ID. Each of its names must be absent or occupied by a different revalidated winner.
+Incomplete, denied, excluded, offline or cancelled coverage cannot prove loss.
+Before installing into a known vacancy or deliberately removing a name, withdraw its claim durably under the same lane. Do not withdraw during the displacement phase of a save.
+Keep other links live. The last withdrawn name is unavailable until reconciliation. Restore a failed removal only on proof of the unchanged original.
+After a stop between withdrawal and removal, file evidence recovers an untouched original. Without birth time or generation, issue a new ID and keep the old one deleted.
 Growing files and renamed temporary files remain `writing` until quiet/stable; retry a new version instead of indexing half a file.
 Cloud conflict copies are separate assets with an explicit conflict relation; do not auto-merge/delete them or transplant annotations.
 Never sniff, hash, or open a cloud-only placeholder merely to identify its type or complete a scan.

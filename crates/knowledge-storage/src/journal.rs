@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
-    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom},
 };
 
 /// Exact native byte extent of a synchronized journal record, not a permission or logical clock.
@@ -56,6 +56,10 @@ struct Record {
     candidate: Option<String>,
     /// Current typed local phase.
     outcome: String,
+    /// Reserved null slots preserve the operation encoding, not a file-record decoder.
+    observation: Option<()>,
+    /// The second reserved null slot in operation records.
+    checkpoint: Option<()>,
 }
 /// Held writer stream; the caller already owns the native single-writer lock.
 pub(crate) struct Journal {
@@ -141,7 +145,7 @@ impl Journal {
         candidate: Option<&str>,
         phase: &str,
     ) -> Result<Proof, Error> {
-        self.append_with(operation, intent, candidate, phase, (None, None), || Ok(()))
+        self.append_with(operation, intent, candidate, phase, None, || Ok(()))
     }
     /// Append an operation record with exact live executor checks before controlled reads and writes.
     pub(crate) fn append_checked(
@@ -152,7 +156,7 @@ impl Journal {
         phase: &str,
         check: impl Fn() -> Result<(), Error>,
     ) -> Result<Proof, Error> {
-        self.append_with(operation, intent, candidate, phase, (None, None), check)
+        self.append_with(operation, intent, candidate, phase, None, check)
     }
     /// Record an actually verified new file observation without assigning a hash-derived source identity.
     pub(crate) fn append_observed(
@@ -163,14 +167,9 @@ impl Journal {
         digest: &str,
         phase: &str,
     ) -> Result<Proof, Error> {
-        self.append_with(
-            operation,
-            intent,
-            None,
-            phase,
-            (Some((path, digest)), None),
-            || Ok(()),
-        )
+        self.append_with(operation, intent, None, phase, Some((path, digest)), || {
+            Ok(())
+        })
     }
     /// Append synchronized metadata before/after real effects and return the exact durable record extent.
     fn append_with(
@@ -179,6 +178,7 @@ impl Journal {
         intent: &str,
         candidate: Option<&str>,
         phase: &str,
+        asset: Option<(&str, &str)>,
         check: impl Fn() -> Result<(), Error>,
     ) -> Result<Proof, Error> {
         check()?;
@@ -213,13 +213,19 @@ impl Journal {
                 Sha256::digest(format!("{}:{}:{seq}", self.writer.len(), self.writer).as_bytes())
             ),
             operation_id: Some(operation.to_owned()),
+            source_id: None,
             old_digest: None,
+            new_digest: asset.map(|(_, digest)| digest.to_owned()),
             old_path: None,
+            new_path: asset.map(|(path, _)| path.to_owned()),
+            availability: "available".into(),
             evidence_kind: "local_operation".into(),
             observed_at,
             intent_digest: intent.to_owned(),
             candidate: candidate.map(str::to_owned),
             outcome: phase.to_owned(),
+            observation: None,
+            checkpoint: None,
         };
         let mut bytes = serde_json::to_vec(&record).map_err(|_| Error::Io)?;
         if bytes.len() as u64 >= self.max {

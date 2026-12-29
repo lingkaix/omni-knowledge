@@ -124,7 +124,7 @@ impl NativeSource {
         library: &wire::Id,
         permit: &Permit,
         observed: super::inventory::NativeObservedSource,
-        original_version: [u64; 8],
+        original_version: [u64; 7],
         digest: ContentDigest,
         dependency: CachedOriginalCheck,
     ) -> Result<Self> {
@@ -159,16 +159,7 @@ impl NativeSource {
                     .context(format!("actual original open refused: {code:?}"))
             })?;
         let before = file.metadata()?;
-        let actual = [
-            before.dev(),
-            before.ino(),
-            before.len(),
-            before.mtime() as u64,
-            before.mtime_nsec() as u64,
-            before.ctime() as u64,
-            before.ctime_nsec() as u64,
-            before.nlink(),
-        ];
+        let actual = knowledge_local::source_stamp(&before);
         if !before.is_file() || actual != original_version {
             return Err(CachedQuerySourceUnavailable.into());
         }

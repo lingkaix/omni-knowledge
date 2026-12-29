@@ -1493,7 +1493,7 @@ impl NativeWholeSemanticRun {
             if complete {
                 return Ok(None);
             }
-            anyhow::ensure!(next_offset > offset, "inventory replay made no progress");
+            anyhow::ensure!(next_offset > offset, "inventory page made no progress");
             self.release_page()?;
             offset = next_offset;
         }

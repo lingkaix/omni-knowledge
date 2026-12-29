@@ -333,7 +333,7 @@ fn commit_transfer(
         .persist_noclobber(&path)
         .map_err(|error| error.error)
         .context("Destination metadata could not be reserved without replacement")?;
-    if let Err(error) = effect() {
+    if let Err(error) = crate::storage::file_effect(kb, &metadata.path, false, effect) {
         let retained = remove_created_metadata(&path, &original);
         drop(reservation);
         return match retained {
@@ -583,7 +583,7 @@ fn trash_with(
     let kb = open_exact_root(root)?;
     let _writer = kb.writer_lock()?;
     let source = owned_source(&kb, relative)?;
-    let trashed_path = effect(&source)?;
+    let trashed_path = crate::storage::file_effect(&kb, relative, true, || effect(&source))?;
     Ok(TrashReceipt {
         source,
         trashed_path,

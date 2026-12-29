@@ -17,6 +17,15 @@ use omni_service::{
 };
 use std::sync::Arc;
 
+/// Both explicit import paths must group the library's names, not just the new source.
+/// Bound listing scratch separately from the retained state and the final original read.
+pub(crate) const IMPORT_BUDGET: Budget = Budget {
+    max_files: 16_384,
+    max_bytes: 64 * 1024 * 1024,
+    max_millis: 120_000,
+    max_memory_bytes: 64 * 1024 * 1024,
+};
+
 /// Reserve the existing account's complete synchronous inventory/copy scratch before effects.
 fn holding(memory_bytes: u64, temporary_bytes: u64) -> Result<Holding> {
     match Account::current()?.reserve(
@@ -31,9 +40,9 @@ fn holding(memory_bytes: u64, temporary_bytes: u64) -> Result<Holding> {
     }
 }
 
-/// Observe the imported file in the actual M1 journal; path hashes never become source UUIDs.
+/// Select the imported file by its current admitted name, never by a path hash.
 fn source(kb: &KnowledgeBase, path: &str, observed_bytes: u64) -> Result<NativeSource> {
-    let allowance = observed_bytes.max(64 * 1024 * 1024);
+    let allowance = observed_bytes.max(IMPORT_BUDGET.max_bytes);
     let (_, owner) = NativeAuthority::new();
     let (service, selection) = NativeLibraryService::ordinary_local_owned(
         kb.clone(),
@@ -54,13 +63,13 @@ fn source(kb: &KnowledgeBase, path: &str, observed_bytes: u64) -> Result<NativeS
         "wire_version":1, "request_id":"import-annotations", "command":{
             "op":"refresh", "library_id":service.library_id(), "mount_ids":[],
             "verification":"full_hash", "embeddings":false, "operation_id":"import-annotations",
-            "budget":{"max_files":1000,"max_bytes":allowance.to_string(),"max_millis":120000,"max_memory_bytes":"536870912"}
+            "budget":{"max_files":IMPORT_BUDGET.max_files,"max_bytes":allowance.to_string(),"max_millis":IMPORT_BUDGET.max_millis,"max_memory_bytes":"536870912"}
         }
     }))?)?.command;
     let permit = service
         .native_scope(&session, &command, None)
         .map_err(|e| anyhow::anyhow!("import inventory refused: {e:?}"))?;
-    let mut scratch = holding(4 * 1024 * 1024, 16 * 1024 * 1024)?;
+    let mut scratch = holding(IMPORT_BUDGET.max_memory_bytes, 16 * 1024 * 1024)?;
     let result = (|| {
         let context = holding(2 * 1024 * 1024, 0)?;
         service.reconcile_inventory(
@@ -70,18 +79,12 @@ fn source(kb: &KnowledgeBase, path: &str, observed_bytes: u64) -> Result<NativeS
             context,
             &Preflight {
                 holding: &scratch,
-                budget: Budget {
-                    max_files: 1000,
-                    max_bytes: 64 * 1024 * 1024,
-                    max_millis: 120000,
-                    max_memory_bytes: 4 * 1024 * 1024,
-                },
+                budget: IMPORT_BUDGET,
             },
         )
     })();
     scratch.finish()?;
-    let (inventory, report) = result?;
-    drop(report);
+    let (inventory, _) = result?;
     let mut offset = 0;
     loop {
         let funding = holding(2 * 1024 * 1024 + 128 * 1024, 0)?;
@@ -95,6 +98,10 @@ fn source(kb: &KnowledgeBase, path: &str, observed_bytes: u64) -> Result<NativeS
             },
             funding,
         )?;
+        anyhow::ensure!(
+            page.issue().is_none() && !page.newer_available(),
+            "import inventory changed"
+        );
         let found = page
             .observations()
             .find(|row| row.observation().stat.path.as_str() == path);
@@ -119,12 +126,10 @@ fn source(kb: &KnowledgeBase, path: &str, observed_bytes: u64) -> Result<NativeS
         }
         let next = page.next_offset();
         let complete = page.complete();
-        let valid = page.issue().is_none();
         let mut funding = page
             .into_funding()
             .map_err(|_| anyhow::anyhow!("import inventory page still borrowed"))?;
         funding.finish()?;
-        anyhow::ensure!(valid, "import inventory replay is incomplete");
         anyhow::ensure!(
             !complete && next > offset,
             "imported source absent from actual M1 inventory"

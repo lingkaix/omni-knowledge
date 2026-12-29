@@ -321,6 +321,22 @@ def self_test(evidence):
     print("PASS harness admission: success, deliberate exit 7, timeout, empty/ignored/lost/failed cases, cache isolation")
 
 
+def check_tracking_owner():
+    """Refuse the retired projection, tracking stream and direct checkpoint consumers."""
+    root = Path(__file__).resolve().parents[1]
+    storage = root / "crates/knowledge-storage/src"
+    if (storage / "inventory.rs").exists():
+        raise GateError("retired tracking projection")
+    retired = re.compile(r"\b(replay_tracking(?:_readonly)?|append_tracking|latest_complete_checkpoint|append_event_cursor|TrackingEvidence)\b")
+    for directory in (root / "crates", root / "src"):
+        for path in directory.rglob("*.rs"):
+            text = path.read_text(encoding="utf-8")
+            if retired.search(text):
+                raise GateError(f"retired tracking path: {path.relative_to(root)}")
+            if "src" in path.relative_to(root).parts and path != storage / "tracking.rs" and '"tracking.json"' in text:
+                raise GateError(f"tracking state outside Storage: {path.relative_to(root)}")
+
+
 def main():
     """Dispatch one documented gate mode and return nonzero on any failed observation."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -329,6 +345,7 @@ def main():
     parser.add_argument("--evidence-dir", type=Path, default=Path("temp/ci-evidence"))
     parser.add_argument("--timeout-seconds", type=float, default=1800)
     arguments = parser.parse_args()
+    check_tracking_owner()
     if arguments.timeout_seconds <= 0:
         parser.error("timeout must be positive")
     evidence = arguments.evidence_dir.resolve()

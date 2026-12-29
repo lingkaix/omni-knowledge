@@ -692,7 +692,7 @@ impl NativeTupleQuery {
     ) -> Result<NativeInventoryPage> {
         self.page_with(claim, library, offset, budget, funding, false)
     }
-    /// Same page as [`Self::page`], except a replay clamped below the requested
+    /// Same page as [`Self::page`], except a page clamped below the requested
     /// file allowance is a budget refusal. BM25 binds winners from that page, and
     /// a short page would hide a source that is present on the real page.
     /// Metadata keeps the short page so the refused read is still counted.
@@ -752,20 +752,13 @@ impl NativeTupleQuery {
                         }
                     }
                     let page = retained.as_ref().expect("actual decoder page");
-                    if page.issue() == Some(&knowledge_storage::Error::Budget) {
-                        bail!(
-                            if page.read_bytes() >= budget.max_bytes.min(remaining.bytes) {
-                                QueryBudgetExhausted::Bytes
-                            } else {
-                                QueryBudgetExhausted::Other
-                            }
-                        );
+                    if let Some(issue) = page.issue() {
+                        return Err(issue.clone().into());
                     }
                     if !page.complete() && page.next_offset() == offset {
                         return Err(QueryBudgetExhausted::Other.into());
                     }
-                    // Corpus pages stop on the 2MiB replay bound. A smaller leftover
-                    // allowance stops earlier and hides rows that are on the real page.
+                    // A smaller leftover object allowance can hide rows on the producer page.
                     // BM25 treats that as a budget refusal. Metadata still reads the page.
                     let allowed = budget.max_files.min(remaining.objects);
                     if refuse_truncated

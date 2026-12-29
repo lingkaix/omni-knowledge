@@ -266,11 +266,11 @@ impl<'a> NativeQueryInputs<'a> {
                         max_memory_bytes: 4 * 1024 * 1024,
                     };
                     anyhow::ensure!(limits.max_millis > 0, QueryBudgetExhausted::Millis);
-                    let inventory = plan.service.inventory_for_query(
+                    let inventory = plan.service.select_query_inventory(
                         plan.owner,
                         &self.permit,
                         plan.text_root,
-                        &reader.physical.data.scan,
+                        None,
                         plan.inventory
                             .take()
                             .context("actual unopened inventory loan")?

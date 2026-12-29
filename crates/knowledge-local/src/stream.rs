@@ -23,19 +23,21 @@ impl<P: LocalReadPolicy> LocalMount<P> {
         &self,
         budget: Budget,
         holding: &knowledge_core::admission::Holding,
-        consume: impl FnMut(ListedEntry) -> Result<(), BackendError>,
+        mut consume: impl FnMut(ListedEntry) -> Result<(), BackendError>,
     ) -> Result<Enumeration, BackendError> {
-        self.visit_corpus(budget, holding, consume)
+        self.visit_corpus(budget, holding, |entry, _| consume(entry))
             .map(|(result, _)| result)
     }
 
     /// Counts only pruned corpus exclusions encountered by this walk, including one per
     /// pruned directory. Access-policy omissions contribute no counts.
+    /// Use the live device and inode from this same sample to group links only within this walk.
+    /// Never persist the pair or use it to compare two listings.
     pub fn visit_corpus(
         &self,
         budget: Budget,
         holding: &knowledge_core::admission::Holding,
-        consume: impl FnMut(ListedEntry) -> Result<(), BackendError>,
+        consume: impl FnMut(ListedEntry, (u64, u64)) -> Result<(), BackendError>,
     ) -> Result<(Enumeration, u64), BackendError> {
         let mut excluded = 0;
         let result = self.visit_entries(budget, holding, consume, &mut excluded)?;
@@ -47,7 +49,7 @@ impl<P: LocalReadPolicy> LocalMount<P> {
         &self,
         budget: Budget,
         holding: &knowledge_core::admission::Holding,
-        mut consume: impl FnMut(ListedEntry) -> Result<(), BackendError>,
+        mut consume: impl FnMut(ListedEntry, (u64, u64)) -> Result<(), BackendError>,
         excluded: &mut u64,
     ) -> Result<Enumeration, BackendError> {
         admitted_budget(holding, budget)?;
@@ -203,7 +205,10 @@ impl<P: LocalReadPolicy> LocalMount<P> {
                     if live(self, &a)? != Live::Current {
                         return Ok(stop(EnumerationStop::Cancelled, examined, bytes_read));
                     }
-                    consume(ListedEntry { path, kind, stat })?;
+                    consume(
+                        ListedEntry { path, kind, stat },
+                        (observed.device, observed.inode),
+                    )?;
                     if let Some(child) = child {
                         stack.push(child)
                     }

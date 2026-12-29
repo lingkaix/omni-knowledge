@@ -1,25 +1,388 @@
-use crate::{
-    bootstrap::{Bounds, Preflight},
-    *,
-};
+//! One library-wide file state. Only this module reads or replaces it, never the operation streams.
+use crate::{bootstrap::Bounds, *};
 use knowledge_core::{
     admission::{Decision, Origin},
     backend::*,
+    data::{ContentDigest, RelativePath},
 };
 use knowledge_local::{LocalMount, LocalReadPolicy};
-/// Independent body-work result; metadata discovery is never collapsed into extraction/verification success.
+use std::{
+    collections::{BTreeMap, HashMap},
+    io::{BufReader, BufWriter, Read},
+    time::SystemTime,
+};
+
+const STATE: &str = "tracking.json";
+const SCRATCH: &str = ".tracking.next";
+const DELETED: Availability = Availability::Unavailable(Unavailable::Deleted);
+const WITHDRAWN: Availability = Availability::Unavailable(Unavailable::Unknown);
+
+/// Body verification is independent of a successful listing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Verification {
-    /// Eager metadata is available; body work was deliberately deferred.
+    /// Body work deferred.
     Pending,
-    /// Complete admitted bytes were actually checked at this observation boundary.
+    /// Complete admitted bytes verified.
     Verified,
-    /// Explicit work budget stopped before verification, without treating it as absence.
+    /// The body did not fit the verification budget.
     Budget,
-    /// Actual typed backend failure, including unsupported/denied/offline/changed.
+    /// Actual backend refusal or drift, not a deletion.
     Failed(BackendError),
 }
-/// Preserve watch refusal classifications without converting continuity loss into empty success.
+
+/// Metadata for one source in a selected immutable view. It is not read authority.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackedSource {
+    /// Asset identity, independent of bytes and location.
+    pub source_id: String,
+    /// Sorted admitted names, or last-known names when unavailable.
+    pub paths: Vec<String>,
+    /// Metadata at the first admitted name.
+    pub stat: StatSnapshot,
+    /// Last verified version at this stat, when known.
+    pub version: Option<ExpectedVersion>,
+    /// Outcome of body work.
+    pub verification: Verification,
+    /// Only available rows own names. Unknown means the last claim was withdrawn.
+    pub availability: Availability,
+}
+impl TrackedSource {
+    /// Return true only after a complete reconciliation proved loss of every name.
+    pub fn deleted(&self) -> bool {
+        self.availability == DELETED
+    }
+}
+
+/// Identify a currently held descriptor, never a persisted source across restarts.
+fn held_id(file: &File) -> Result<(u64, u64), Error> {
+    use std::os::unix::fs::MetadataExt;
+    let m = file.metadata().map_err(|_| Error::Io)?;
+    Ok((m.dev(), m.ino()))
+}
+
+/// A complete, scoped view. Retain this owner while paging by record ordinal.
+pub struct TrackingSnapshot {
+    /// Library-wide state version, not a run counter.
+    pub generation: u64,
+    /// One record per visible ID, including known deletions.
+    pub records: Vec<TrackedSource>,
+    file: Option<File>,
+    _memory: Credit,
+}
+impl TrackingSnapshot {
+    /// Return the input extent charged once when opening this immutable state.
+    pub fn read_bytes(&self) -> Result<u64, Error> {
+        self.file.as_ref().map_or(Ok(0), |f| {
+            f.metadata().map(|m| m.len()).map_err(|_| Error::Io)
+        })
+    }
+    /// Check this pinned file against the selected root without reopening a different view.
+    pub fn is_current(&self, root: &File) -> Result<bool, Error> {
+        Ok(match (&self.file, existing(root)?) {
+            (Some(a), Some(b)) => held_id(a)? == held_id(&b)?,
+            (None, None) => true,
+            _ => false,
+        })
+    }
+}
+
+/// Control data only: the first name lives in stat, and a digest never duplicates stat.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Record {
+    source_id: String,
+    stat: StatSnapshot,
+    links: Vec<RelativePath>,
+    availability: Availability,
+    digest: Option<ContentDigest>,
+    verification: Verification,
+}
+impl Record {
+    /// Visit the primary and secondary names in their canonical order.
+    fn names(&self) -> impl Iterator<Item = &RelativePath> {
+        std::iter::once(&self.stat.path).chain(&self.links)
+    }
+
+    /// Remove one claim without deleting the last known location or reviving another ID.
+    fn withdraw(&mut self, path: &str) {
+        if self.stat.path.as_str() == path {
+            if self.links.is_empty() {
+                self.availability = WITHDRAWN;
+            } else {
+                self.stat.path = self.links.remove(0);
+            }
+        } else {
+            self.links.retain(|p| p.as_str() != path);
+        }
+    }
+
+    /// Project only admitted names. A hidden primary never escapes via version metadata.
+    fn visible<R: LocalReadPolicy>(
+        mut self,
+        mount: &LocalMount<R>,
+    ) -> Result<Option<TrackedSource>, Error> {
+        let mut paths = Vec::new();
+        for p in self.names() {
+            if mount.tracking_visible(p.as_str()).map_err(Error::Backend)? {
+                paths.push(p.as_str().to_owned());
+            }
+        }
+        let Some(first) = paths.first() else {
+            return Ok(None);
+        };
+        self.stat.path = RelativePath::new(first.clone()).map_err(|_| Error::Recovery)?;
+        Ok(Some(TrackedSource {
+            source_id: self.source_id,
+            paths,
+            availability: self.availability,
+            verification: self.verification,
+            version: self.digest.map(|digest| ExpectedVersion {
+                digest,
+                snapshot: self.stat.clone(),
+            }),
+            stat: self.stat,
+        }))
+    }
+}
+
+/// One committed state. Keep the memory reservation through conversion to a pinned view.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct State {
+    format: u32,
+    library: String,
+    generation: u64,
+    records: Vec<Record>,
+    #[serde(skip)]
+    memory: Credit,
+}
+/// The state may outlive its caller's scratch loan. Pay for it from the same account.
+#[derive(Default)]
+struct Credit(Option<Holding>);
+impl Drop for Credit {
+    /// Return only the independent credit. The consumer retains its own prepaid context.
+    fn drop(&mut self) {
+        if let Some(holding) = &mut self.0 {
+            let _ = holding.finish();
+        }
+    }
+}
+
+/// Missing state is valid only before the first operation stream is created.
+fn open_state(dir: &File) -> Result<Option<File>, Error> {
+    if let Some(file) = native::regular(dir, STATE)? {
+        return Ok(Some(file));
+    }
+    for entry in rustix::fs::Dir::read_from(dir).map_err(|_| Error::Io)? {
+        let entry = entry.map_err(|_| Error::Io)?;
+        if entry.file_name().to_bytes().ends_with(b".jsonl") {
+            let name = entry.file_name().to_str().map_err(|_| Error::OldTracking)?;
+            if native::regular(dir, name)?
+                .ok_or(Error::Conflict)?
+                .metadata()
+                .map_err(|_| Error::Io)?
+                .len()
+                != 0
+            {
+                return Err(Error::OldTracking);
+            }
+        }
+    }
+    Ok(None)
+}
+/// Inspect an existing home without creating bookkeeping or acquiring the writer lock.
+fn existing(root: &File) -> Result<Option<File>, Error> {
+    match native::directory(root, "journal") {
+        Ok(dir) => open_state(&dir),
+        Err(Error::Missing) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+/// Refuse an old home at selection, before any caller can install new content.
+pub fn check_tracking_format(root: &File) -> Result<(), Error> {
+    existing(root).map(drop)
+}
+
+/// Read the generation and its installation timestamp for a selected tuple freshness check.
+pub fn tracking_stamp(root: &File, library: &str) -> Result<Option<(u64, SystemTime)>, Error> {
+    #[derive(Deserialize)]
+    struct Header {
+        format: u32,
+        library: String,
+        generation: u64,
+    }
+    let Some(file) = existing(root)? else {
+        return Ok(None);
+    };
+    let modified = file
+        .metadata()
+        .and_then(|m| m.modified())
+        .map_err(|_| Error::Io)?;
+    let header: Header =
+        serde_json::from_reader(BufReader::new(file)).map_err(|_| Error::Recovery)?;
+    if header.format != 1 || header.library != library {
+        return Err(Error::Context);
+    }
+    Ok(Some((header.generation, modified)))
+}
+
+/// Quote the decoded view, matching indexes, string storage and simultaneous record projection.
+fn view_cost(bytes: u64) -> Result<u64, Error> {
+    bytes.checked_mul(12).ok_or(Error::Budget)
+}
+
+/// Quote resident tracking memory for a selected Query before any tuple payload reads.
+pub fn tracking_memory(root: &File) -> Result<u64, Error> {
+    existing(root)?.map_or(Ok(0), |file| {
+        view_cost(file.metadata().map_err(|_| Error::Io)?.len())
+    })
+}
+
+impl State {
+    /// Decode a bounded descriptor, reserving only costs not covered by a retained context.
+    fn load(file: Option<&File>, library: &str, limit: u64, prepaid: u64) -> Result<Self, Error> {
+        let Some(file) = file else {
+            return Ok(Self {
+                format: 1,
+                library: library.into(),
+                generation: 0,
+                records: vec![],
+                memory: Credit::default(),
+            });
+        };
+        let bytes = file.metadata().map_err(|_| Error::Io)?.len();
+        if bytes > limit {
+            return Err(Error::Budget);
+        }
+        let memory_bytes = view_cost(bytes)?.saturating_sub(prepaid);
+        let mut memory = Credit::default();
+        if memory_bytes != 0 {
+            let need = Reservation {
+                memory_bytes,
+                temporary_bytes: 0,
+            };
+            memory.0 = Some(
+                match Account::current()?.reserve(need, Origin::BeforeVerification)? {
+                    Decision::Ready(h) => h,
+                    Decision::Waiting(reason) => return Err(Error::Waiting(reason)),
+                },
+            );
+        }
+        let mut state: Self = serde_json::from_reader(BufReader::new(file.take(bytes)))
+            .map_err(|_| Error::Recovery)?;
+        state.memory = memory;
+        if state.format != 1 || state.library != library {
+            return Err(Error::Context);
+        }
+        let mut claims = std::collections::HashSet::new();
+        if state
+            .records
+            .windows(2)
+            .any(|pair| pair[0].source_id >= pair[1].source_id)
+            || state.records.iter().any(|r| {
+                r.stat.backend.library_id != library
+                    || !valid_id(&r.source_id)
+                    || !matches!(
+                        r.availability,
+                        Availability::Available | WITHDRAWN | DELETED
+                    )
+                    || (r.digest.is_some() != (r.verification == Verification::Verified))
+                    || (r.availability == Availability::Available
+                        && r.names().any(|path| {
+                            !claims.insert((r.stat.backend.mount_id.as_deref(), path.as_str()))
+                        }))
+                    || r.stat.file_id.as_ref().is_some_and(|f| {
+                        f.backend != r.stat.backend
+                            || f.volume_id.is_some()
+                            || (f.birth_ns.is_none() && f.generation.is_none())
+                    })
+                    || r.names()
+                        .zip(r.links.iter())
+                        .any(|(a, b)| a.as_str() >= b.as_str())
+            })
+        {
+            return Err(Error::Recovery);
+        }
+        Ok(state)
+    }
+
+    /// Write the next state under the lane lock. Never expose a short initial file.
+    fn commit(&mut self, dir: &File, check: impl Fn() -> Result<(), Error>) -> Result<(), Error> {
+        self.generation = self.generation.checked_add(1).ok_or(Error::Budget)?;
+        check()?;
+        let file = native::create_file(dir, SCRATCH)?;
+        let mut output = BufWriter::new(file);
+        serde_json::to_writer(&mut output, self).map_err(|_| Error::Io)?;
+        output
+            .flush()
+            .and_then(|_| output.get_ref().sync_all())
+            .map_err(|_| Error::Io)?;
+        check()?;
+        rustix::fs::renameat(dir, SCRATCH, dir, STATE).map_err(|_| Error::Io)?;
+        dir.sync_all().map_err(|_| Error::Indeterminate)
+    }
+}
+
+/// Admit a canonical existing UUID or a registered Source name, never a path component supplied by a page.
+fn valid_id(value: &str) -> bool {
+    let id = value.strip_prefix("ks_").unwrap_or(value);
+    uuid::Uuid::parse_str(id).is_ok_and(|u| {
+        u.hyphenated().to_string() == id && (id == value || u.get_version_num() == 7)
+    })
+}
+
+/// Initialize once before opening a writer stream. Only the lane owner can reclaim scratch.
+pub(super) fn initialize(dir: &File, library: &str) -> Result<(), Error> {
+    let current = open_state(dir)?;
+    if native::regular(dir, SCRATCH)?.is_some() {
+        rustix::fs::unlinkat(dir, SCRATCH, rustix::fs::AtFlags::empty()).map_err(|_| Error::Io)?;
+    }
+    if current.is_none() {
+        State::load(None, library, 0, 0)?.commit(dir, || Ok(()))?;
+    }
+    Ok(())
+}
+
+/// Explicit reconciliation controls, independent of scheduling or event continuity.
+pub struct ReconcileOptions {
+    /// Request verification of every admitted body, even when the stat is unchanged.
+    pub verify_bytes: bool,
+    /// Report the caller's scheduling intent, never persist it.
+    pub schedule: Schedule,
+}
+/// Current scheduling intent, not a background scheduler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Schedule {
+    /// Local startup or periodic catch-up.
+    StartupPeriodic,
+    /// Mounted storage with nightly or manual catch-up.
+    NightlyManual,
+    /// Explicitly requested work only.
+    Manual,
+}
+/// Bounded work and the library state at its completion.
+pub struct Reconciled {
+    /// Number of listed source names.
+    pub observed: u64,
+    /// Bodies verified in this run.
+    pub verified: u64,
+    /// Bodies not checked in this run.
+    pub pending: u64,
+    /// Failed body checks.
+    pub failed: u64,
+    /// Checks unsupported by the backend.
+    pub unsupported: u64,
+    /// Entries pruned by the corpus filter.
+    pub excluded: u64,
+    /// Only a complete listing can commit a new state.
+    pub complete: bool,
+    /// Selected state version, unchanged on a partial or identical listing.
+    pub generation: u64,
+    /// Scheduling intent supplied by the caller.
+    pub schedule: Schedule,
+}
+
+/// Preserve watch refusal classifications without treating missing coverage as success.
 fn watch_error(e: knowledge_local::WatchError) -> Error {
     use knowledge_local::WatchError;
     match e {
@@ -29,75 +392,201 @@ fn watch_error(e: knowledge_local::WatchError) -> Error {
         WatchError::Backend(e) => Error::Backend(e),
         WatchError::Unsupported => Error::Unsupported,
         WatchError::QuiescenceUnknown => Error::Indeterminate,
-        WatchError::Native | WatchError::Exhausted | WatchError::LeaseExpired => {
-            Error::Backend(BackendError::Unavailable(Unavailable::Changed))
-        }
+        _ => Error::Backend(BackendError::Unavailable(Unavailable::Changed)),
     }
 }
-/// Explicit current reconciliation controls; no timer/daemon or manifest-derived read grant.
-pub struct ReconcileOptions {
-    /// Hash admitted sources now; false performs metadata only and schedules later body work.
-    pub verify_bytes: bool,
-    /// Native caller's actual schedule classification, shown separately from scan completion.
-    pub schedule: Schedule,
-}
-/// Native scheduling intent/status; NAS is never silently advertised as reliable local events.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Schedule {
-    /// Ordinary local startup/periodic catch-up.
-    StartupPeriodic,
-    /// OS-mounted NAS nightly/manual reconciliation, not invented event continuity.
-    NightlyManual,
-    /// Explicit owner-requested reconciliation only.
-    Manual,
-}
-/// Current bounded work result; previous complete generations/pins remain independently retained.
-pub struct Reconciled {
-    /// Actual metadata objects observed by the native stream.
-    pub observed: u64,
-    /// Sources whose complete bytes were actually verified now.
-    pub verified: u64,
-    /// Sources withheld from current byte claims because verification failed/was not requested.
-    pub pending: u64,
-    /// Actual failed body checks, independently visible from metadata matches.
-    pub failed: u64,
-    /// Actual unsupported body checks, not empty successful extraction.
-    pub unsupported: u64,
-    /// Corpus-filtered entry roots pruned before lookup or descent.
-    pub excluded: u64,
-    /// Only complete relevant successful enumeration can establish absence.
-    pub complete: bool,
-    /// Explicit native schedule, not an executing hidden scheduler.
-    pub schedule: Schedule,
-}
+
 impl<P: WritePolicy> Store<P> {
-    /// Reconcile the exact watched mount, then persist its pre-scan native ID only after durability.
-    /// Gaps, concurrent hints, partial scans and current root/scope drift never advance a cursor.
-    /// Restart deliberately uses a fresh stream plus full bounded catch-up, not assumed replay continuity.
-    /// The host still owns debounce scheduling and the lifetime of its prepaid input/result holding.
-    ///
-    /// Compiled consumer shape only; actual native durability requires the native integration test.
-    /// ```no_run
-    /// use knowledge_local::{HintWatch, LocalReadPolicy};
-    /// use knowledge_storage::{Error, Preflight, ReconcileOptions, Reconciled, Schedule, Store, WritePolicy};
-    /// fn catch_up<P: WritePolicy, R: LocalReadPolicy>(
-    ///     store: &Store<P>, watch: &mut HintWatch<'_, R>, preflight: &Preflight<'_>,
-    /// ) -> Result<Reconciled, Error> {
-    ///     store.reconcile_watched(watch, ReconcileOptions {
-    ///         verify_bytes: true, schedule: Schedule::StartupPeriodic,
-    ///     }, preflight)
-    /// }
-    /// ```
+    /// Recheck the physical selection and the full live read scope around every view.
+    fn scope_of<R: LocalReadPolicy>(
+        &self,
+        mount: &LocalMount<R>,
+        p: &Preflight<'_>,
+    ) -> Result<String, Error> {
+        native::bound(&self.path, &self.root)?;
+        if mount.context().library_id != self.library
+            || (mount.context().mount_id.is_none()
+                && mount.root_identity().map_err(Error::Backend)? != held_id(&self.root)?)
+        {
+            return Err(Error::Context);
+        }
+        mount
+            .read_scope(p.budget, p.holding)
+            .map_err(Error::Backend)
+    }
+
+    /// Read one selected state under actual read admission, without creating a lane or granting access to bytes.
+    pub fn snapshot<R: LocalReadPolicy>(
+        &self,
+        mount: &LocalMount<R>,
+        p: &Preflight<'_>,
+    ) -> Result<TrackingSnapshot, Error> {
+        self.snapshot_funded(mount, p, None)
+    }
+
+    /// Use the unused part of a context holding after its other metadata costs.
+    /// The caller retains that holding until the last view consumer is gone.
+    pub fn snapshot_funded<R: LocalReadPolicy>(
+        &self,
+        mount: &LocalMount<R>,
+        p: &Preflight<'_>,
+        context: Option<(&Holding, u64)>,
+    ) -> Result<TrackingSnapshot, Error> {
+        let bounds = Bounds::new(p)?;
+        let prepaid = match context {
+            Some((credit, used)) => credit
+                .remaining()?
+                .memory_bytes
+                .checked_sub(used)
+                .ok_or(Error::Budget)?,
+            None => 0,
+        };
+        let scope = self.scope_of(mount, p)?;
+        let file = existing(&self.root)?;
+        let state = State::load(file.as_ref(), &self.library, bounds.bytes, prepaid)?;
+        let mut records = Vec::new();
+        let backend = mount.context();
+        for item in state.records {
+            bounds.check()?;
+            if item.stat.backend == backend
+                && let Some(record) = item.visible(mount)?
+            {
+                records.push(record);
+            }
+        }
+        if self.scope_of(mount, p)? != scope {
+            return Err(Error::Context);
+        }
+        Ok(TrackingSnapshot {
+            generation: state.generation,
+            records,
+            file,
+            _memory: state.memory,
+        })
+    }
+
+    /// Check the descriptor retained by an admitted consumer before reading its next page.
+    pub fn check_view(&self, view: &TrackingSnapshot) -> Result<(), Error> {
+        native::bound(&self.path, &self.root)?;
+        if !view.is_current(&self.root)? {
+            return Err(Error::Backend(BackendError::Unavailable(
+                Unavailable::Changed,
+            )));
+        }
+        Ok(())
+    }
+
+    /// Return false on a newer state. A changed root or read admission is an error, not a newer view.
+    pub fn tracking_is_current<R: LocalReadPolicy>(
+        &self,
+        mount: &LocalMount<R>,
+        generation: u64,
+        p: &Preflight<'_>,
+    ) -> Result<bool, Error> {
+        Ok(self.snapshot(mount, p)?.generation == generation)
+    }
+
+    /// Reconcile one selected backend under the shared lane. Partial listings never alter the state.
+    pub fn reconcile_local<R: LocalReadPolicy>(
+        &self,
+        mount: &LocalMount<R>,
+        options: ReconcileOptions,
+        p: &Preflight<'_>,
+    ) -> Result<Reconciled, Error> {
+        let b = Bounds::new(p)?;
+        let context = self.gate()?;
+        let scope = self.scope_of(mount, p)?;
+        let lane = self.lane()?;
+        let file = open_state(&lane.journal)?.ok_or(Error::Recovery)?;
+        let mut state = State::load(Some(&file), &self.library, b.bytes, 0)?;
+        let remaining = b
+            .bytes
+            .checked_sub(file.metadata().map_err(|_| Error::Io)?.len())
+            .ok_or(Error::Budget)?;
+        let mut report = Reconciled {
+            observed: 0,
+            verified: 0,
+            pending: 0,
+            failed: 0,
+            unsupported: 0,
+            excluded: 0,
+            complete: false,
+            generation: state.generation,
+            schedule: options.schedule,
+        };
+        let check = || {
+            b.check()?;
+            self.live(&context)?;
+            if self.scope_of(mount, p)? != scope {
+                return Err(Error::Context);
+            }
+            Ok(())
+        };
+        let mut groups: BTreeMap<(u64, u64), Vec<StatSnapshot>> = BTreeMap::new();
+        let mut space = b.memory / 2;
+        let budget = Budget {
+            max_bytes: remaining,
+            max_memory_bytes: b.memory / 4,
+            ..p.budget
+        };
+        let (listing, excluded) = mount
+            .visit_corpus(budget, p.holding, |entry, key| {
+                if entry.kind == EntryKind::File && entry.path.as_str() != "omni-knowledge.json" {
+                    let stat = entry.stat.snapshot.ok_or(BackendError::Io)?;
+                    space = space
+                        .checked_sub(2048 + 8 * entry.path.as_str().len() as u64)
+                        .ok_or(BackendError::BudgetExhausted)?;
+                    groups.entry(key).or_default().push(stat);
+                    report.observed += 1;
+                }
+                Ok(())
+            })
+            .map_err(Error::Backend)?;
+        report.excluded = excluded;
+        check()?;
+        let Enumeration::Complete { progress, .. } = listing else {
+            return Ok(report);
+        };
+        report.complete = true;
+        // The state, directory entries and body reads share the same input ceiling and deadline.
+        let body = Bounds {
+            bytes: remaining
+                .checked_sub(progress.bytes_read)
+                .ok_or(Error::Budget)?,
+            ..b
+        };
+        let mut files = groups.into_values().collect::<Vec<_>>();
+        for names in &mut files {
+            names.sort_unstable_by(|a, b| a.path.as_str().cmp(b.path.as_str()));
+        }
+        let mut next = reconcile(
+            &state.records,
+            &files,
+            mount,
+            p,
+            options.verify_bytes,
+            &mut report,
+            &body,
+        )?;
+        next.sort_unstable_by(|a, b| a.source_id.cmp(&b.source_id));
+        check()?;
+        if state.records != next {
+            state.records = next;
+            state.commit(&lane.journal, check)?;
+            report.generation = state.generation;
+        }
+        Ok(report)
+    }
+
+    /// Acknowledge hints only after a complete catch-up with no concurrent event.
     pub fn reconcile_watched<R: LocalReadPolicy>(
         &self,
         watch: &mut knowledge_local::HintWatch<'_, R>,
         options: ReconcileOptions,
-        preflight: &Preflight<'_>,
+        p: &Preflight<'_>,
     ) -> Result<Reconciled, Error> {
-        let b = Bounds::new(preflight)?;
         let before = watch.poll().map_err(watch_error)?;
-        let mount = watch.mount();
-        let result = self.reconcile_local(mount, options, preflight)?;
+        let result = self.reconcile_local(watch.mount(), options, p)?;
         let after = watch.poll().map_err(watch_error)?;
         if result.complete && before.epoch == after.epoch && after.coverage_complete {
             watch
@@ -106,4 +595,230 @@ impl<P: WritePolicy> Store<P> {
         }
         Ok(result)
     }
+
+    /// Serialize an authorized external create or deliberate removal with reconciliation.
+    /// Validate the original name again after withdrawing it and before the caller's effect.
+    pub fn with_tracking_effect<T, E: From<Error>>(
+        &self,
+        path: &str,
+        removal: bool,
+        effect: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        let c = self.gate()?;
+        self.selected(path, &c)?;
+        let lane = self.lane()?;
+        self.tracked_effect(&lane, path, removal, || self.live(&c), effect)
+    }
+
+    /// Withdraw one live claim before an effect, while retaining all other names and the old descriptor.
+    pub(super) fn tracked_effect<T, E: From<Error>>(
+        &self,
+        lane: &Lane,
+        path: &str,
+        removal: bool,
+        check: impl Fn() -> Result<(), Error>,
+        effect: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        let current = || {
+            let (parent, name) = native::parent(&self.root, path, false)?;
+            native::regular(&parent, &name)
+        };
+        let held = current()?;
+        if held.is_some() != removal {
+            return Err(Error::Conflict.into());
+        }
+        let file = open_state(&lane.journal)?.ok_or(Error::Recovery)?;
+        let mut state = State::load(Some(&file), &self.library, u64::MAX, 0)?;
+        let matched = state.records.iter().position(|r| {
+            r.stat.backend.mount_id.is_none()
+                && r.availability == Availability::Available
+                && r.names().any(|p| p.as_str() == path)
+        });
+        let old = if let Some(i) = matched {
+            let old = state.records[i].clone();
+            state.records[i].withdraw(path);
+            state.commit(&lane.journal, &check)?;
+            Some((i, old))
+        } else {
+            None
+        };
+        let unchanged = || -> Result<bool, Error> {
+            Ok(current()?.as_ref().map(held_id).transpose()?
+                == held.as_ref().map(held_id).transpose()?)
+        };
+        check()?;
+        if !unchanged()? {
+            return Err(Error::Conflict.into());
+        }
+        let result = effect();
+        if result.is_err()
+            && removal
+            && let Some((i, record)) = old
+            && unchanged()?
+        {
+            state.records[i] = record;
+            state.commit(&lane.journal, check)?;
+        }
+        result
+    }
+}
+
+/// Assign names to IDs in evidence order, never by digest. Retain every displaced ID.
+fn reconcile<R: LocalReadPolicy>(
+    old: &[Record],
+    files: &[Vec<StatSnapshot>],
+    mount: &LocalMount<R>,
+    p: &Preflight<'_>,
+    verify: bool,
+    report: &mut Reconciled,
+    b: &Bounds,
+) -> Result<Vec<Record>, Error> {
+    let backend = mount.context();
+    let names: HashMap<_, _> = files
+        .iter()
+        .enumerate()
+        .flat_map(|(i, group)| group.iter().map(move |s| (s.path.as_str(), (i, s))))
+        .collect();
+    let mut ids = vec![None; files.len()];
+    let mut claimed = vec![false; old.len()];
+    let relevant = |r: &Record| r.stat.backend == backend && r.availability != DELETED;
+    // R1: reserve qualified identities across the entire listing before considering paths.
+    let mut evidence = HashMap::new();
+    for (i, g) in files.iter().enumerate() {
+        if let Some(f) = &g[0].file_id
+            && evidence
+                .insert((&f.file_id, f.birth_ns, &f.generation), i)
+                .is_some()
+        {
+            return Err(Error::Conflict);
+        }
+    }
+    for (j, r) in old.iter().enumerate().filter(|(_, r)| relevant(r)) {
+        if let Some(f) = &r.stat.file_id
+            && let Some(&i) = evidence.get(&(&f.file_id, f.birth_ns, &f.generation))
+        {
+            if ids[i].replace(j).is_some() {
+                return Err(Error::Recovery);
+            }
+            claimed[j] = true;
+        }
+    }
+    // R2: old records and their names are both sorted, making splits and merges deterministic.
+    for (j, r) in old.iter().enumerate() {
+        if claimed[j] || !relevant(r) || r.availability != Availability::Available {
+            continue;
+        }
+        if let Some(i) = r
+            .names()
+            .filter_map(|p| names.get(p.as_str()))
+            .map(|(i, _)| *i)
+            .find(|&i| ids[i].is_none())
+        {
+            ids[i] = Some(j);
+            claimed[j] = true;
+        }
+    }
+    let mut next = Vec::with_capacity(old.len().max(files.len()));
+    let mut bytes = b.bytes;
+    for (i, group) in files.iter().enumerate() {
+        b.check()?;
+        let prior = ids[i].map(|j| &old[j]);
+        let stat = &group[0];
+        let source_id = prior
+            .map(|r| r.source_id.clone())
+            .unwrap_or_else(|| format!("ks_{}", uuid::Uuid::now_v7()));
+        let mut digest = prior
+            .filter(|r| r.stat == *stat)
+            .and_then(|r| r.digest.clone());
+        let mut verification = if digest.is_some() {
+            Verification::Verified
+        } else {
+            Verification::Pending
+        };
+        if !verify || stat.size_bytes > bytes {
+            report.pending += 1;
+            if verify && digest.is_none() {
+                verification = Verification::Budget;
+            }
+        } else {
+            bytes -= stat.size_bytes;
+            match mount.verify(&stat.path, p.budget, p.holding) {
+                Ok(v) if v.snapshot == *stat => {
+                    digest = Some(v.digest);
+                    verification = Verification::Verified;
+                    report.verified += 1;
+                }
+                Ok(_) => return Err(Error::Conflict),
+                Err(e) => {
+                    report.failed += 1;
+                    report.unsupported +=
+                        u64::from(e == BackendError::Unavailable(Unavailable::Unsupported));
+                    verification = Verification::Failed(e);
+                    digest = None;
+                }
+            }
+        }
+        let mut paths = group.iter().map(|s| s.path.clone()).collect::<Vec<_>>();
+        if let Some(r) = prior
+            && r.availability == Availability::Available
+        {
+            for p in r.names() {
+                if !mount.tracking_visible(p.as_str()).map_err(Error::Backend)? {
+                    paths.push(p.clone());
+                }
+            }
+        }
+        paths.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+        let mut stat = stat.clone();
+        stat.path = paths.remove(0);
+        next.push(Record {
+            source_id,
+            stat,
+            links: paths,
+            digest,
+            verification,
+            availability: Availability::Available,
+        });
+    }
+    // R5: missing and demonstrably occupied names both cease to belong to the displaced ID.
+    for (j, r) in old.iter().enumerate() {
+        let mut kept = (!claimed[j]).then(|| r.clone());
+        if relevant(r) {
+            let mut lost = true;
+            for path in r.names() {
+                b.check()?;
+                if names
+                    .get(path.as_str())
+                    .is_some_and(|(i, _)| ids[*i] == Some(j))
+                {
+                    continue;
+                }
+                if !mount
+                    .tracking_visible(path.as_str())
+                    .map_err(Error::Backend)?
+                {
+                    lost = false;
+                    continue;
+                }
+                let current = mount.stat(path, p.budget).map_err(Error::Backend)?;
+                match names.get(path.as_str()) {
+                    Some((_, winner)) if current.snapshot.as_ref() == Some(*winner) => (),
+                    None if current.availability == DELETED => (),
+                    _ => return Err(Error::Conflict),
+                }
+                if let Some(record) = &mut kept {
+                    record.withdraw(path.as_str());
+                }
+            }
+            if lost && let Some(record) = &mut kept {
+                record.stat.path = r.stat.path.clone();
+                record.links.clone_from(&r.links);
+                record.availability = DELETED;
+            }
+        }
+        if let Some(kept) = kept {
+            next.push(kept);
+        }
+    }
+    Ok(next)
 }

@@ -54,7 +54,7 @@ const MIB: u64 = 1024 * 1024;
 /// Automatic refresh bounds the local source count and original bytes hashed.
 const LEGACY_MAX_FILES: u64 = 1_000;
 const LEGACY_MAX_BYTES: u64 = QUERY_MAX_BYTES;
-/// Allow a cold refresh to verify and journal the local inventory on a busy volume.
+/// Allow a cold refresh to verify and reconcile the local inventory on a busy volume.
 /// Foreground queries over a current tuple have their own deadline.
 const LEGACY_MAX_MILLIS: u64 = 600_000;
 /// Local refresh already bounds the source count. A foreground query also counts generated
@@ -937,7 +937,9 @@ fn run_refresh(
         return Ok(None);
     }
     let max_millis = remaining_refresh_millis(deadline, Instant::now())?;
-    let mut scratch = holding(reservation(4 * MIB, 16 * MIB))?;
+    // Reconciliation groups all admitted names before it resolves moves and hard links.
+    let listing_memory = if explicit { 64 * MIB } else { 8 * MIB };
+    let mut scratch = holding(reservation(listing_memory, 16 * MIB))?;
     let context = match holding(reservation(2 * MIB, 0)) {
         Ok(value) => value,
         Err(error) => {
@@ -956,13 +958,12 @@ fn run_refresh(
                 max_files,
                 max_bytes,
                 max_millis,
-                max_memory_bytes: 4 * MIB,
+                max_memory_bytes: listing_memory,
             },
         },
     );
     scratch.finish()?;
-    let (inventory, report) = inventory?;
-    drop(report);
+    let (inventory, _) = inventory?;
     let job = service.prepare_corpus_refresh(
         owner,
         permit,
