@@ -617,7 +617,6 @@ impl<P: WritePolicy> Store<P> {
                     space = space
                         .checked_sub(2048 + 8 * entry.path.as_str().len() as u64)
                         .ok_or(BackendError::BudgetExhausted)?;
-                    groups.entry(key).or_default().push(stat);
                     report.observed += 1;
                 }
                 Ok(())
@@ -905,20 +904,8 @@ fn reconcile<R: LocalReadPolicy>(
         if claimed[j] || r.availability != Availability::Available {
             continue;
         }
-        // R2: one surviving file can be an ordinary save. At a split, or with a reserved
-        // hidden name, only a unique unchanged same-name candidate without R1 evidence fits.
         candidates.sort_unstable();
         candidates.dedup();
-        if candidates.len() > 1 || !hidden[j].is_empty() {
-            candidates.retain(|&i| {
-                let stat = &files[i][0];
-                r.stat.file_id.is_none()
-                    && stat.size_bytes == r.stat.size_bytes
-                    && stat.modified_ns.is_some()
-                    && stat.modified_ns == r.stat.modified_ns
-                    && (hidden[j].is_empty() || stat.changed_ns == r.stat.changed_ns)
-            });
-        }
         if let [i] = candidates.as_slice()
             && ids[*i].is_none()
         {

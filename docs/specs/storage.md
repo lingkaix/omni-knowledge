@@ -225,10 +225,8 @@ Parent operations exclude child-owned paths; recursive search returns distinct l
 Captured work binds the opened root and library identity; root replacement/removal must not redirect work to an ancestor.
 
 Content digest identifies a byte version; source ID identifies an asset; file ID is move/rename evidence.
-Group hard-link names within the listing. Across listings, first match the same backend and inode with known matching birth time or generation. Device numbers are not file evidence.
 Then match unclaimed live records by a surviving path. In a merge prefer the smallest eligible ID.
 An unobserved recorded link reserves its ID against a different visible file. Keep a linked file at its own unchanged name; never infer a move from size, time or an unqualified inode.
-If several different files compete at an entry's names without qualified file evidence, keep the ID only for the unique file whose size and modification time still match at its own name. If there is no unique survivor, none inherits the ID.
 An ordinary same-path save retains its ID unless the prior loss was observed or either file is identified elsewhere. Deletion and recreation between observations can be indistinguishable from a save.
 An editor that moves the original to a backup leaves the ID with the backup when file evidence identifies it there.
 Across mounts, preserve source identity only for an explicit transfer or confirmed association.
