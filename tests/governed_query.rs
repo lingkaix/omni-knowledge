@@ -562,6 +562,70 @@ fn draft_observation_holds_current_subject() {
     expect(&f.cli(term, &["--include-inactive"]), &[], &[]);
 }
 
+/// Reconcile an ordinary change, import a separate source and publish a page citing its real ID.
+fn publish_after_change(initial: &str, change: impl FnOnce(&std::path::Path)) {
+    let f = Fixture::new();
+    let original = f.home.join(initial);
+    fs::create_dir_all(original.parent().unwrap()).unwrap();
+    fs::write(&original, "existing").unwrap();
+    let scan = || {
+        let output = f
+            .command("history")
+            .args(["index", "--json"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "index: {output:?}");
+    };
+    scan();
+    change(&original);
+    scan();
+    let incoming = f.dir.path().join("arrival.txt");
+    fs::write(&incoming, "separate original").unwrap();
+    let added = f
+        .command("history")
+        .arg("add")
+        .arg(&incoming)
+        .output()
+        .unwrap();
+    assert!(added.status.success(), "add: {added:?}");
+    let (pointer, _) = canonical::pointer(&f.home);
+    let id = pointer.file_stem().unwrap().to_str().unwrap();
+    let digest = sha(&fs::read(&incoming).unwrap());
+    let citation = format!("source:{id}@sha256:{digest}");
+    let page = f.page("arrivalword", json!({"source_refs":[citation]}));
+    f.publish(&[(SCHEMA_PATH, SCHEMA), ("pages/arrival.md", &page)]);
+    expect(&f.cli("arrivalword", &[]), &["pages/arrival.md"], &[]);
+}
+
+/// A folder can take the name of a tracked file before the next import and publication.
+#[test]
+fn publication_after_a_file_becomes_a_folder() {
+    publish_after_change("raw/item", |path| {
+        fs::remove_file(path).unwrap();
+        fs::create_dir(path).unwrap();
+        fs::write(path.join("inside.md"), "nested").unwrap();
+    });
+}
+
+/// A covering file can take a tracked subtree's place without blocking another source.
+#[test]
+fn publication_after_a_folder_becomes_a_file() {
+    publish_after_change("raw/item/inside.md", |path| {
+        let folder = path.parent().unwrap();
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(folder).unwrap();
+        fs::write(folder, "covering file").unwrap();
+    });
+}
+
+/// A child library can take over a tracked subtree without blocking the parent.
+#[test]
+fn publication_after_a_child_takes_ownership() {
+    publish_after_change("nested/inside.md", |path| {
+        omni_knowledge::KnowledgeBase::init(path.parent().unwrap(), "Child").unwrap();
+    });
+}
+
 /// Only conforming page targets and admitted registered originals satisfy evidence references.
 #[test]
 fn source_refs_require_conformance_exact_pins_and_raw_access() {

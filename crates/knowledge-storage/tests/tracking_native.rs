@@ -514,9 +514,8 @@ fn renamed_source_and_its_hard_link_share_one_identity() {
     }
 }
 
-/// Exclusions hide a source without turning it into a deletion or exposing a hidden link.
-#[test]
-fn excluded_names_remain_private_and_keep_their_identity() {
+/// Reconcile with one excluded subtree and return only what this caller may read.
+fn restricted_scan(f: &Fixture) -> TrackingSnapshot {
     /// Hide one directory of the selected home during both listing and reading.
     struct Restricted;
     impl LocalReadPolicy for Restricted {
@@ -531,16 +530,6 @@ fn excluded_names_remain_private_and_keep_their_identity() {
         }
     }
 
-    let f = Fixture::new();
-    let hidden = "pages/hidden/only.md";
-    let alias = "pages/hidden/alias.md";
-    let visible = "pages/public.md";
-    fs::create_dir(f.root().join("pages/hidden")).unwrap();
-    fs::write(f.root().join(hidden), "private").unwrap();
-    fs::write(f.root().join(visible), "shared").unwrap();
-    fs::hard_link(f.root().join(visible), f.root().join(alias)).unwrap();
-    assert!(f.scan().complete);
-    let (private, shared) = (f.live_id(hidden), f.live_id(visible));
     let mount = LocalMount::open(f.root(), "tracking-fixture", None, Restricted).unwrap();
     let store = f.store();
     store
@@ -553,7 +542,25 @@ fn excluded_names_remain_private_and_keep_their_identity() {
             &f.preflight(),
         )
         .unwrap();
-    let view = store.snapshot(&mount, &f.preflight()).unwrap();
+    store.snapshot(&mount, &f.preflight()).unwrap()
+}
+
+/// Exclusions hide a source without turning it into a deletion or exposing a hidden link.
+#[test]
+fn excluded_names_remain_private_and_keep_their_identity() {
+    let f = Fixture::new();
+    let hidden = "pages/hidden/only.md";
+    let alias = "pages/hidden/alias.md";
+    let visible = "pages/public.md";
+    fs::create_dir(f.root().join("pages/hidden")).unwrap();
+    fs::write(f.root().join(hidden), "private").unwrap();
+    fs::write(f.root().join(visible), "shared").unwrap();
+    fs::hard_link(f.root().join(visible), f.root().join(alias)).unwrap();
+    assert!(f.scan().complete);
+    let (private, shared) = (f.live_id(hidden), f.live_id(visible));
+    let before = f.snapshot().generation;
+    let view = restricted_scan(&f);
+    assert_eq!(view.generation, before);
     assert_eq!(view.records.len(), 1);
     let row = &view.records[0];
     assert_eq!(row.paths, [visible]);
@@ -563,6 +570,78 @@ fn excluded_names_remain_private_and_keep_their_identity() {
     assert_eq!(f.live_id(alias), shared);
     assert!(f.scan().complete);
     assert_eq!(f.live_id(hidden), private);
+
+    // The hidden sibling reserves the original ID when a save splits the two names.
+    let save = tempfile::NamedTempFile::new_in(f.root()).unwrap();
+    fs::write(save.path(), "independent").unwrap();
+    save.persist(f.root().join(visible)).unwrap();
+    let restricted = restricted_scan(&f);
+    let [replacement] = restricted.records.as_slice() else {
+        panic!("only the visible file belongs in the restricted view");
+    };
+    assert_eq!(replacement.paths, [visible]);
+    assert_eq!(replacement.availability, Availability::Available);
+    assert_ne!(replacement.source_id, shared);
+    assert!(f.scan().complete);
+    assert_eq!(f.live_id(alias), shared);
+    assert_eq!(f.live_id(visible), replacement.source_id);
+}
+
+/// An observed vacancy bars path inheritance even while the moved original is outside this view.
+#[test]
+fn a_restricted_move_preserves_only_the_original_file_identity() {
+    let f = Fixture::new();
+    let visible = "pages/public.md";
+    let moved = "pages/hidden/moved.md";
+    fs::create_dir(f.root().join("pages/hidden")).unwrap();
+    fs::write(f.root().join(visible), "same bytes").unwrap();
+    assert!(f.scan().complete);
+    let original = f.live_id(visible);
+    let qualified = f.snapshot().records[0].stat.file_id.is_some();
+    fs::rename(f.root().join(visible), f.root().join(moved)).unwrap();
+    drop(restricted_scan(&f));
+    let reopened = f.snapshot();
+    let previous = reopened
+        .records
+        .iter()
+        .find(|row| row.source_id == original)
+        .unwrap();
+    assert_eq!(
+        previous.availability,
+        Availability::Unavailable(Unavailable::Unknown)
+    );
+
+    fs::write(f.root().join(visible), "same bytes").unwrap();
+    drop(restricted_scan(&f));
+    let replacement = f.live_id(visible);
+    assert_ne!(replacement, original);
+    assert!(f.scan().complete);
+    assert_eq!(f.live_id(visible), replacement);
+    if qualified {
+        assert_eq!(f.live_id(moved), original);
+    } else {
+        assert_ne!(f.live_id(moved), original);
+        f.assert_deleted(&original);
+    }
+}
+
+/// The parent cannot serve a newly child-owned name or write a deletion for it.
+#[test]
+fn a_child_boundary_hides_the_parent_entry_without_a_write() {
+    let f = Fixture::new();
+    let child = f.root().join("pages/nested");
+    fs::create_dir(&child).unwrap();
+    fs::write(child.join("note.md"), "child text").unwrap();
+    assert!(f.scan().complete);
+    let id = f.live_id("pages/nested/note.md");
+    let generation = f.snapshot().generation;
+    Fixture::initialize(&child, &f.preflight());
+    let hidden = || assert!(f.snapshot().records.iter().all(|r| r.source_id != id));
+    hidden();
+    let report = f.scan();
+    assert!(report.complete);
+    assert_eq!(report.generation, generation);
+    hidden();
 }
 
 /// Neither an incomplete replacement scan nor a lost home can publish a deletion.
@@ -908,23 +987,31 @@ fn unchanged_listings_from_different_callers_write_nothing() {
     let f = Fixture::new();
     let path = "pages/a.md";
     fs::write(f.root().join(path), "same").unwrap();
+    // An unverified body stays unknown across call budgets until a reader can pay for it.
+    let large = f.root().join("pages/large.txt");
+    File::create(&large)
+        .unwrap()
+        .set_len(f.preflight().budget.max_bytes + 1)
+        .unwrap();
     let first = f.scan();
     assert!(first.complete);
     let id = f.live_id(path);
     let before = readonly::tree(f.root());
     let other = Store::open(f.root(), "tracking-fixture", "writer-next", Owner).unwrap();
-    let second = other
-        .reconcile_local(
-            &f.mount(),
-            ReconcileOptions {
-                verify_bytes: true,
-                schedule: Schedule::Manual,
-            },
-            &f.preflight(),
-        )
-        .unwrap();
-    assert!(second.complete);
-    assert_eq!(second.generation, first.generation);
+    for verify_bytes in [true, false, true] {
+        let second = other
+            .reconcile_local(
+                &f.mount(),
+                ReconcileOptions {
+                    verify_bytes,
+                    schedule: Schedule::Manual,
+                },
+                &f.preflight(),
+            )
+            .unwrap();
+        assert!(second.complete);
+        assert_eq!(second.generation, first.generation);
+    }
     assert_eq!(
         other
             .snapshot(&f.mount(), &f.preflight())

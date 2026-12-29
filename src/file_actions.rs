@@ -1091,11 +1091,14 @@ mod tests {
             .env("OMNI_CACHE_DIR", directory.path().join("cache"))
             .env("XDG_CACHE_HOME", directory.path().join("xdg"));
 
-        // At adapter entry the name has been withdrawn but the original is still in place.
+        // An ordinary editor save changes the file evidence before any intervening scan.
+        let source = kb.root.join(&relative);
+        fs::write(&external, "actiontoken saved")?;
+        fs::rename(&external, &source)?;
+        // At adapter entry the name has been withdrawn but the saved original is still in place.
         child.env("OMNI_TRASH_TEST_BEFORE_MOVE", "1");
         assert_eq!(child.status()?.code(), Some(READY));
-        let source = kb.root.join(&relative);
-        assert_eq!(fs::read_to_string(&source)?, "actiontoken original");
+        assert_eq!(fs::read_to_string(&source)?, "actiontoken saved");
         let recovered = selected_original(&kb.root)?;
         if cfg!(target_os = "macos") || source.metadata()?.created().is_ok() {
             assert_eq!(recovered.source_id, before.source_id);
@@ -1114,7 +1117,7 @@ mod tests {
         assert_ne!(replacement.source_id, recovered.source_id);
         assert_ne!(replacement.source_id, before.source_id);
         assert!(replacement.tags.is_empty());
-        assert_eq!(fs::read_to_string(outside)?, "actiontoken original");
+        assert_eq!(fs::read_to_string(outside)?, "actiontoken saved");
         Ok(())
     }
 

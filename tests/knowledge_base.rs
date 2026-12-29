@@ -1115,14 +1115,17 @@ fn init_public(home: &Path) -> PathBuf {
 
 /// Run `omni add` and return the process status without printing file bodies.
 fn add_public(home: &Path, root: &Path, source: &Path) -> std::process::ExitStatus {
-    omni(home)
+    let added = omni(home)
         .arg("--root")
         .arg(root)
         .arg("add")
         .arg(source)
         .output()
-        .unwrap()
-        .status
+        .unwrap();
+    if !added.status.success() {
+        eprintln!("add: {}", String::from_utf8_lossy(&added.stderr));
+    }
+    added.status
 }
 
 /// Stream a SHA-256 without retaining the body.
@@ -1196,6 +1199,60 @@ fn public_add_completes_in_a_populated_library() {
     assert_eq!(fs::read(raw.join("arrival.txt")).unwrap(), b"incoming");
     let (_, annotation) = canonical::pointer(&root);
     assert_eq!(annotation["tags"][0], "Incoming");
+}
+
+/// Record a real original and prepare an unrelated external source for the next add.
+fn prepare_unrelated_add(home: &Path, old: &Path) -> (PathBuf, PathBuf) {
+    let root = init_public(home);
+    let tracked = root.join(old);
+    fs::create_dir_all(tracked.parent().unwrap()).unwrap();
+    fs::write(&tracked, "original").unwrap();
+    let scan = omni(home)
+        .arg("--root")
+        .arg(&root)
+        .arg("index")
+        .output()
+        .unwrap();
+    assert!(scan.status.success(), "{scan:?}");
+    let incoming = home.join("arrival.txt");
+    fs::write(&incoming, "independent").unwrap();
+    (root, incoming)
+}
+
+/// A previously tracked name can become inaccessible without blocking an independent add.
+#[test]
+fn public_add_continues_past_an_unreadable_folder() {
+    let home = tempfile::tempdir().unwrap();
+    let (root, incoming) = prepare_unrelated_add(home.path(), Path::new("raw/folder/inside.txt"));
+    let folder = root.join("raw/folder");
+    let permissions = folder.metadata().unwrap().permissions();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o000)).unwrap();
+    let denied = fs::read_dir(&folder).is_err();
+    let added = add_public(home.path(), &root, &incoming);
+    fs::set_permissions(&folder, permissions).unwrap();
+    assert!(denied, "fixture directory remained readable");
+    assert!(added.success());
+    assert_eq!(
+        fs::read(root.join("raw/arrival.txt")).unwrap(),
+        b"independent"
+    );
+    assert_eq!(pointer_paths(&root).len(), 1);
+}
+
+/// A symbolic link at a former source name is left untouched by an unrelated add.
+#[test]
+fn public_add_continues_past_a_symbolic_link() {
+    let home = tempfile::tempdir().unwrap();
+    let relative = Path::new("raw/old.txt");
+    let (root, incoming) = prepare_unrelated_add(home.path(), relative);
+    let old = root.join(relative);
+    let outside = home.path().join("outside.txt");
+    fs::rename(&old, &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, &old).unwrap();
+    assert!(add_public(home.path(), &root, &incoming).success());
+    assert_eq!(fs::read_link(old).unwrap(), outside);
+    assert_eq!(fs::read(outside).unwrap(), b"original");
+    assert_eq!(pointer_paths(&root).len(), 1);
 }
 
 /// A blocked annotation directory refuses before any original is published, and retry completes.
