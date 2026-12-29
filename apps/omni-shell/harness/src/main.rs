@@ -102,10 +102,12 @@ fn main() {
     .expect("reader.css");
 
     let library = ui_bridge::open(&dir).expect("open");
-    let shown = drive(&work, &library, false);
-    assert_shown(&shown);
+    drive(&work, &library, false);
     let hidden = drive(&work, &library, true);
-    if hidden.ready.contains("bridge raw hello") || hidden.hits.contains("raw/yes.md") {
+    if !hidden.reader.contains("Disconnected")
+        || hidden.reader.contains("bridge raw hello")
+        || hidden.hits.contains("raw/yes.md")
+    {
         eprintln!("disconnected rendering still showed the replies\n{hidden:?}");
         std::process::exit(1);
     }
@@ -184,11 +186,13 @@ fn main() {
 
 #[derive(Debug)]
 struct Shown {
+    query: String,
     hits: String,
     refresh: String,
     tags: String,
     reader: String,
     buttons: Vec<String>,
+    paths: Vec<String>,
     history: String,
     fact_pairs: BTreeMap<String, String>,
     layout: String,
@@ -200,6 +204,7 @@ enum Stage {
     Open,
     Body,
     Hits,
+    Cleared,
 }
 
 fn drive(dir: &Path, library: &ui_bridge::Library, disconnect: bool) -> Shown {
@@ -279,6 +284,9 @@ fn drive(dir: &Path, library: &ui_bridge::Library, disconnect: bool) -> Shown {
         while seen < snap.posts.len() {
             let post = snap.posts[seen].clone();
             seen += 1;
+            if disconnect && post_op(&post) != "browse" {
+                continue;
+            }
             if let Some(reply) = reply_for(library, &post) {
                 writeln!(input, "{}", serde_json::json!({"deliver": reply})).expect("deliver");
                 snap = read_snap(&mut lines);
@@ -290,7 +298,8 @@ fn drive(dir: &Path, library: &ui_bridge::Library, disconnect: bool) -> Shown {
                 .posts
                 .iter()
                 .any(|post| post.contains("\"op\":\"read\""))
-            && !snap.shown.ready.contains("bridge raw hello")
+            && snap.shown.reader.contains("Disconnected")
+            && !snap.shown.reader.contains("bridge raw hello")
             && !snap.shown.hits.contains("raw/yes.md")
         {
             break;
@@ -321,14 +330,38 @@ fn drive(dir: &Path, library: &ui_bridge::Library, disconnect: bool) -> Shown {
                         .history
                         .contains("No accepted history is available for this path") =>
             {
-                writeln!(
-                    input,
-                    "{}",
-                    serde_json::json!({"key": {"selector": "#omni-tags", "text": "alpha, beta", "enter": true}})
-                )
-                .expect("tags");
+                assert!(!snap.shown.reader.contains("GOVERNED-BODY-B"));
+                assert!(!snap.shown.reader.contains("published"));
+                assert!(
+                    snap.shown
+                        .reader
+                        .contains("Source text. No publication review.")
+                );
+                assert!(snap.shown.reader.contains("ungoverned_source"));
+                assert!(
+                    !snap
+                        .shown
+                        .buttons
+                        .iter()
+                        .any(|button| matches!(button.as_str(), "Edit" | "Import file"))
+                );
+                writeln!(input, "{}", serde_json::json!({"search": {"text":"positive needle", "sources":true, "tags":"alpha, beta"}})).expect("search sources");
                 snap = read_snap(&mut lines);
                 stage = Stage::Hits;
+            }
+            Stage::Hits if form_hits(&snap.shown) => {
+                assert_shown(&snap.shown);
+                writeln!(input, "{}", serde_json::json!({"click":"Clear search"}))
+                    .expect("clear search");
+                snap = read_snap(&mut lines);
+                stage = Stage::Cleared;
+            }
+            Stage::Cleared
+                if snap.shown.hits.is_empty()
+                    && snap.shown.query.is_empty()
+                    && snap.shown.tags.is_empty() =>
+            {
+                break;
             }
             _ => {
                 std::thread::sleep(Duration::from_millis(50));
@@ -345,11 +378,8 @@ fn drive(dir: &Path, library: &ui_bridge::Library, disconnect: bool) -> Shown {
 }
 
 fn assert_shown(shown: &Shown) {
-    if !shown.ready.contains("bridge raw hello")
-        || !shown.ready.contains("ungoverned_source")
-        || shown.ready.contains("GOVERNED-BODY-B")
-        || shown.ready.contains("published")
-        || !shown.reader.contains("Search pages")
+    if !shown.reader.contains("Search pages")
+        || shown.buttons.iter().any(|button| button == "Edit")
         || !form_hits(shown)
         || shown.reader.contains("GOVERNED-SNIPPET-B")
         || shown.reader.contains("GOVERNED-BODY-B")
@@ -374,11 +404,13 @@ fn read_snap(lines: &mut impl Iterator<Item = std::io::Result<String>>) -> Snap 
     Snap {
         posts: posts_of(&line),
         shown: Shown {
+            query: text_at(&value, "/nodes/query"),
             hits: text_at(&value, "/nodes/hits"),
             refresh: text_at(&value, "/nodes/refresh"),
             tags: text_at(&value, "/nodes/tags"),
             reader: text_at(&value, "/nodes/reader"),
             buttons: string_list_at(&value, "/nodes/buttons"),
+            paths: string_list_at(&value, "/nodes/paths"),
             history: text_at(&value, "/nodes/history"),
             fact_pairs: fact_pairs_at(&value, "/nodes/factPairs"),
             layout: text_at(&value, "/nodes/layout"),
@@ -477,8 +509,10 @@ fn text_at(value: &serde_json::Value, pointer: &str) -> String {
         .to_owned()
 }
 
+/// Answer reader traffic without granting writes from a page post.
 fn reply_for(library: &ui_bridge::Library, post: &str) -> Option<String> {
-    let reply = ui_filters::answer(library, post).or_else(|| ui_bridge::answer(library, post))?;
+    assert!(!matches!(post_op(post).as_str(), "saveText" | "import"));
+    let reply = ui_settings::answer(library, post).or_else(|| ui_bridge::answer(library, post))?;
     Some(omni_shell_page::with_request_id(post, reply))
 }
 
@@ -786,8 +820,8 @@ fn publish_accepted(home: &Path, repo: &Path, library_id: &str) {
     account.queue().retire(claim.job(), key).unwrap();
 }
 
-/// Bind the exact synthetic native file choice before its WebView import message executes.
-fn bind_file_import(library: &mut ui_bridge::Library, source: &Path) {
+/// Use the native picker fixture's bytes, never a path or bytes supplied by the page.
+fn import_choice(library: &mut ui_bridge::Library, source: &Path, request: &str) -> String {
     let bytes = fs::read(source).expect("bind source bytes");
     let name = source
         .file_name()
@@ -799,6 +833,8 @@ fn bind_file_import(library: &mut ui_bridge::Library, source: &Path) {
         .collect::<String>();
     let message = serde_json::json!({"op":"import","name":name,"bytes_hex":encoded}).to_string();
     ui_bridge::bind_import(library, &message).expect("bind import");
+    let reply = ui_bridge::answer(library, &message).expect("import result");
+    omni_shell_page::with_request_id(request, reply)
 }
 
 /// Import from the authored text-root folder, reopen `raw`, and preserve a collision.
@@ -925,13 +961,23 @@ fn show_import() {
         while seen < snap.posts.len() {
             let post = snap.posts[seen].clone();
             seen += 1;
-            if let Some(reply) = reply_for(&library, &post) {
+            let reply = if post_op(&post) == "chooseImport" {
+                let source = match phase {
+                    2 => &first_source,
+                    5 => &second_source,
+                    _ => panic!("unexpected picker request"),
+                };
+                Some(import_choice(&mut library, source, &post))
+            } else {
+                reply_for(&library, &post)
+            };
+            if let Some(reply) = reply {
                 writeln!(input, "{}", serde_json::json!({"deliver": reply})).expect("deliver");
                 snap = read_snap(&mut lines);
             }
         }
         let reader = snap.shown.reader.as_str();
-        if phase == 5 && reader.contains("Could not import that file.") {
+        if phase == 5 && reader.contains("A file with that name already exists.") {
             let imported = fs::read(dir.join("raw/alpha-import.bin")).unwrap_or_default();
             let second = fs::read(&second_source).unwrap_or_default();
             if imported != first_bytes || second != replacement_bytes {
@@ -951,21 +997,38 @@ fn show_import() {
             }
             1 if reader.contains("one.md") && reader.contains("Import file") => {
                 println!("chromium harness showed Import in the editor");
+                writeln!(input, "{}", serde_json::json!({"click":"Import file"}))
+                    .expect("choose file");
                 true
             }
-            2 if reader.contains("alpha-import.bin") && !reader.contains("one.md") => {
+            2 if snap
+                .shown
+                .paths
+                .iter()
+                .any(|path| path == "raw/alpha-import.bin")
+                && reader.contains("Imported raw/alpha-import.bin") =>
+            {
                 println!("chromium harness opened the real raw parent after import");
-                writeln!(input, "{}", serde_json::json!({"click": "Back"})).expect("back");
+                writeln!(input, "{}", serde_json::json!({"click": "raw"})).expect("collapse raw");
                 true
             }
             3 if reader.contains("pages")
                 && reader.contains("raw")
-                && !reader.contains("alpha-import.bin") =>
+                && !snap
+                    .shown
+                    .paths
+                    .iter()
+                    .any(|path| path == "raw/alpha-import.bin") =>
             {
                 writeln!(input, "{}", serde_json::json!({"click": "raw"})).expect("raw");
                 true
             }
-            4 if reader.contains("alpha-import.bin") && !reader.contains("one.md") => {
+            4 if snap
+                .shown
+                .paths
+                .iter()
+                .any(|path| path == "raw/alpha-import.bin") =>
+            {
                 let imported = fs::read(dir.join("raw/alpha-import.bin")).unwrap_or_default();
                 if imported != first_bytes {
                     eprintln!("imported bytes differ");
@@ -973,6 +1036,8 @@ fn show_import() {
                 }
                 println!("chromium harness preserved the imported bytes");
                 println!("chromium harness reopened the real raw parent");
+                writeln!(input, "{}", serde_json::json!({"click":"Import file"}))
+                    .expect("choose collision");
                 true
             }
             _ => false,
@@ -1121,6 +1186,11 @@ fn render_click_controlled(
             && body_marker.is_none_or(|marker| snap.shown.reader.contains(marker))
             && snap.shown.history.contains(history_marker)
         {
+            if width == 600 {
+                writeln!(input, "{}", serde_json::json!({"inspectFacts": true})).expect("open and close Facts");
+                snap = read_snap(&mut lines);
+                assert_eq!(snap.shown.layout, "600:overlay");
+            }
             break;
         } else {
             std::thread::sleep(Duration::from_millis(50));
@@ -1137,6 +1207,7 @@ fn render_click_controlled(
 
 /// Edit one frontmatter title through the editor build and return the settled rendered page.
 fn save_frontmatter_edit(dir: &Path, library: &mut ui_bridge::Library, target: &str) -> Shown {
+    let mut save = NativeSave::default();
     let page = omni_shell_page::document();
     let stub = "<head><script>window.__posts=[];window.nsh={postMessage:function(data){window.__posts.push(String(data));}};</script>";
     let page = page.replacen("<head>", stub, 1);
@@ -1241,6 +1312,9 @@ fn save_frontmatter_edit(dir: &Path, library: &mut ui_bridge::Library, target: &
                 serde_json::json!({"insertBefore": {"selector": "textarea[aria-label=\"Page body\"]", "before": "\nschema_version", "text": "Current Revised"}}),
                 4,
             )),
+            4 if snap.draft.contains("title: Current Revised\n") => {
+                Some((save.gesture(&snap, library), 5))
+            }
             _ => None,
         };
         if let Some((command, next)) = command {
@@ -1442,7 +1516,11 @@ fn show_page_meta() {
             if !shown.reader.contains(body)
                 || !missing.is_empty()
                 || !invented.is_empty()
-                || shown.layout != format!("{width}:beside")
+                || shown.layout
+                    != format!(
+                        "{width}:{}",
+                        if width == 600 { "overlay" } else { "beside" }
+                    )
             {
                 eprintln!(
                     "page metadata failed for {path} at {width}; missing {missing:?}; invented {invented:?}
@@ -1469,6 +1547,10 @@ fn show_page_meta() {
             "pages/expired.md" => "EXPIRED-META-BODY",
             _ => "RAW-META-BODY",
         };
+        if edit {
+            let narrow = render_click(&work, &library, path, 600, body);
+            assert!(narrow.buttons.iter().any(|button| button == "Edit"));
+        }
         let shown = render_click(&work, &library, path, 1100, body);
         if shown.reader.contains("Edit") != edit {
             eprintln!(
@@ -1774,11 +1856,13 @@ fn edit_at_width(
     let mut lines = BufReader::new(output).lines();
     let mut snap = read_snap(&mut lines);
     let mut seen = 0usize;
-    let mut stale = false;
+    let mut save = NativeSave::default();
     let mut opening: Option<OpenPath> = None;
     let deadline = Instant::now();
-    let saved = format!("{}!", world.original);
+    let initial_edit = format!("{}!", world.original);
+    let saved = format!("{initial_edit}!");
     let losing = format!("{saved}?");
+    let mut next_base = None;
     let mut phase = 0u8;
     loop {
         if deadline.elapsed() > Duration::from_secs(90) {
@@ -1790,11 +1874,7 @@ fn edit_at_width(
         while seen < snap.posts.len() {
             let post = snap.posts[seen].clone();
             seen += 1;
-            let armed = stale && post.contains("\"op\":\"saveText\"");
-            if armed {
-                stale = false;
-            }
-            if let Some(reply) = reply_edit(library, &post, world, account, armed, width) {
+            if let Some(reply) = reply_for(library, &post) {
                 writeln!(input, "{}", serde_json::json!({"deliver": reply})).expect("deliver");
                 snap = read_snap(&mut lines);
             }
@@ -1842,9 +1922,9 @@ fn edit_at_width(
                 true
             }
             5 => {
-                reader.contains("# Section")
+                reader.contains("Section")
                     && reader.contains("second line")
-                    && reader.contains("x-kept: yes")
+                    && !reader.contains("x-kept: yes")
                     && reader.contains("Edit")
                     && reader.contains("Import file")
             }
@@ -1852,7 +1932,7 @@ fn edit_at_width(
                 writeln!(input, "{}", serde_json::json!({"click": "Edit"})).expect("click");
                 true
             }
-            7 => snap.draft == world.original,
+            7 => snap.draft == world.original && snap.draft.contains("x-kept: yes"),
             8 => {
                 writeln!(
                     input,
@@ -1862,11 +1942,49 @@ fn edit_at_width(
                 .expect("append");
                 true
             }
-            9 => snap.draft == saved,
-            10 => {
-                true
+            9 => snap.draft == initial_edit && reader.contains("Unsaved"),
+            10 if next_base.is_none() => {
+                let path = world.home.join("pages/one.md");
+                assert_eq!(fs::read(&path).unwrap(), world.original.as_bytes());
+                let [saving, reply] = save.take(&snap, library);
+                let outcome: serde_json::Value = serde_json::from_str(&reply).unwrap();
+                assert_eq!(outcome["op"], "saveText");
+                next_base = Some(outcome["version"].as_str().unwrap().to_owned());
+                writeln!(input, "{}", serde_json::json!({"deliver":saving})).expect("saving");
+                let pending = read_snap(&mut lines);
+                assert!(pending.shown.reader.contains("Saving"));
+                writeln!(input, "{}", serde_json::json!({"append":{"selector":"textarea[aria-label=\"Page body\"]","text":"!"}})).expect("type during save");
+                assert_eq!(read_snap(&mut lines).draft, saved);
+                assert_eq!(fs::read(&path).unwrap(), initial_edit.as_bytes());
+                writeln!(input, "{}", serde_json::json!({"deliver":reply}))
+                    .expect("late settlement");
+                snap = read_snap(&mut lines);
+                continue;
             }
-            11 => reader.contains("second line\n!") && commit_tokens(&snap.shown.history) >= 2,
+            10 if snap.draft == saved && reader.contains("Unsaved") => {
+                let staged = snap
+                    .posts
+                    .iter()
+                    .rev()
+                    .find(|p| post_op(p) == "draft")
+                    .unwrap();
+                let draft: serde_json::Value = serde_json::from_str(staged).unwrap();
+                if draft["command"]["expected_version"].as_str() != next_base.as_deref() {
+                    false
+                } else {
+                    assert_eq!(
+                        fs::read(world.home.join("pages/one.md")).unwrap(),
+                        initial_edit.as_bytes()
+                    );
+                    writeln!(input, "{}", save.gesture(&snap, library)).expect("new native save");
+                    true
+                }
+            }
+            11 => {
+                reader.contains("second line\n!!")
+                    && reader.contains("Saved")
+                    && commit_tokens(&snap.shown.history) >= 3
+            }
             12 => {
                 let bytes = fs::read(world.home.join("pages/one.md")).unwrap_or_default();
                 if bytes != saved.as_bytes() {
@@ -1883,12 +2001,12 @@ fn edit_at_width(
                 opening = Some(OpenPath::new("pages/one.md"));
                 true
             }
-            15 => reader.contains("second line\n!") && reader.contains("x-kept: yes"),
+            15 => reader.contains("second line\n!") && !reader.contains("x-kept: yes"),
             16 => {
                 writeln!(input, "{}", serde_json::json!({"click": "Edit"})).expect("edit");
                 true
             }
-            17 => snap.draft == saved,
+            17 => snap.draft == saved && snap.draft.contains("x-kept: yes"),
             18 => {
                 writeln!(
                     input,
@@ -1900,10 +2018,24 @@ fn edit_at_width(
             }
             19 => snap.draft == losing,
             20 => {
-                stale = true;
+                publish_changes(
+                    account,
+                    &world.home,
+                    &world.repo,
+                    &world.library_id,
+                    &format!("edit-winner-{width}"),
+                    false,
+                    &[("pages/one.md", world.winner.as_str())],
+                );
+                writeln!(input, "{}", save.gesture(&snap, library)).expect("stale native save");
                 true
             }
-            21 => reader.contains("This page changed. Current version") && snap.draft == losing,
+            21 => {
+                reader.contains("This page changed. Current version")
+                    && reader.contains("Copy draft")
+                    && reader.contains("Compare")
+                    && snap.draft == losing
+            }
             _ => false,
         };
         if advance {
@@ -2083,10 +2215,11 @@ fn drive_library_switch(
     let mut held_refresh: Option<String> = None;
     let hold_history = true;
     let mut held_history: Option<String> = None;
-    let mut hold_save = false;
+    let mut save = NativeSave::default();
     let mut held_save: Option<String> = None;
     let mut hold_read = false;
     let mut held_read: Option<String> = None;
+    let mut same_root_read = 0;
     let mut hold_search = false;
     let mut held_search: Option<String> = None;
     let mut hold_browse = false;
@@ -2107,17 +2240,16 @@ fn drive_library_switch(
             let post = snap.posts[seen].clone();
             seen += 1;
             let op = post_op(&post);
-            let holds = (hold_filter && op == "filter" && held_filter.is_none())
+            let holds = (hold_filter && op == "search" && held_filter.is_none())
                 || (hold_refresh && op == "refresh" && held_refresh.is_none())
                 || (hold_history && op == "history" && held_history.is_none())
-                || (hold_save && op == "saveText" && held_save.is_none())
                 || (hold_read && op == "read" && post.contains("pages/") && held_read.is_none())
                 || (hold_search && op == "search" && held_search.is_none())
                 || (hold_browse && op == "browse");
             let reply = if active == 0 {
-                reply_library(alpha, &post)
+                reply_for(alpha, &post)
             } else {
-                reply_library(beta, &post)
+                reply_for(beta, &post)
             };
             if holds {
                 let Some(reply) = reply else {
@@ -2125,10 +2257,9 @@ fn drive_library_switch(
                     std::process::exit(1);
                 };
                 match op.as_str() {
-                    "filter" => held_filter = Some(reply),
+                    "search" if hold_filter && held_filter.is_none() => held_filter = Some(reply),
                     "refresh" => held_refresh = Some(reply),
                     "history" => held_history = Some(reply),
-                    "saveText" => held_save = Some(reply),
                     "read" => held_read = Some(reply),
                     "search" => held_search = Some(reply),
                     "browse" => held_browse.push(reply),
@@ -2208,23 +2339,26 @@ fn drive_library_switch(
             }
             5 => snap.draft == alpha_saved,
             6 => {
+                writeln!(input, "{}", serde_json::json!({"search":{"text":"alpha line", "grep":true, "tags":"fixture"}})).expect("search alpha");
                 true
             }
             7 => {
                 writeln!(
                     input,
                     "{}",
-                    serde_json::json!({"key": {"selector": "#omni-tags", "text": "fixture", "enter": true}})
+                    serde_json::json!({"clickSelector":"#omni-switch-library"})
                 )
-                .expect("type alpha tags");
+                .expect("open chooser");
                 true
             }
             8 => {
-                snap.shown.ready.contains("alpha ready hello")
+                snap.posts
+                    .iter()
+                    .any(|post| post_op(post) == "chooseLibrary")
                     && snap.shown.hits.contains("pages/one.md")
-                    && snap.shown.grep == "alpha line"
+                    && snap.shown.query == "alpha line"
                     && snap.shown.tags == "fixture"
-                    && snap.shown.history.starts_with("Loading history.")
+                    && snap.shown.history.starts_with("Loading history")
                     && {
                         writeln!(
                             input,
@@ -2236,15 +2370,11 @@ fn drive_library_switch(
                     }
             }
             9 => {
-                snap.shown.refresh.contains("\"op\":\"refresh\"") && {
+                settings_refreshed(&snap.shown) && {
                     hold_filter = true;
                     hold_refresh = true;
-                    writeln!(
-                        input,
-                        "{}",
-                        serde_json::json!({"clickSelector": "#omni-refresh"})
-                    )
-                    .expect("hold alpha refresh");
+                    writeln!(input, "{}", serde_json::json!({"refreshAndSearch":true}))
+                        .expect("hold alpha search and refresh");
                     true
                 }
             }
@@ -2276,11 +2406,12 @@ fn drive_library_switch(
             12 => {
                 let host_reset = snap.draft.is_empty()
                     && snap.shown.hits.is_empty()
-                    && snap.shown.grep.is_empty()
+                    && snap.shown.query.is_empty()
                     && snap.shown.tags.is_empty()
-                    && snap.shown.refresh.is_empty()
-                    && snap.shown.ready == "Omni Knowledge"
-                    && snap.shown.history.starts_with("Select a page.")
+                    && snap.shown.refresh == "Index status unknown."
+                    && !reader.contains("alpha-only.md")
+                    && snap.shown.history.trim().is_empty()
+                    && reader.contains("Select a page")
                     && !snap.shown.history.contains("pages/one.md")
                     && !reader.contains("alpha line")
                     && !reader.contains("beta line");
@@ -2316,7 +2447,8 @@ fn drive_library_switch(
             }
             18 => {
                 let host_reset = snap.draft.is_empty()
-                    && snap.shown.history.starts_with("Select a page.")
+                    && snap.shown.history.trim().is_empty()
+                    && reader.contains("Select a page")
                     && !reader.contains("alpha line")
                     && !reader.contains("beta line");
                 if reader.contains("alpha-only.md") && !reader.contains("beta-only.md") {
@@ -2332,8 +2464,38 @@ fn drive_library_switch(
                 opening = Some(OpenPath::new("pages/one.md"));
                 true
             }
-            20 => snap.draft == alpha_saved,
+            // Reopen the first draft before delivering the sibling's earlier read.
+            // The next explicit save must still address the visible page at this root.
+            20 if same_root_read == 0 && snap.draft == alpha_saved => {
+                hold_read = true;
+                opening = Some(OpenPath::sibling("two.md"));
+                same_root_read = 1;
+                continue;
+            }
+            20 if same_root_read == 1 && held_read.is_some() => {
+                hold_read = false;
+                opening = Some(OpenPath::sibling("one.md"));
+                same_root_read = 2;
+                continue;
+            }
+            20 if same_root_read == 2 && snap.draft == alpha_saved => {
+                writeln!(
+                    input,
+                    "{}",
+                    serde_json::json!({"deliver":held_read.take().unwrap()})
+                )
+                .expect("late sibling read");
+                snap = read_snap(&mut lines);
+                same_root_read = 3;
+                continue;
+            }
+            20 => {
+                same_root_read == 3
+                    && snap.draft == alpha_saved
+                    && !reader.contains("alpha two line")
+            }
             21 => {
+                writeln!(input, "{}", save.gesture(&snap, alpha)).expect("native save alpha");
                 true
             }
             22 => snap.draft.is_empty() && reader.contains("alpha line"),
@@ -2354,7 +2516,10 @@ fn drive_library_switch(
             }
             26 => snap.draft == alpha_final,
             27 => {
-                hold_save = true;
+                let [saving, reply] = save.take(&snap, alpha);
+                held_save = Some(reply);
+                writeln!(input, "{}", serde_json::json!({"deliver":saving}))
+                    .expect("hold save settlement");
                 true
             }
             28 => {
@@ -2485,6 +2650,12 @@ fn drive_library_switch(
             41 => {
                 hold_search = true;
                 hold_browse = true;
+                writeln!(
+                    input,
+                    "{}",
+                    serde_json::json!({"search":{"text":"alpha line"}})
+                )
+                .expect("search in flight");
                 true
             }
             42 => {
@@ -2577,44 +2748,58 @@ fn drive_library_switch(
     let _ = browser.wait();
 }
 
-fn reply_library(library: &mut ui_bridge::Library, post: &str) -> Option<String> {
-    if post_op(post) == "refresh" {
-        let reply = serde_json::json!({
-            "op": "refresh",
-            "complete": true,
-            "embeddings": false,
-        })
-        .to_string();
-        return Some(omni_shell_page::with_request_id(post, reply));
-    }
-    reply_for(library, post)
+/// Simulate only the external native gesture. A page post never invokes this operation.
+/// Consume the latest staged command once and correlate both replies to that exact draft.
+#[derive(Default)]
+struct NativeSave {
+    consumed: usize,
 }
 
-fn reply_edit(
-    library: &mut ui_bridge::Library,
-    post: &str,
-    world: &EditWorld,
-    account: &knowledge_core::admission::Account,
-    stale: bool,
-    width: u32,
-) -> Option<String> {
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(post)
-        && value.get("op").and_then(|op| op.as_str()) == Some("saveText")
-    {
-        if stale {
-            publish_changes(
-                account,
-                &world.home,
-                &world.repo,
-                &world.library_id,
-                &format!("edit-winner-{width}"),
-                false,
-                &[("pages/one.md", world.winner.as_str())],
-            );
-        }
+impl NativeSave {
+    /// Require the current read and visible text before submitting to the real selected owner.
+    /// Return the two JSON messages separately so the switch journey can delay settlement.
+    fn take(&mut self, snap: &Snap, library: &mut ui_bridge::Library) -> [String; 2] {
+        let staged = snap.posts[self.consumed..]
+            .iter()
+            .rev()
+            .find(|post| post_op(post) == "draft")
+            .expect("new native draft");
+        self.consumed = snap.posts.len();
+        let draft: serde_json::Value = serde_json::from_str(staged).unwrap();
+        let read: serde_json::Value = serde_json::from_str(
+            snap.posts
+                .iter()
+                .rev()
+                .find(|post| post_op(post) == "read")
+                .expect("current read"),
+        )
+        .unwrap();
+        assert!(!draft["id"].is_null() && !read["id"].is_null());
+        assert_eq!(
+            draft["root"],
+            ui_bridge::root(library).to_string_lossy().as_ref()
+        );
+        assert!(draft["dirty"].is_boolean());
+        assert_eq!(draft["readId"], read["id"]);
+        assert_eq!(draft["path"], read["path"]);
+        assert_eq!(draft["command"]["op"], "saveText");
+        assert_eq!(
+            lf_view(draft["command"]["body"].as_str().unwrap()),
+            snap.draft
+        );
+        let command = draft["command"].to_string();
+        ui_bridge::bind_curator(library, &command).expect("native save");
+        let reply = ui_bridge::answer(library, &command).expect("bound save reply");
+        [
+            serde_json::json!({"op":"saving", "id":draft["id"]}).to_string(),
+            omni_shell_page::with_request_id(staged, reply),
+        ]
     }
-    let reply = ui_filters::answer(library, post).or_else(|| ui_bridge::answer(library, post))?;
-    Some(omni_shell_page::with_request_id(post, reply))
+
+    /// Package a single external action for delivery in the Chromium driver.
+    fn gesture(&mut self, snap: &Snap, library: &mut ui_bridge::Library) -> serde_json::Value {
+        serde_json::json!({"deliverBatch": self.take(snap, library)})
+    }
 }
 
 /// LF front matter, with CRLF only on the two body lines.
@@ -2842,15 +3027,15 @@ fn show_line_endings() {
             label: "chromium harness undid the mixed deletion",
         },
     ];
-    prove_line_endings(&work, &world, account, &mut library, &cases);
+    prove_line_endings(&work, &world, &mut library, &cases);
     println!("chromium harness kept the original line endings");
     let _ = fs::remove_dir_all(&work);
 }
 
+/// Apply each edit in Chromium and compare the installed bytes with its independent fixture.
 fn prove_line_endings(
     dir: &Path,
     world: &EditWorld,
-    account: &knowledge_core::admission::Account,
     library: &mut ui_bridge::Library,
     cases: &[EndingCase],
 ) {
@@ -2915,6 +3100,7 @@ fn prove_line_endings(
     let mut failed = false;
     let mut page_ok = true;
     let mut save_seen = false;
+    let mut save = NativeSave::default();
     loop {
         if deadline.elapsed() > Duration::from_secs(240) {
             let _ = browser.kill();
@@ -2925,10 +3111,7 @@ fn prove_line_endings(
         while seen < snap.posts.len() {
             let post = snap.posts[seen].clone();
             seen += 1;
-            if post.contains("\"op\":\"saveText\"") {
-                save_seen = true;
-            }
-            if let Some(reply) = reply_edit(library, &post, world, account, false, 1100) {
+            if let Some(reply) = reply_for(library, &post) {
                 writeln!(input, "{}", serde_json::json!({"deliver": reply})).expect("deliver");
                 snap = read_snap(&mut lines);
             }
@@ -2975,19 +3158,32 @@ fn prove_line_endings(
             3 => {
                 snap.shown.reader.contains("Edit")
                     && snap.shown.reader.contains(case.marker)
-                    && snap.shown.reader.contains("x-kept: yes")
+                    && !snap.shown.reader.contains("x-kept: yes")
             }
             4 => {
                 writeln!(input, "{}", serde_json::json!({"click": "Edit"})).expect("edit");
                 true
             }
-            5 => snap.draft == view,
+            5 => snap.draft == view && snap.draft.contains("x-kept: yes"),
             6 => {
                 writeln!(input, "{}", ending_command(case.op)).expect("edit");
                 true
             }
             7 => snap.draft == typed,
             8 => {
+                if case.op == "undo" {
+                    assert!(!snap.shown.reader.contains("Unsaved"));
+                    let [saving, reply] = save.take(&snap, library);
+                    let receipt: serde_json::Value = serde_json::from_str(&reply).unwrap();
+                    assert_eq!(receipt["op"], "saveText");
+                    assert_eq!(receipt["changed"], false);
+                    assert_eq!(receipt["content_digest"], hex_sha(case.original.as_bytes()));
+                    writeln!(input, "{}", serde_json::json!({"deliverBatch":[saving,reply]})).expect("save restored draft");
+                } else {
+                    writeln!(input, "{}", save.gesture(&snap, library))
+                        .expect("native save with original terminators");
+                }
+                save_seen = true;
                 true
             }
             9 => {
@@ -3041,14 +3237,6 @@ fn prove_line_endings(
     }
 }
 
-/// Answer refresh through the native owner, then the existing filter and bridge replies.
-fn reply_settings(library: &ui_bridge::Library, post: &str) -> Option<String> {
-    let reply = ui_settings::answer(library, post)
-        .or_else(|| ui_filters::answer(library, post))
-        .or_else(|| ui_bridge::answer(library, post))?;
-    Some(omni_shell_page::with_request_id(post, reply))
-}
-
 /// The settings screen reported a complete lexical refresh with embeddings off and a file count.
 fn settings_refreshed(shown: &Shown) -> bool {
     shown.settings.contains("Index refreshed.")
@@ -3089,8 +3277,8 @@ fn show_lexical_refresh() {
     .expect("css");
     let shown = drive_settings(&work, &library);
     if !settings_refreshed(&shown)
-        || !shown.reader.contains("settingsrefreshtoken")
-        || !shown.reader.contains("raw/added.md")
+        || !shown.hits.contains("settingsrefreshtoken")
+        || !shown.hits.contains("raw/added.md")
         || shown.reader.contains("Import file")
     {
         eprintln!("settings refresh did not make the changed fixture searchable\n{shown:?}");
@@ -3181,7 +3369,7 @@ fn drive_settings(dir: &Path, library: &ui_bridge::Library) -> Shown {
             if post.contains("\"op\":\"search\"") {
                 searched = true;
             }
-            if let Some(reply) = reply_settings(library, &post) {
+            if let Some(reply) = reply_for(library, &post) {
                 writeln!(input, "{}", serde_json::json!({"deliver": reply})).expect("deliver");
                 snap = read_snap(&mut lines);
             }
@@ -3206,13 +3394,20 @@ fn drive_settings(dir: &Path, library: &ui_bridge::Library) -> Shown {
                 if snap.shown.buttons.iter().any(|button| button == "hello.md")
                     && snap.shown.buttons.iter().any(|button| button == "added.md") =>
             {
+                writeln!(
+                    input,
+                    "{}",
+                    serde_json::json!({"search":{"text":"settingsrefreshtoken", "sources":true}})
+                )
+                .expect("search before refresh");
                 snap = read_snap(&mut lines);
                 stage = SettingsStage::Miss;
             }
             SettingsStage::Miss
                 if searched
-                    && !snap.shown.reader.contains("raw/added.md")
-                    && !snap.shown.reader.contains("settingsrefreshtoken") =>
+                    && snap.shown.hits.is_empty()
+                    && snap.shown.reader.contains("No matches.")
+                    && snap.shown.query == "settingsrefreshtoken" =>
             {
                 writeln!(input, "{}", serde_json::json!({"press": "#omni-refresh"}))
                     .expect("refresh");
@@ -3225,8 +3420,8 @@ fn drive_settings(dir: &Path, library: &ui_bridge::Library) -> Shown {
                 stage = SettingsStage::Hit;
             }
             SettingsStage::Hit
-                if snap.shown.reader.contains("settingsrefreshtoken")
-                    && snap.shown.reader.contains("raw/added.md")
+                if snap.shown.hits.contains("settingsrefreshtoken")
+                    && snap.shown.hits.contains("raw/added.md")
                     && settings_refreshed(&snap.shown) =>
             {
                 break;
@@ -3367,6 +3562,7 @@ fn show_filter_hits() {
     let mut snap = read_snap(&mut lines);
     let mut seen = 0usize;
     let mut phase = 0u8;
+    let mut unfiltered = None;
     let deadline = Instant::now();
     loop {
         if deadline.elapsed() > Duration::from_secs(45) {
@@ -3379,17 +3575,38 @@ fn show_filter_hits() {
             let post = snap.posts[seen].clone();
             seen += 1;
             if let Some(reply) = reply_for(&library, &post) {
+                if phase == 2 && post_op(&post) == "search" {
+                    unfiltered = Some(reply);
+                    continue;
+                }
                 writeln!(input, "{}", serde_json::json!({"deliver": reply})).expect("deliver");
                 snap = read_snap(&mut lines);
             }
         }
         let advance = match phase {
             0 => {
+                writeln!(input, "{}", serde_json::json!({"search": {"text":"positive needle", "grep":true, "sources":true}})).expect("grep");
                 true
             }
             1 if grep_positive(&snap.shown) && grep_negative(&snap.shown) => {
+                let search: serde_json::Value = serde_json::from_str(
+                    snap.posts
+                        .iter()
+                        .rev()
+                        .find(|p| post_op(p) == "search")
+                        .expect("grep search"),
+                )
+                .unwrap();
+                assert_eq!(search["methods"], serde_json::json!(["regex"]));
+                // Ordinary libraries have no opt-in. They must not request a governed override.
+                assert_eq!(search["include_sources"], false);
+                assert_eq!(search["include_inactive"], false);
                 println!("chromium harness showed the grep positive hit");
                 println!("chromium harness showed the grep negative hit");
+                writeln!(input, "{}", serde_json::json!({"click":"Search pages"})).expect("repeat");
+                true
+            }
+            2 if unfiltered.is_some() => {
                 writeln!(
                     input,
                     "{}",
@@ -3398,7 +3615,18 @@ fn show_filter_hits() {
                 .expect("tags");
                 true
             }
-            2 if form_hits(&snap.shown) => {
+            3 if form_hits(&snap.shown) => {
+                writeln!(
+                    input,
+                    "{}",
+                    serde_json::json!({"deliver":unfiltered.take().unwrap()})
+                )
+                .expect("late unfiltered result");
+                true
+            }
+            4 if form_hits(&snap.shown) => {
+                assert_eq!(snap.shown.tags, "alpha, beta");
+                assert!(!snap.shown.reader.contains("openkit_status"));
                 println!("chromium harness showed the tag intersection positive hit");
                 println!("chromium harness showed the tag intersection negative hit");
                 println!("chromium harness kept the lifecycle field filter hidden");
@@ -3425,12 +3653,11 @@ fn show_filter_hits() {
 /// Files that contain the grep text, before any tag is applied.
 fn grep_positive(shown: &Shown) -> bool {
     let hits = shown.hits.as_str();
-    hits.contains("\"op\":\"filter\"")
-        && hits.contains("raw/yes.md")
+    hits.contains("raw/yes.md")
         && hits.contains("raw/missing-tag.md")
         && hits.contains("positive needle")
-        && hits.contains("\"coverage\"")
-        && hits.contains("\"limit\"")
+        && shown.reader.contains("Coverage")
+        && shown.reader.contains("Limit")
 }
 
 /// A file that does not contain the grep text, and governed snippets, stay out of the reply.

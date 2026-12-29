@@ -146,15 +146,17 @@ mod tests {
         assert!(document().contains("src=\"reader.js\""));
     }
 
+    /// The reader host does not grant mutation controls before mounting the bundle.
     #[test]
-    fn placeholder_shows_the_marker_and_hides_import_and_edit() {
+    fn reader_host_has_no_import_or_edit_controls() {
         let html = document();
         assert!(!html.contains("Import"));
         assert!(!html.contains("Edit"));
     }
 
+    /// The reader mounts the pinned application without model or lifecycle controls.
     #[test]
-    fn page_asks_for_the_raw_original_and_echoes_it() {
+    fn reader_mounts_the_pinned_bundle() {
         let html = document();
         assert!(html.contains("knowledge-ui"));
         assert!(html.contains("reader.js"));
@@ -163,16 +165,17 @@ mod tests {
         assert!(!html.contains("omni-lifecycle"));
     }
 
+    /// The packaged shell identifies the selected library and requests rendered style proof.
     #[test]
-    fn reader_page_defines_the_host_style_and_posts_computed_style_proof() {
+    fn selected_library_page_requests_computed_style_proof() {
         let html = bundled_reader_document("/library/one");
         assert!(html.contains("op: 'style-proof'"));
         assert!(html.contains("controlBorderWidth"));
         assert!(html.contains("content=\"/library/one\""));
-        assert!(html.contains("omni-switch-library"));
-        assert!(html.contains("chooseLibrary"));
+        // The mounted switch and its chooser request are exercised by drive_library_switch.
     }
 
+    /// A failed selection renders as text and still offers the native picker.
     #[test]
     fn open_library_page_escapes_the_problem_and_offers_the_picker() {
         let html = bundled_open_library_document(Some(
@@ -188,8 +191,9 @@ mod tests {
         assert!(!html.contains("reader.js"));
     }
 
+    /// Correlate replies only when the reader supplied a request ID.
     #[test]
-    fn ping_answers_pong_and_other_messages_stay_quiet() {
+    fn reply_preserves_the_optional_request_id() {
         let stamped = with_request_id(
             r#"{"op":"read","id":"r1"}"#,
             r#"{"op":"read","text":"body"}"#.to_owned(),

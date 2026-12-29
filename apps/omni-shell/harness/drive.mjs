@@ -35,7 +35,7 @@ await send("DOM.enable");
 await send("Page.navigate", { url });
 
 async function evaluate(expression) {
-  const result = await send("Runtime.evaluate", { expression, returnByValue: true });
+  const result = await send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
   if (result.exceptionDetails) {
     throw new Error(JSON.stringify(result.exceptionDetails));
   }
@@ -43,14 +43,21 @@ async function evaluate(expression) {
 }
 
 const readNodes = `({
+  query: document.getElementById('omni-query')?.value ?? '',
   hits: document.getElementById('omni-hits') ? document.getElementById('omni-hits').textContent : '',
   refresh: document.getElementById('omni-refresh-status') ? document.getElementById('omni-refresh-status').textContent : '',
   tags: document.getElementById('omni-tags') ? document.getElementById('omni-tags').value : '',
   reader: document.getElementById('knowledge-ui') ? document.getElementById('knowledge-ui').textContent : '',
-  buttons: [...document.querySelectorAll('#knowledge-ui button')].map((item) => item.textContent.trim()),
+  buttons: [...document.querySelectorAll('#knowledge-ui button')].map((item) => item.dataset.path?.split('/').pop() ?? item.textContent.trim()),
+  paths: [...document.querySelectorAll('ul[aria-label="Pages"] button[data-path]')].map(item => item.dataset.path),
   history: (() => {
     const status = document.getElementById('omni-history-status');
-    const rows = [...document.querySelectorAll('#omni-history-list li')].map((item) => item.textContent);
+    const rows = [...document.querySelectorAll('#omni-history-list li')].map((item) => {
+      const time = item.querySelector('time');
+      if (!time?.dateTime || !Number.isFinite(Date.parse(time.dateTime)) || new Date(time.dateTime).toLocaleString() !== time.textContent)
+        throw new Error('missing or incorrect local history time');
+      return item.textContent + ' ' + time.dateTime;
+    });
     return (status ? status.textContent : '') + '\\n' + rows.join('\\n');
   })(),
   facts: (() => { const el = document.querySelector('.knowledge-ui-facts'); return el ? el.textContent : ''; })(),
@@ -69,8 +76,18 @@ const readNodes = `({
     if (!body || !facts) return '';
     const bodyBox = body.getBoundingClientRect();
     const factsBox = facts.getBoundingClientRect();
-    const beside = bodyBox.right <= factsBox.left + 1;
-    return window.innerWidth + ':' + (beside ? 'beside' : 'stacked');
+    const rem = parseFloat(getComputedStyle(document.documentElement).fontSize);
+    const documentBox = body.closest('.knowledge-ui-document').getBoundingClientRect();
+    const visible = (el, box) => el.checkVisibility({ opacityProperty: true, visibilityProperty: true }) &&
+      box.width > 0 && box.height > 0 && box.bottom > 0 && box.top < innerHeight &&
+      box.left >= 0 && box.right <= innerWidth + 1;
+    if (!visible(body, bodyBox) || !visible(facts, factsBox) || Math.abs(factsBox.width - 15 * rem) > 1) return '';
+    const wide = documentBox.width >= 47 * rem;
+    if (wide && bodyBox.right <= factsBox.left + 1) return innerWidth + ':beside';
+    if (!wide && factsBox.left > bodyBox.left && factsBox.left < bodyBox.right &&
+        Math.abs(factsBox.right - documentBox.right) <= 1 && Math.abs(factsBox.top - bodyBox.top) <= 1 &&
+        !facts.closest('[aria-modal="true"], dialog:modal')) return innerWidth + ':overlay';
+    return '';
   })(),
   draft: (() => { const el = document.querySelector('textarea[aria-label="Page body"]'); return el ? el.value : ''; })(),
   settings: document.getElementById('omni-refresh-status') ? document.getElementById('omni-refresh-status').textContent : ''
@@ -135,11 +152,37 @@ async function typeInto(selector, text, enter) {
   }
 }
 
+/** Select Grep alone from the initial full-text state and submit a single tagged query. */
+async function search({ text, grep, sources, tags }) {
+  const controls = await evaluate(`(() => {
+    const bm25 = document.querySelector('#omni-bm25');
+    const regex = document.querySelector('#omni-grep');
+    const selected = (el) => el.checked ?? (el.getAttribute('aria-pressed') === 'true');
+    if (!bm25 || !regex || !selected(bm25) || selected(regex)) return false;
+    if (document.querySelectorAll('#omni-query').length !== 1 || document.querySelectorAll('#omni-hits').length > 1) return false;
+    if (${Boolean(grep)}) regex.click();
+    return true;
+  })()`);
+  if (!controls) throw new Error('single search must start with Full text only');
+  if (grep) await clickText('Full text');
+  if (sources) {
+    await evaluate(`(() => {
+      const label = [...document.querySelectorAll('label, button')].find(el => el.textContent.trim() === 'Include sources');
+      if (!label) return; // Ordinary libraries have no governed opt-in.
+      const input = label.control ?? label;
+      if (!(input.checked ?? (input.getAttribute('aria-pressed') === 'true'))) label.click();
+    })()`);
+  }
+  if (tags) await typeInto('#omni-tags', tags, false);
+  await typeInto('#omni-query', text, true);
+}
+
+/** Activate the displayed reader button by its exact accessible text. */
 async function clickText(text) {
   const wanted = JSON.stringify(text);
   const clicked = await evaluate(`(() => {
     const buttons = [...document.querySelectorAll('#knowledge-ui button')];
-    const button = buttons.find((item) => item.textContent.trim() === ${wanted});
+    const button = buttons.find((item) => (item.dataset.path?.split('/').pop() ?? item.textContent.trim()) === ${wanted});
     if (!button) return false;
     button.click();
     return true;
@@ -148,6 +191,41 @@ async function clickText(text) {
 }
 
 process.stdin.setEncoding("utf8");
+/** Inspect the open narrow Facts panel, then prove Close leaves the reading surface usable. */
+async function inspectFacts() {
+  const before = await evaluate(`(() => {
+    const button = [...document.querySelectorAll('article button')].find(el => el.textContent.trim() === 'Facts');
+    const body = document.querySelector('.knowledge-ui-body');
+    if (!button || !body || button.getAttribute('aria-expanded') !== 'false' || document.querySelector('.knowledge-ui-facts'))
+      throw new Error('narrow Facts must start closed');
+    const width = body.getBoundingClientRect().width;
+    button.click();
+    return width;
+  })()`);
+  await evaluate('new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))');
+  const open = await snapshot();
+  await evaluate(`(async () => {
+    const button = [...document.querySelectorAll('article button')].find(el => el.textContent.trim() === 'Facts');
+    const panel = document.querySelector('.knowledge-ui-facts[aria-label="Page facts"]');
+    const close = [...panel.querySelectorAll('button')].find(el => el.textContent.trim() === 'Close');
+    const body = document.querySelector('.knowledge-ui-body');
+    const sameWidth = () => Math.abs(body.getBoundingClientRect().width - ${before}) <= 1;
+    const reachable = el => {
+      const box = el.getBoundingClientRect();
+      return el.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2));
+    };
+    if (!sameWidth() || button.getAttribute('aria-expanded') !== 'true' || !close || !reachable(close))
+      throw new Error('Facts displaced the body or Close is unreachable');
+    close.click();
+    await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+    if (document.activeElement !== button || button.getAttribute('aria-expanded') !== 'false' ||
+        panel.isConnected || !sameWidth() || !reachable(body)) throw new Error('Facts blocked reading after Close');
+    const edit = [...document.querySelectorAll('article button')].find(el => el.textContent.trim() === 'Edit');
+    if (edit && !reachable(edit)) throw new Error('Facts blocked Edit');
+  })()`);
+  return open;
+}
+
 let buffer = "";
 for await (const chunk of process.stdin) {
   buffer += chunk;
@@ -158,6 +236,10 @@ for await (const chunk of process.stdin) {
     newline = buffer.indexOf("\n");
     if (!line) continue;
     const command = JSON.parse(line);
+    if (command.inspectFacts) {
+      process.stdout.write(`${JSON.stringify(await inspectFacts())}\n`);
+      continue;
+    }
     if (command.deliver) {
       const encoded = JSON.stringify(command.deliver);
       await evaluate(`window.dispatchEvent(new MessageEvent('message', { data: ${encoded} }))`);
@@ -173,15 +255,28 @@ for await (const chunk of process.stdin) {
         return true;
       })()`);
       if (!clicked) throw new Error(`click selector ${command.clickSelector}`);
+    } else if (command.search) {
+      await search(command.search);
+    } else if (command.refreshAndSearch) {
+      await clickText('Search pages');
+      await evaluate(`document.querySelector('#omni-refresh').click()`);
     } else if (command.key) {
       await typeInto(command.key.selector, command.key.text, Boolean(command.key.enter));
     } else if (command.click) {
       await clickText(command.click);
     } else if (command.reset) {
-      await evaluate(`(() => {
-        const backs = [...document.querySelectorAll('#knowledge-ui button')].filter((item) => item.textContent.trim() === 'Back');
-        for (const button of backs) button.click();
-        return backs.length;
+      await evaluate(`(async () => {
+        if (innerWidth < 800) {
+          const browse = [...document.querySelectorAll('button')].find(item => item.textContent.trim() === 'Browse');
+          if (!browse) throw new Error('missing narrow Browse');
+          browse.click();
+          await new Promise(done => requestAnimationFrame(done));
+        }
+        const clear = [...document.querySelectorAll('#knowledge-ui button')].find(item => item.textContent.trim() === 'Clear search');
+        if (clear) clear.click();
+        const folders = [...document.querySelectorAll('button[data-path][aria-expanded="true"]')];
+        for (const folder of folders.reverse()) folder.click();
+        return folders.length;
       })()`);
     } else if (command.viewport) {
       await send("Emulation.setDeviceMetricsOverride", {
