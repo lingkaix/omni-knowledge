@@ -110,17 +110,6 @@ fn window_content(
                 if std::env::var_os("OMNI_BRIDGE_DISCONNECT").is_some() {
                     return;
                 }
-                let Some(root) = library.with_untracked(|state| state.root().cloned()) else {
-                    return;
-                };
-                if let Some(reply) = settings_reply(&root, data)
-                    .or_else(|| filter_reply(&root, data))
-                    .or_else(|| bridge_reply(&root, data))
-                {
-                    web.post_message(reply);
-                } else if let Some(reply) = omni_shell_page::reply(data) {
-                    web.post_message(reply);
-                }
                 if let Ok(path) = std::env::var("OMNI_BRIDGE_PROOF")
                     && data.contains("\"op\":\"seen\"")
                     && data.contains("ungoverned_source")
@@ -417,24 +406,6 @@ fn serve_reader_asset(request: WebResourceRequest) {
         }
     };
     request.respond(WebResource::new(mime, bytes));
-}
-
-fn settings_reply(root: &Path, data: &str) -> Option<String> {
-    let library = ui_bridge::open(root).ok()?;
-    let reply = ui_settings::answer(&library, data)?;
-    Some(omni_shell_page::with_request_id(data, reply))
-}
-
-fn filter_reply(root: &Path, data: &str) -> Option<String> {
-    let library = ui_bridge::open(root).ok()?;
-    let reply = ui_filters::answer(&library, data)?;
-    Some(omni_shell_page::with_request_id(data, reply))
-}
-
-fn bridge_reply(root: &Path, data: &str) -> Option<String> {
-    let library = ui_bridge::open(root).ok()?;
-    let reply = ui_bridge::answer(&library, data)?;
-    Some(omni_shell_page::with_request_id(data, reply))
 }
 
 /// `--root` from the launch line wins. `OMNI_LIBRARY` is only the fallback.

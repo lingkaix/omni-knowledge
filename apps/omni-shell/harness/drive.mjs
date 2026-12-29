@@ -43,10 +43,8 @@ async function evaluate(expression) {
 }
 
 const readNodes = `({
-  ready: document.getElementById('omni-shell-ready') ? document.getElementById('omni-shell-ready').textContent : '',
   hits: document.getElementById('omni-hits') ? document.getElementById('omni-hits').textContent : '',
   refresh: document.getElementById('omni-refresh-status') ? document.getElementById('omni-refresh-status').textContent : '',
-  grep: document.getElementById('omni-grep') ? document.getElementById('omni-grep').value : '',
   tags: document.getElementById('omni-tags') ? document.getElementById('omni-tags').value : '',
   reader: document.getElementById('knowledge-ui') ? document.getElementById('knowledge-ui').textContent : '',
   buttons: [...document.querySelectorAll('#knowledge-ui button')].map((item) => item.textContent.trim()),
@@ -327,17 +325,6 @@ for await (const chunk of process.stdin) {
         return true;
       })()`);
       if (!clicked) throw new Error(`press ${command.press}`);
-    } else if (command.setFile) {
-      const documentNode = await send("DOM.getDocument", { depth: 1 });
-      const selected = await send("DOM.querySelector", {
-        nodeId: documentNode.root.nodeId,
-        selector: command.setFile.selector,
-      });
-      if (!selected.nodeId) throw new Error(`file input ${command.setFile.selector}`);
-      await send("DOM.setFileInputFiles", {
-        nodeId: selected.nodeId,
-        files: [command.setFile.path],
-      });
     } else if (command.exit) {
       socket.close();
       process.exit(0);

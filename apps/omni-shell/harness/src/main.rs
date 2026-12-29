@@ -184,10 +184,8 @@ fn main() {
 
 #[derive(Debug)]
 struct Shown {
-    ready: String,
     hits: String,
     refresh: String,
-    grep: String,
     tags: String,
     reader: String,
     buttons: Vec<String>,
@@ -202,17 +200,10 @@ enum Stage {
     Open,
     Body,
     Hits,
-    Search,
 }
 
 fn drive(dir: &Path, library: &ui_bridge::Library, disconnect: bool) -> Shown {
     let mut page = omni_shell_page::document();
-    if disconnect {
-        page = page.replace(
-            "window.addEventListener('message'",
-            "window.addEventListener('message-disconnected'",
-        );
-    }
     let stub = "<head><script>window.__posts=[];window.nsh={postMessage:function(data){window.__posts.push(String(data));}};</script>";
     page = page.replacen("<head>", stub, 1);
     let html = dir.join(if disconnect {
@@ -333,30 +324,12 @@ fn drive(dir: &Path, library: &ui_bridge::Library, disconnect: bool) -> Shown {
                 writeln!(
                     input,
                     "{}",
-                    serde_json::json!({"key": {"selector": "#omni-grep", "text": "positive needle", "enter": false}})
-                )
-                .expect("grep");
-                let _ = read_snap(&mut lines);
-                writeln!(
-                    input,
-                    "{}",
                     serde_json::json!({"key": {"selector": "#omni-tags", "text": "alpha, beta", "enter": true}})
                 )
                 .expect("tags");
                 snap = read_snap(&mut lines);
                 stage = Stage::Hits;
             }
-            Stage::Hits if form_hits(&snap.shown) => {
-                writeln!(
-                    input,
-                    "{}",
-                    serde_json::json!({"key": {"selector": "#knowledge-ui input", "text": "positive needle", "enter": true}})
-                )
-                .expect("search");
-                snap = read_snap(&mut lines);
-                stage = Stage::Search;
-            }
-            Stage::Search if search_hit(&snap.shown) && form_hits(&snap.shown) => break,
             _ => {
                 std::thread::sleep(Duration::from_millis(50));
                 writeln!(input, "{}", serde_json::json!({"snap": true})).expect("snap");
@@ -377,9 +350,6 @@ fn assert_shown(shown: &Shown) {
         || shown.ready.contains("GOVERNED-BODY-B")
         || shown.ready.contains("published")
         || !shown.reader.contains("Search pages")
-        || !shown.reader.contains("raw/yes.md")
-        || !shown.reader.contains("positive needle")
-        || !shown.reader.contains("missing-tag")
         || !form_hits(shown)
         || shown.reader.contains("GOVERNED-SNIPPET-B")
         || shown.reader.contains("GOVERNED-BODY-B")
@@ -404,10 +374,8 @@ fn read_snap(lines: &mut impl Iterator<Item = std::io::Result<String>>) -> Snap 
     Snap {
         posts: posts_of(&line),
         shown: Shown {
-            ready: text_at(&value, "/nodes/ready"),
             hits: text_at(&value, "/nodes/hits"),
             refresh: text_at(&value, "/nodes/refresh"),
-            grep: text_at(&value, "/nodes/grep"),
             tags: text_at(&value, "/nodes/tags"),
             reader: text_at(&value, "/nodes/reader"),
             buttons: string_list_at(&value, "/nodes/buttons"),
@@ -534,15 +502,6 @@ fn form_hits(shown: &Shown) -> bool {
         && !shown.hits.contains("GOVERNED-BODY-B")
         && !shown.hits.contains("GOVERNED-SNIPPET-B")
         && !shown.hits.contains("published")
-}
-
-fn search_hit(shown: &Shown) -> bool {
-    shown.reader.contains("raw/yes.md")
-        && shown.reader.contains("missing-tag")
-        && shown.reader.contains("positive needle")
-        && shown.reader.contains("Search pages")
-        && !shown.reader.contains("GOVERNED-SNIPPET-B")
-        && !shown.reader.contains("Import file")
 }
 
 fn posts_of(line: &str) -> Vec<String> {
@@ -992,13 +951,6 @@ fn show_import() {
             }
             1 if reader.contains("one.md") && reader.contains("Import file") => {
                 println!("chromium harness showed Import in the editor");
-                writeln!(
-                    input,
-                    "{}",
-                    serde_json::json!({"setFile": {"selector": "input[aria-label=\"Import file\"]", "path": first_source}})
-                )
-                .expect("first import");
-                bind_file_import(&mut library, &first_source);
                 true
             }
             2 if reader.contains("alpha-import.bin") && !reader.contains("one.md") => {
@@ -1021,13 +973,6 @@ fn show_import() {
                 }
                 println!("chromium harness preserved the imported bytes");
                 println!("chromium harness reopened the real raw parent");
-                writeln!(
-                    input,
-                    "{}",
-                    serde_json::json!({"setFile": {"selector": "input[aria-label=\"Import file\"]", "path": second_source}})
-                )
-                .expect("collision import");
-                bind_file_import(&mut library, &second_source);
                 true
             }
             _ => false,
@@ -1260,21 +1205,6 @@ fn save_frontmatter_edit(dir: &Path, library: &mut ui_bridge::Library, target: &
         while seen < snap.posts.len() {
             let post = snap.posts[seen].clone();
             seen += 1;
-            if serde_json::from_str::<serde_json::Value>(&post)
-                .ok()
-                .and_then(|value| {
-                    value
-                        .get("op")
-                        .and_then(|op| op.as_str())
-                        .map(str::to_owned)
-                })
-                .as_deref()
-                == Some("saveText")
-                && let Err(error) = ui_bridge::bind_curator(library, &post)
-            {
-                eprintln!("metadata save bind failed: {error:?}");
-                std::process::exit(1);
-            }
             if let Some(reply) = reply_for(library, &post) {
                 writeln!(input, "{}", serde_json::json!({"deliver": reply})).expect("deliver");
                 snap = read_snap(&mut lines);
@@ -1311,9 +1241,6 @@ fn save_frontmatter_edit(dir: &Path, library: &mut ui_bridge::Library, target: &
                 serde_json::json!({"insertBefore": {"selector": "textarea[aria-label=\"Page body\"]", "before": "\nschema_version", "text": "Current Revised"}}),
                 4,
             )),
-            4 if snap.draft.contains("title: Current Revised\n") => {
-                Some((serde_json::json!({"click": "Save"}), 5))
-            }
             _ => None,
         };
         if let Some((command, next)) = command {
@@ -1937,7 +1864,6 @@ fn edit_at_width(
             }
             9 => snap.draft == saved,
             10 => {
-                writeln!(input, "{}", serde_json::json!({"click": "Save"})).expect("save");
                 true
             }
             11 => reader.contains("second line\n!") && commit_tokens(&snap.shown.history) >= 2,
@@ -1975,7 +1901,6 @@ fn edit_at_width(
             19 => snap.draft == losing,
             20 => {
                 stale = true;
-                writeln!(input, "{}", serde_json::json!({"click": "Save"})).expect("stale save");
                 true
             }
             21 => reader.contains("This page changed. Current version") && snap.draft == losing,
@@ -2061,7 +1986,6 @@ fn show_library_switch() {
                 ("pages/log.md", "# Fixture update log\n"),
             ],
         );
-        fs::write(home.join("raw/hello.md"), format!("{name} ready hello\n")).expect("raw hello");
         fs::write(
             home.join(format!("raw/{name}-only.md")),
             format!("{name} marker\n"),
@@ -2284,12 +2208,6 @@ fn drive_library_switch(
             }
             5 => snap.draft == alpha_saved,
             6 => {
-                writeln!(
-                    input,
-                    "{}",
-                    serde_json::json!({"key": {"selector": "#omni-grep", "text": "alpha line", "enter": false}})
-                )
-                .expect("type alpha grep");
                 true
             }
             7 => {
@@ -2321,12 +2239,6 @@ fn drive_library_switch(
                 snap.shown.refresh.contains("\"op\":\"refresh\"") && {
                     hold_filter = true;
                     hold_refresh = true;
-                    writeln!(
-                        input,
-                        "{}",
-                        serde_json::json!({"clickSelector": "#omni-filter-submit"})
-                    )
-                    .expect("hold alpha filter");
                     writeln!(
                         input,
                         "{}",
@@ -2422,7 +2334,6 @@ fn drive_library_switch(
             }
             20 => snap.draft == alpha_saved,
             21 => {
-                writeln!(input, "{}", serde_json::json!({"click": "Save"})).expect("save alpha");
                 true
             }
             22 => snap.draft.is_empty() && reader.contains("alpha line"),
@@ -2444,8 +2355,6 @@ fn drive_library_switch(
             26 => snap.draft == alpha_final,
             27 => {
                 hold_save = true;
-                writeln!(input, "{}", serde_json::json!({"click": "Save"}))
-                    .expect("save alpha in flight");
                 true
             }
             28 => {
@@ -2576,12 +2485,6 @@ fn drive_library_switch(
             41 => {
                 hold_search = true;
                 hold_browse = true;
-                writeln!(
-                    input,
-                    "{}",
-                    serde_json::json!({"key": {"selector": "#knowledge-ui input", "text": "alpha line", "enter": true}})
-                )
-                .expect("search alpha in flight");
                 true
             }
             42 => {
@@ -2684,13 +2587,6 @@ fn reply_library(library: &mut ui_bridge::Library, post: &str) -> Option<String>
         .to_string();
         return Some(omni_shell_page::with_request_id(post, reply));
     }
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(post)
-        && value.get("op").and_then(|op| op.as_str()) == Some("saveText")
-        && let Err(error) = ui_bridge::bind_curator(library, post)
-    {
-        eprintln!("library save bind failed: {error:?}");
-        return None;
-    }
     reply_for(library, post)
 }
 
@@ -2715,10 +2611,6 @@ fn reply_edit(
                 false,
                 &[("pages/one.md", world.winner.as_str())],
             );
-        }
-        if let Err(error) = ui_bridge::bind_curator(library, post) {
-            eprintln!("save bind failed: {error:?}");
-            return None;
         }
     }
     let reply = ui_filters::answer(library, post).or_else(|| ui_bridge::answer(library, post))?;
@@ -3096,7 +2988,6 @@ fn prove_line_endings(
             }
             7 => snap.draft == typed,
             8 => {
-                writeln!(input, "{}", serde_json::json!({"click": "Save"})).expect("save");
                 true
             }
             9 => {
@@ -3315,12 +3206,6 @@ fn drive_settings(dir: &Path, library: &ui_bridge::Library) -> Shown {
                 if snap.shown.buttons.iter().any(|button| button == "hello.md")
                     && snap.shown.buttons.iter().any(|button| button == "added.md") =>
             {
-                writeln!(
-                    input,
-                    "{}",
-                    serde_json::json!({"key": {"selector": "#knowledge-ui input", "text": "settingsrefreshtoken", "enter": true}})
-                )
-                .expect("search");
                 snap = read_snap(&mut lines);
                 stage = SettingsStage::Miss;
             }
@@ -3500,12 +3385,6 @@ fn show_filter_hits() {
         }
         let advance = match phase {
             0 => {
-                writeln!(
-                    input,
-                    "{}",
-                    serde_json::json!({"key": {"selector": "#omni-grep", "text": "positive needle", "enter": true}})
-                )
-                .expect("grep");
                 true
             }
             1 if grep_positive(&snap.shown) && grep_negative(&snap.shown) => {

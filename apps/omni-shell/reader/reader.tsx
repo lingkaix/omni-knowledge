@@ -23,7 +23,6 @@ let nextId = 1;
 const rootGeneration = { current: 0 };
 let currentRoot: string | null = null;
 const pendingCalls = new Map<string, () => void>();
-const pages = new Map<string, { libraryId: string; pageId: string; eligible: boolean }>();
 
 type RootListener = (rootId: string) => void;
 let rootListener: RootListener | null = null;
@@ -33,7 +32,6 @@ function crossRootBoundary(rootId: string) {
   rootGeneration.current += 1;
   for (const cancel of pendingCalls.values()) cancel();
   pendingCalls.clear();
-  pages.clear();
   if (rootListener) rootListener(rootId);
 }
 
@@ -60,74 +58,6 @@ window.addEventListener("message", (event) => {
     // A non-JSON host message is not a root boundary.
   }
 });
-
-function call(message: Record<string, unknown>): Promise<Record<string, unknown>> {
-  const id = `r${nextId++}`;
-  const body = JSON.stringify({ ...message, id });
-  const generation = rootGeneration.current;
-  const host = window as unknown as {
-    omniAwait?: (id: string, done: (data: string) => void) => void;
-  };
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const timer = window.setTimeout(() => {
-      pendingCalls.delete(id);
-      settled = true;
-      reject(new Error("timeout"));
-    }, 20000);
-    const cancel = () => {
-      if (settled) return;
-      settled = true;
-      window.clearTimeout(timer);
-      reject(new Error("root-changed"));
-    };
-    pendingCalls.set(id, cancel);
-    if (!host.omniAwait) {
-      pendingCalls.delete(id);
-      window.clearTimeout(timer);
-      settled = true;
-      reject(new Error("no bridge"));
-      return;
-    }
-    host.omniAwait(id, (data) => {
-      if (settled) return;
-      pendingCalls.delete(id);
-      window.clearTimeout(timer);
-      let value: Record<string, unknown>;
-      try {
-        value = JSON.parse(data) as Record<string, unknown>;
-      } catch {
-        settled = true;
-        reject(new Error("invalid"));
-        return;
-      }
-      if (typeof value.root === "string") observeRoot(value.root);
-      if (settled || generation !== rootGeneration.current) {
-        cancel();
-        return;
-      }
-      settled = true;
-      if (value.op === "error") {
-        if (
-          value.kind === "version-conflict" &&
-          typeof value.currentVersion === "string"
-        ) {
-          reject({ kind: "version-conflict", currentVersion: value.currentVersion });
-          return;
-        }
-        reject(new Error(String(value.code ?? "error")));
-      } else resolve(value);
-    });
-    try {
-      bridge().postMessage(body);
-    } catch (error) {
-      pendingCalls.delete(id);
-      window.clearTimeout(timer);
-      settled = true;
-      reject(error);
-    }
-  });
-}
 
 function parent(path: string): string | null {
   const at = path.lastIndexOf("/");
@@ -278,15 +208,6 @@ const client: KnowledgeClient = {
     ) {
       if (typeof reply.facts !== "object" || reply.facts === null) throw new Error("invalid");
       const facts = pageFacts(reply.facts);
-      if (facts.eligible) {
-        pages.set(id, {
-          libraryId: reply.library_id,
-          pageId: reply.page_id,
-          eligible: true,
-        });
-      } else {
-        pages.delete(id);
-      }
       return {
         node: node(id),
         body: reply.text,
@@ -317,31 +238,6 @@ const client: KnowledgeClient = {
         }),
       nextCursor: null,
     };
-  },
-  async saveText(id: string, body: string, expectedVersion: string) {
-    if (!allowEdit) throw new Error("hidden");
-    const page = pages.get(id);
-    if (!page || !page.eligible || !acceptedRevision(expectedVersion)) throw new Error("hidden");
-    const reply = await call({
-      op: "saveText",
-      library_id: page.libraryId,
-      page_id: page.pageId,
-      expected_version: expectedVersion,
-      body,
-    });
-    if (typeof reply.version !== "string") throw new Error("invalid");
-    return { version: reply.version };
-  },
-  async importFile(_parentId: string | null, file: Blob) {
-    if (!allowImport) throw new Error("hidden");
-    const named = file as Blob & { name?: unknown };
-    const name = typeof named.name === "string" ? named.name : "imported-file";
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    let encoded = "";
-    for (const byte of bytes) encoded += byte.toString(16).padStart(2, "0");
-    const reply = await call({ op: "import", name, bytes_hex: encoded });
-    if (typeof reply.path !== "string") throw new Error("invalid");
-    return node(reply.path);
   },
 };
 

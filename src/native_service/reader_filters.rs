@@ -43,16 +43,6 @@ pub fn query(
     query_in(root, needle, mode, tags, false)
 }
 
-/// Same owner as [`query`], admitting raw originals and source pointers with the notebook.
-pub fn query_including_sources(
-    root: &Path,
-    needle: &str,
-    mode: &str,
-    tags: &[String],
-) -> anyhow::Result<NativeReply> {
-    query_in(root, needle, mode, tags, true)
-}
-
 fn query_in(
     root: &Path,
     needle: &str,
@@ -77,16 +67,6 @@ fn query_in(
         let mut hits = Vec::new();
         for group in &result.groups {
             for file in &group.files {
-                let evidence = file.evidence.first();
-                hits.push(NativeHit {
-                    path: file.source.path.as_str().to_owned(),
-                    line: evidence.and_then(|item| line_of(&item.locator)),
-                    text: evidence
-                        .map(|item| item.snippet.clone())
-                        .unwrap_or_default(),
-                    ungoverned: file.governance
-                        == Some(omni_service::HitGovernance::UngovernedSource),
-                });
             }
         }
         let coverage = serde_json::to_value(

@@ -281,77 +281,6 @@ export function KnowledgeBrowser({
     }
   }
 
-  async function save() {
-    if (!selected) return;
-    setConflict(null);
-    const body = reconstructDraft(draft, styles);
-    if (endingsHold || body === null) {
-      setStatus('Could not keep the line endings.');
-      return;
-    }
-    const generation = rootGeneration.current;
-    try {
-      await client.saveText(selected.node.id, body, selected.version);
-      if (generation !== rootGeneration.current) return;
-      let fresh: KnowledgeRead;
-      try {
-        fresh = await client.read(selected.node.id);
-      } catch {
-        if (generation !== rootGeneration.current) return;
-        setSelected(null);
-        setEditing(false);
-        setStatus('Saved, but the new revision is not readable.');
-        return;
-      }
-      if (generation !== rootGeneration.current) return;
-      if (fresh.body === null) {
-        setSelected(null);
-        setEditing(false);
-        setStatus('Saved, but the new revision is not readable.');
-        return;
-      }
-      const opened = openAccepted(fresh.body);
-      setDraft(opened.draft);
-      setStyles(opened.styles);
-      setHistory(rememberDraft([], opened));
-      setSelected(fresh);
-      setEditing(false);
-      if (rootId !== null) {
-        draftSessions.current.delete(draftSessionKey(rootId, selected.node.id));
-      }
-      setStatus(null);
-    } catch (error) {
-      if (generation !== rootGeneration.current) return;
-      if (isKnowledgeVersionConflict(error)) {
-        setConflict(error.currentVersion);
-        return;
-      }
-      setStatus('Could not save this page.');
-    }
-  }
-
-  async function importChosen(file: File) {
-    const generation = rootGeneration.current;
-    try {
-      const node = await client.importFile(folderId, file);
-      if (generation !== rootGeneration.current) return;
-      const destination = node.parentId ?? null;
-      setSelected(null);
-      setEditing(false);
-      setSearchQuery(null);
-      setFolderId(destination);
-      if (destination === folderId) {
-        const page = await client.list(destination);
-        if (generation !== rootGeneration.current) return;
-        setRows(page.nodes.map((item) => ({ node: item })));
-        setNextCursor(page.nextCursor);
-      }
-      setStatus(null);
-    } catch {
-      if (generation === rootGeneration.current) setStatus('Could not import that file.');
-    }
-  }
-
   const showSearch = !phone || searchOpen;
   const reading = phone && selected !== null;
   const layoutClass = [
@@ -380,21 +309,6 @@ export function KnowledgeBrowser({
             </TextField>
             <Button type="submit">Search pages</Button>
           </form>
-        ) : null}
-        {allowImport ? (
-          <label>
-            Import file
-            <input
-              aria-label="Import file"
-              type="file"
-              onChange={(event) => {
-                const input = event.currentTarget;
-                const file = input.files?.[0];
-                input.value = '';
-                if (file) void importChosen(file);
-              }}
-            />
-          </label>
         ) : null}
         {loadError ? <p className="knowledge-ui-status">{loadError}</p> : null}
         <ul aria-label="Pages">
@@ -526,7 +440,6 @@ export function KnowledgeBrowser({
                       }}
                     />
                   </label>
-                  <Button onPress={() => void save()}>Save</Button>
                 </div>
               ) : (
                 <Button onPress={() => setEditing(true)}>Edit</Button>

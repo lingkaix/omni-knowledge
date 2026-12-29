@@ -382,24 +382,6 @@ pub fn answer(library: &Library, message: &str) -> Option<String> {
                 .unwrap_or("");
             Some(history_json(library, path))
         }
-        "search" => {
-            let query = value
-                .get("query")
-                .and_then(|item| item.as_str())
-                .unwrap_or("");
-            Some(match search(library, query) {
-                Ok(hits) => serde_json::json!({
-                    "op": "search",
-                    "root": root_key(library),
-                    "hits": hits.iter().map(|hit| serde_json::json!({
-                        "path": hit.path,
-                        "text": hit.text,
-                    })).collect::<Vec<_>>(),
-                })
-                .to_string(),
-                Err(error) => error_json(&error, ""),
-            })
-        }
         "browse" => {
             let path = value
                 .get("path")
@@ -572,11 +554,6 @@ fn relative(path: &str) -> Result<PathBuf, Error> {
     Ok(parsed.to_path_buf())
 }
 
-struct SearchHit {
-    path: String,
-    text: String,
-}
-
 /// Governed libraries are the ones the history owner already recognizes.
 fn governed_library(library: &Library) -> Result<Option<omni_knowledge::KnowledgeBase>, Error> {
     let kb = omni_knowledge::KnowledgeBase::open(root(library)).map_err(|_| Error::Invalid)?;
@@ -685,61 +662,6 @@ fn accepted_body(
         library_id: Some(library_id),
         facts: Some(facts),
     })
-}
-
-/// Governed hits come from the history query. Raw hits are the owner's ungoverned rows.
-fn search(library: &Library, query: &str) -> Result<Vec<SearchHit>, Error> {
-    if query.is_empty() {
-        return Err(Error::Invalid);
-    }
-    let governed = governed_library(library)?.is_some();
-    let native = if governed {
-        omni_knowledge::native_service::reader_filters::query(root(library), query, "bm25", &[])
-    } else {
-        omni_knowledge::native_service::reader_filters::grep(root(library), query, &[])
-    }
-    .map_err(|error| owner_error!(&error))?;
-    let mut hits = Vec::new();
-    if governed {
-        match omni_knowledge::native_service::reader_filters::query_including_sources(
-            root(library),
-            query,
-            "bm25",
-            &[],
-        ) {
-            Ok(raw) => {
-                for hit in raw.hits {
-                    if !hit.ungoverned {
-                        continue;
-                    }
-                    hits.push(SearchHit {
-                        path: hit.path,
-                        text: hit.text,
-                    });
-                }
-            }
-            Err(error) => {
-                let classified = owner_error!(&error);
-                if !matches!(classified, Error::Invalid) {
-                    return Err(classified);
-                }
-            }
-        }
-    }
-    for hit in native.hits {
-        if !governed && governed_path(&library.text_root, &hit.path) {
-            hits.push(SearchHit {
-                path: hit.path,
-                text: String::new(),
-            });
-            continue;
-        }
-        hits.push(SearchHit {
-            path: hit.path,
-            text: hit.text,
-        });
-    }
-    Ok(hits)
 }
 
 fn governed_path(text_root: &str, path: &str) -> bool {
