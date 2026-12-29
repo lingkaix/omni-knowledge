@@ -106,6 +106,8 @@ When optional source inclusion exhausts the governed 1,000-object, 8 MiB input, 
 Canonical CLI and MCP mark that group `enumeration: partial` with `stopped_reason: "budget_exhausted"` (even when zero hits match), reserving `"bounded_search"` for requested or planned limits and keeping `limit_reached` and `result_extent` distinct from scan completeness.
 Non-canonical CLI `search --include-sources --json` preserves the legacy JSON result array on stdout and writes an explicit incomplete notice to stderr.
 Missing or damaged accepted snapshots, access loss, revocation, drift, cancellation, and non-budget search failures still stop delivery without falling back to a wider live tree.
+Immediately before the first output byte, the governed search owner checks that the accepted head is the revision it ranked. If it moved, return `changed` and ask the caller to query again. Do not replay the caller or emit a notice for an undelivered result.
+After a positive write, a later publication does not invalidate the stated revision. Continue to check access and evidence through delivery. This rule does not change historical notebook reads.
 
 Every query pins an immutable complete generation tuple and current admitted library/source mappings.
 Process-local caches recheck library ownership, configuration/exposure, selected generation, and manifest identity under a fresh reader lease.

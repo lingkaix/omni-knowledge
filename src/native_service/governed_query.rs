@@ -75,6 +75,7 @@ fn run_before_raw_open_hook(path: &wire::RelativePath) {
 /// Actual current access, results and execution credit held through their last delivery.
 pub(crate) struct PublishedDelivery {
     pub(crate) result: wire::SearchResult,
+    revision: Oid,
     library: wire::Id,
     raw: Vec<RawWitness>,
     permit: Permit,
@@ -133,6 +134,22 @@ impl PublishedDelivery {
             }
         }
         Ok(&self.result)
+    }
+
+    /// Recheck access on every attempt. Until a write succeeds, also require the ranked head.
+    /// A later publication can coexist with delivery of the already stated revision.
+    pub(crate) fn check_write(&self, started: bool) -> Result<()> {
+        self.checked()?;
+        if !started
+            && !self
+                .history
+                .check_accepted_head(&self.job.scope(), &self.revision)
+                .inspect_err(collect_history_error)?
+        {
+            return Err(refused_error(wire::ErrorCode::Changed))
+                .context("The published notebook changed meanwhile. Ask again.");
+        }
+        Ok(())
     }
 
     /// Record complete delivery only after the caller's final output succeeds.
@@ -427,7 +444,7 @@ pub(crate) fn execute(
         &permit,
         request,
         library,
-        Some(projection.revision),
+        Some(wire::Id::new(projection.revision.as_str())?),
         projection.candidates,
         projection.source_partial,
         &job,
@@ -438,6 +455,7 @@ pub(crate) fn execute(
     };
     Ok(PublishedDelivery {
         result,
+        revision: projection.revision,
         library: library.clone(),
         raw: projection.raw,
         permit,
@@ -464,7 +482,7 @@ fn collect_history_error(error: &anyhow::Error) {
 
 /// Selected revision and candidates, plus dependencies held until the result is delivered.
 struct Projection {
-    revision: wire::Id,
+    revision: Oid,
     candidates: Vec<Candidate>,
     raw: Vec<RawWitness>,
     reference_paths: BTreeSet<String>,
@@ -713,7 +731,7 @@ fn project(
     let snapshot = history
         .accepted_snapshot(&scope)?
         .ok_or_else(|| refused_error(wire::ErrorCode::Offline))?;
-    let revision = wire::Id::new(snapshot.revision().as_str())?;
+    let revision = snapshot.revision().clone();
     let now = time::OffsetDateTime::now_utc();
     let view = refresh_pages(
         &snapshot,
@@ -1047,8 +1065,9 @@ struct NotebookOutput {
     reference_paths: BTreeSet<String>,
 }
 
-/// Receive already encoded bytes and recheck the live owner before each write and flush.
-pub(crate) type Deliver<'a> = dyn FnMut(&[u8], &dyn Fn() -> Result<()>) -> Result<()> + 'a;
+/// Receive encoded bytes and check the owner before each attempt and flush.
+/// The check takes true only after a positive write to the actual destination.
+pub(crate) type Deliver<'a> = dyn FnMut(&[u8], &dyn Fn(bool) -> Result<()>) -> Result<()> + 'a;
 
 impl NotebookOutput {
     /// Keep the job, selection, page dependencies and current head live through delivery.
@@ -1062,7 +1081,7 @@ impl NotebookOutput {
         deliver: &mut Deliver<'_>,
     ) -> Result<()> {
         let scope = job.scope();
-        deliver(&self.bytes, &|| {
+        deliver(&self.bytes, &|_| {
             job.check()?;
             permit.check().map_err(refused_error)?;
             current.check()?;

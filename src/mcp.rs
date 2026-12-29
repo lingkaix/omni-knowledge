@@ -666,17 +666,14 @@ fn write_stdio_tool(
         | StdioTool::NotebookList
         | StdioTool::NotebookRead
         | StdioTool::Rules => {
-            let mut sending = false;
             let result = governed_read(host, tool, request, arguments, &mut |payload, check| {
                 let frame = tool_frame(id, payload, false)?;
-                check()?;
-                sending = true;
                 crate::mcp_native::write_admitted(output, &frame, check)
             });
             match result {
                 Ok(()) => return Ok(()),
-                // Never append an error envelope to a partial response.
-                Err(error) if sending => return Err(error),
+                // Transport errors are fatal even before the first successful write.
+                Err(error) if error.is::<crate::mcp_native::DeliveryFailed>() => return Err(error),
                 Err(error) => Err(crate::mcp_native::notebook_error_code(&error).into()),
             }
         }
@@ -696,7 +693,9 @@ fn write_stdio_tool(
                     ErrorCode::ConfirmationRequired => "Native owner confirmation is required",
                     ErrorCode::Unsupported if tool == StdioTool::ProposalDraft => "Drafting is unavailable here. With authorization use omni propose.",
                     ErrorCode::Unsupported => "The governed owner is unavailable",
-                    ErrorCode::Indeterminate => "The capture may have been saved. Inspect the local Storage receipt before retrying.",
+                    ErrorCode::Indeterminate if tool == StdioTool::SourceRegister => "The capture may have been saved. Inspect the local Storage receipt before retrying.",
+                    ErrorCode::Indeterminate => "The read could not be verified.",
+                    ErrorCode::Changed => "The input changed meanwhile. Ask again.",
                     _ => "The local stdio operation was refused",
                 }
                 .into();
@@ -705,7 +704,7 @@ fn write_stdio_tool(
         }
     };
     let encoded = tool_frame(id, &serde_json::to_vec(&payload)?, is_error)?;
-    crate::mcp_native::write_admitted(output, &encoded, &|| {
+    crate::mcp_native::write_admitted(output, &encoded, &|_| {
         if let Some(permit) = &permit {
             permit.check().map_err(crate::mcp_native::refusal)?;
         }

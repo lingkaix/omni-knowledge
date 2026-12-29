@@ -308,7 +308,7 @@ impl NativeQueryHost {
             ReplyContent::Search {
                 controller,
                 encoded,
-            } => deliver(encoded, &|| controller.search_result().map(|_| ())),
+            } => deliver(encoded, &|started| controller.check_write(started)),
             ReplyContent::Error { code, .. } => Err(refusal(*code)),
         })
     }
@@ -1134,6 +1134,11 @@ fn run_refresh(
 trait SearchDelivery {
     /// Return the response only while its live scope and retained evidence remain current.
     fn search_result(&self) -> Result<&wire::SearchResult>;
+
+    /// Check output authority. Ordinary file queries have no publication boundary.
+    fn check_write(&self, _started: bool) -> Result<()> {
+        self.search_result().map(|_| ())
+    }
 }
 
 /// Sort the retained BM25 hits by displayed score within each library and preserve original ties.
@@ -1163,6 +1168,11 @@ impl SearchDelivery for NativeQueryController {
 impl SearchDelivery for governed_query::PublishedDelivery {
     fn search_result(&self) -> Result<&wire::SearchResult> {
         self.checked()
+    }
+
+    /// Delegate the first-byte decision to the owner of the ranked revision.
+    fn check_write(&self, started: bool) -> Result<()> {
+        self.check_write(started)
     }
 }
 
@@ -1281,10 +1291,8 @@ impl<'a> NativeQueryReply<'a> {
                 if error.is::<crate::admitted::UnsettledProcessing>() {
                     return Err(error);
                 }
-                let mut checked = Checked {
-                    output,
-                    controller: *controller,
-                };
+                let check = |started| controller.check_write(started);
+                let mut checked = Checked::new(output, &check);
                 serde_json::to_writer(
                     &mut checked,
                     &serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":format!("{error:#}")}],"isError":true}}),
@@ -1307,10 +1315,8 @@ impl<'a> NativeQueryReply<'a> {
         }
         let delivered: Result<()> = (|| {
             native.check().context("preview source after extraction")?;
-            let mut checked = Checked {
-                output,
-                controller: *controller,
-            };
+            let check = |started| controller.check_write(started);
+            let mut checked = Checked::new(output, &check);
             checked.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":")?;
             serde_json::to_writer(&mut checked, id)?;
             checked.write_all(b",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"")?;
@@ -1351,12 +1357,7 @@ impl<'a> NativeQueryReply<'a> {
                 controller,
                 encoded,
             } => {
-                let mut checked = Checked {
-                    output,
-                    controller: *controller,
-                };
-                checked.write_all(encoded)?;
-                checked.flush()?;
+                write_admitted(output, encoded, &|started| controller.check_write(started))?;
             }
             ReplyContent::Error {
                 cause,
@@ -1377,12 +1378,12 @@ impl<'a> NativeQueryReply<'a> {
         id: &serde_json::Value,
         legacy: bool,
     ) -> Result<()> {
-        match &mut self.content {
+        let response = match &mut self.content {
             ReplyContent::Search {
                 controller,
                 encoded,
             } => {
-                write_checked(output, *controller, |checked| {
+                let delivery = write_checked(output, *controller, |checked| {
                     checked.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":")?;
                     serde_json::to_writer(&mut *checked, id)?;
                     checked.write_all(b",\"result\":{\"content\":[{\"type\":\"text\",\"text\":")?;
@@ -1407,22 +1408,27 @@ impl<'a> NativeQueryReply<'a> {
                     }
                     checked.write_all(b",\"isError\":false}}\n")?;
                     Ok(())
-                })?;
+                });
+                match delivery {
+                    Ok(()) => return Ok(()),
+                    Err(error) if error.is::<DeliveryFailed>() => return Err(error),
+                    Err(error) => {
+                        query_error_response(self.request_id.clone(), code(&error), None, &error)
+                    }
+                }
             }
             ReplyContent::Error {
                 cause,
                 code,
                 method,
-            } => {
-                let response = query_error_response(self.request_id.clone(), *code, *method, cause);
-                serde_json::to_writer(
-                    &mut *output,
-                    &serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":serde_json::to_string(&response)?}],"structuredContent":response,"isError":true}}),
-                )?;
-                output.write_all(b"\n")?;
-                output.flush()?;
-            }
-        }
+            } => query_error_response(self.request_id.clone(), *code, *method, cause),
+        };
+        serde_json::to_writer(
+            &mut *output,
+            &serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":serde_json::to_string(&response)?}],"structuredContent":response,"isError":true}}),
+        )?;
+        output.write_all(b"\n")?;
+        output.flush()?;
         Ok(())
     }
     /// Write complete labelled SearchResult data for an explicitly canonical CLI request.
@@ -1593,22 +1599,11 @@ pub fn run_governed(
 pub(crate) fn write_admitted(
     output: &mut impl Write,
     bytes: &[u8],
-    check: &dyn Fn() -> Result<()>,
+    check: &dyn Fn(bool) -> Result<()>,
 ) -> Result<()> {
-    for mut chunk in bytes.chunks(16 * 1024) {
-        while !chunk.is_empty() {
-            check()?;
-            match output.write(chunk) {
-                Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
-                Ok(written) => chunk = &chunk[written..],
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error.into()),
-            }
-        }
-    }
-    check()?;
-    output.flush()?;
-    Ok(())
+    let mut checked = Checked::new(output, check);
+    let result = checked.write_all(bytes).and_then(|()| checked.flush());
+    checked.finish(result.map_err(Into::into))
 }
 
 /// Projects a fixed data-budget reason into either local Query response.
@@ -1639,10 +1634,10 @@ pub fn error_response(
         result: wire::Result::Error {
             error: wire::ServiceError {
                 code,
-                message: if code == wire::ErrorCode::Busy {
-                    "Native query is waiting for resources"
-                } else {
-                    "Native query refused"
+                message: match code {
+                    wire::ErrorCode::Busy => "Native query is waiting for resources",
+                    wire::ErrorCode::Changed => "The query input changed meanwhile. Ask again.",
+                    _ => "Native query refused",
                 }
                 .into(),
                 retryable: code == wire::ErrorCode::Busy,
@@ -1662,25 +1657,69 @@ fn write_checked<W: Write>(
     controller: &dyn SearchDelivery,
     encode: impl FnOnce(&mut io::BufWriter<Checked<'_, W>>) -> Result<()>,
 ) -> Result<()> {
-    let mut staged = io::BufWriter::with_capacity(16 * 1024, Checked { output, controller });
+    let check = |started| controller.check_write(started);
+    let mut staged = io::BufWriter::with_capacity(16 * 1024, Checked::new(output, &check));
     let result = encode(&mut staged).and_then(|()| staged.flush().map_err(Into::into));
     // Drop any undelivered bytes after an error without an implicit second delivery attempt.
-    let _ = staged.into_parts();
-    result
+    let (checked, _) = staged.into_parts();
+    checked.finish(result)
 }
 
-/// Checks current source ownership and versions before each output chunk.
+/// A transport error or an incomplete frame cannot be followed by a refusal frame.
+#[derive(Debug)]
+pub(crate) struct DeliveryFailed;
+impl std::fmt::Display for DeliveryFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("native output delivery failed")
+    }
+}
+
+/// Check the current owner at the real destination, not at a serializer's staging buffer.
 struct Checked<'a, W> {
     output: &'a mut W,
-    controller: &'a dyn SearchDelivery,
+    check: &'a dyn Fn(bool) -> Result<()>,
+    started: bool,
+    refusal: Option<anyhow::Error>,
+}
+impl<'a, W> Checked<'a, W> {
+    /// Start with no bytes delivered. The owner checks each actual attempt and flush.
+    fn new(output: &'a mut W, check: &'a dyn Fn(bool) -> Result<()>) -> Self {
+        Self {
+            output,
+            check,
+            started: false,
+            refusal: None,
+        }
+    }
+
+    /// Retain a typed pre-output refusal across IO and serializer error conversions.
+    fn admit(&mut self) -> io::Result<()> {
+        (self.check)(self.started).map_err(|error| {
+            if self.started {
+                return io::Error::other(error);
+            }
+            self.refusal = Some(error);
+            io::Error::other("native output refused before delivery")
+        })
+    }
+
+    /// Only an actual owner refusal before any progress can replace the intended frame.
+    fn finish(self, result: Result<()>) -> Result<()> {
+        match self.refusal {
+            Some(error) => Err(error),
+            None => result.context(DeliveryFailed),
+        }
+    }
 }
 impl<W: Write> Write for Checked<'_, W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.controller.search_result().map_err(io::Error::other)?;
-        self.output.write(&bytes[..bytes.len().min(16 * 1024)])
+        self.admit()?;
+        let written = self.output.write(&bytes[..bytes.len().min(16 * 1024)])?;
+        self.started |= written > 0;
+        Ok(written)
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.controller.search_result().map_err(io::Error::other)?;
+        self.admit()?;
         self.output.flush()
     }
 }

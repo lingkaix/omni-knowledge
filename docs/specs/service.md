@@ -473,6 +473,8 @@ The frozen `query` tool remains available for its ordinary source search behavio
 `knowledge_notebook-list` takes `library_id` and returns `NotebookPages`. `knowledge_notebook-read` adds `page_id` and optional `revision` and returns `NotebookPageRead`. Both use active visibility and the same publication and current-access checks as the notebook CLI.
 `knowledge_rules` takes `library_id`, a nonempty `paths` array, `role`, `type`, `phase` and optional integer `budget_bytes`. It uses the same scoped selection and result as `omni rules view`.
 A direct read returns the same JSON in text and structured content. If the full encoded response exceeds the control frame, return `budget_exhausted` before any result bytes and keep the session available. Recheck authority through delivery. After partial delivery, stop on failure instead of appending a second response.
+A write interrupted before transferring bytes does not start delivery. Report a pre-output refusal as a typed error, including `changed` if the ranked publication moved before the first byte. Ask the caller to query again. A transport failure ends the session even before the first byte.
+An indeterminate read does not imply a capture. Only `knowledge_source-register` can advise checking for a saved capture.
 The fixed draft tool name grants no mutation or approval. Capture cannot submit a page proposal.
 
 Skill discovery returns each `skillId`, `digest`, and `digestFormat` in `skills`.
