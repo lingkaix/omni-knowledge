@@ -105,7 +105,11 @@ impl CuratorSave {
         library_id: &str,
     ) -> std::result::Result<(KnowledgeBase, LocalHistoryPolicy), CuratorSaveError> {
         let kb = KnowledgeBase::open(root).map_err(|_| CuratorSaveError::Unavailable)?;
-        if kb.root != root.canonicalize().map_err(|_| CuratorSaveError::Unavailable)? {
+        if kb.root
+            != root
+                .canonicalize()
+                .map_err(|_| CuratorSaveError::Unavailable)?
+        {
             return Err(CuratorSaveError::OwnerRequired);
         }
         let policy = select_policy(&kb).map_err(|_| CuratorSaveError::OwnerRequired)?;
