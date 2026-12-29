@@ -20,7 +20,7 @@ use shared::{LIBRARY, RULE, SCHEMA, WORKSPACE, fixture};
 /// The PTY journey owns the temporary roots and invokes native checks in its private environment.
 fn journey(action: &str) {
     let root = tempfile::tempdir().unwrap();
-    home::initialize(root.path());
+    home::initialize(root.path(), &[]);
     let result = Command::new("python3")
         .args([
             "-B",

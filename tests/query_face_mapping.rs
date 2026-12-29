@@ -1,6 +1,8 @@
 //! Real cold CLI/MCP callers mapped to native labelled Query results and refusal data.
 #[path = "support/canonical.rs"]
 mod canonical;
+#[path = "support/okf_home.rs"]
+mod home;
 use omni_knowledge::{CONFIG_FILE, KnowledgeBase};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -18,18 +20,22 @@ struct Fixture {
     id: String,
 }
 impl Fixture {
-    /// Seed through the actual CLI init, then reconcile the static native corpus once.
-    fn new() -> Self {
+    /// Isolate the process before selecting a library setup.
+    fn empty() -> Self {
         let directory = tempfile::tempdir().unwrap();
         for name in ["process-home", "os-cache", "temporary"] {
             fs::create_dir(directory.path().join(name)).unwrap();
         }
         let root = directory.path().join("library");
-        let mut fixture = Self {
+        Self {
             directory,
             root,
             id: String::new(),
-        };
+        }
+    }
+    /// Seed through the actual CLI init, then reconcile the static native corpus once.
+    fn new() -> Self {
+        let mut fixture = Self::empty();
         fixture.initialize(&fixture.root);
         let kb = KnowledgeBase::open(&fixture.root).unwrap();
         fixture.id = kb.config.library_id.clone().unwrap();
@@ -519,9 +525,8 @@ fn query(id: &str, keywords: &[&str], methods: &[&str], tags: &[&str], sensitive
         "budget":{"max_files":1000,"max_bytes":"67108864","max_millis":60000,"max_memory_bytes":"536870912"},"image_query":null}})
 }
 
-/// The title approved on the controlling terminal belongs to the registered source annotation.
-#[test]
-fn registered_summary_keeps_the_approved_title() {
+/// Approve one exact summary on a private terminal and return the registration receipt.
+fn register_summary(fixture: &Fixture, title: &str, content: &str) -> Value {
     // Leave both protocol pipes intact and answer only this synthetic terminal's fresh challenge.
     const TERMINAL: &str = r#"
 import fcntl, os, pty, re, select, subprocess, sys, termios, time
@@ -553,9 +558,6 @@ finally:
     os.close(slave)
     os.close(master)
 "#;
-    let fixture = Fixture::new();
-    let title = "Approved heading";
-    let content = "A separate summary body.";
     let mut command = Command::new("python3");
     fixture.environment(&mut command);
     command
@@ -576,11 +578,88 @@ finally:
     );
     session.finish();
     assert_eq!(reply["result"]["isError"], false, "{reply}");
-    let receipt = &reply["result"]["structuredContent"];
+    reply["result"]["structuredContent"].clone()
+}
+
+/// The title approved on the controlling terminal belongs to the registered source annotation.
+#[test]
+fn registered_summary_keeps_the_approved_title() {
+    let fixture = Fixture::new();
+    let title = "Approved heading";
+    let content = "A separate summary body.";
+    let receipt = register_summary(&fixture, title, content);
     let id = receipt["sourceId"].as_str().unwrap();
     let (pointer, annotation) = canonical::pointer(&fixture.root);
     assert_eq!(pointer, fixture.root.join(format!("sources/{id}.md")));
     assert_eq!(annotation["title"], title);
+}
+
+impl knowledge_local::LocalReadPolicy for home::Policy {
+    /// Inspect the notebook's stored identities independently of its corpus selection.
+    fn decide(&self) -> knowledge_local::ReadDecision {
+        knowledge_local::ReadDecision::Admit(knowledge_local::CurrentAdmission {
+            library_id: home::LIBRARY.into(),
+            mount_id: None,
+            revision: 0,
+            locality: knowledge_local::LocalityPremise::OrdinaryLocal,
+            outside_scope: vec![],
+        })
+    }
+}
+
+/// A direct capture tracks just the approved original through a later filtered index.
+#[test]
+fn excluded_capture_keeps_its_identity_without_expanding_search() {
+    let mut fixture = Fixture::empty();
+    home::initialize(fixture.directory.path(), &["raw"]);
+    fixture.id = home::LIBRARY.into();
+    let root = &fixture.root;
+    let token = "capturewitness";
+    fs::write(root.join("raw/sibling.md"), token).unwrap();
+    fs::create_dir(root.join("pages")).unwrap();
+    fs::write(root.join("pages/visible.md"), token).unwrap();
+
+    let receipt = register_summary(&fixture, "Approved heading", token);
+    let id = receipt["sourceId"].as_str().unwrap();
+    let path = receipt["path"].as_str().unwrap();
+    assert!(path.starts_with("raw/"));
+    assert_eq!(fs::read_to_string(root.join(path)).unwrap(), token);
+    assert_eq!(
+        canonical::pointer(root).0,
+        root.join(format!("sources/{id}.md"))
+    );
+
+    fixture.index(root);
+    home::with_preflight(|preflight| {
+        let store =
+            knowledge_storage::Store::open(root, home::LIBRARY, "observer", home::Policy).unwrap();
+        let mount =
+            knowledge_local::LocalMount::open(root, home::LIBRARY, None, home::Policy).unwrap();
+        let state = store.snapshot(&mount, preflight).unwrap();
+        let capture = state
+            .records
+            .iter()
+            .find(|row| row.source_id == id)
+            .expect("filtered index lost the approved identity");
+        assert_eq!(capture.paths, [path]);
+        assert_eq!(
+            capture.availability,
+            knowledge_core::backend::Availability::Available
+        );
+        assert!(
+            !state
+                .records
+                .iter()
+                .any(|row| row.paths.iter().any(|name| name == "raw/sibling.md")),
+            "unapproved sibling was tracked"
+        );
+    });
+
+    let result = fixture.search(&[token, "--mode", "literal"]);
+    assert_eq!(
+        paths(&result, &fixture.id),
+        BTreeSet::from(["pages/visible.md".into()])
+    );
 }
 
 /// Canonical stdio discovers actual selected IDs, preserves its catalog and refuses write widening.

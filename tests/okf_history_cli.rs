@@ -10,7 +10,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 /// Run one isolated publication journey and return the page it emits for YAML inspection.
 fn journey(action: &str) -> String {
     let root = tempfile::tempdir().unwrap();
-    home::initialize(root.path());
+    home::initialize(root.path(), &[]);
     let result = Command::new("python3")
         .args([
             "-B",

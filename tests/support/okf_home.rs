@@ -74,12 +74,8 @@ fn account() -> &'static Account {
     account
 }
 
-/// Establish the marker and the first state together in a private journey directory.
-pub fn initialize(root: &Path) {
-    fs::set_permissions(root, Permissions::from_mode(0o700)).unwrap();
-    let home = root.join("library");
-    fs::create_dir(&home).unwrap();
-    let store = Store::open(&home, LIBRARY, "setup", Policy).unwrap();
+/// Hold the notebook's metadata reservation through one storage operation.
+pub fn with_preflight(operation: impl FnOnce(&Preflight<'_>)) {
     let memory_bytes = 4 << 20;
     let Decision::Ready(mut holding) = account()
         .reserve(
@@ -91,7 +87,7 @@ pub fn initialize(root: &Path) {
         )
         .unwrap()
     else {
-        panic!("notebook initialization unavailable")
+        panic!("notebook reservation unavailable")
     };
     let preflight = Preflight {
         holding: &holding,
@@ -102,22 +98,35 @@ pub fn initialize(root: &Path) {
             max_memory_bytes: memory_bytes,
         },
     };
-    let marker = serde_json::to_vec(&serde_json::json!({
+    operation(&preflight);
+    holding.finish().unwrap();
+}
+
+/// Establish the marker and the first state together in a private journey directory.
+pub fn initialize(root: &Path, exclusions: &[&str]) {
+    fs::set_permissions(root, Permissions::from_mode(0o700)).unwrap();
+    let home = root.join("library");
+    fs::create_dir(&home).unwrap();
+    let store = Store::open(&home, LIBRARY, "setup", Policy).unwrap();
+    let mut marker = serde_json::json!({
         "version": 2, "name": "Shared notebook", "library_id": LIBRARY,
         "text_root": "pages", "mounts": [], "convention_version": "0.3",
         "exposure": {"mode":"off", "sensitive":false, "excluded_paths":[], "transports":[]}
-    }))
-    .unwrap();
+    });
+    if !exclusions.is_empty() {
+        marker["index_exclude"] = serde_json::json!(exclusions);
+    }
+    let marker = serde_json::to_vec(&marker).unwrap();
     let seed = Seed {
         path: "omni-knowledge.json",
         bytes: &marker,
     };
-    assert!(matches!(
-        store.initialize("setup", &[seed], &preflight).unwrap(),
-        InitOutcome::Initialized { .. }
-    ));
-    drop(marker);
-    holding.finish().unwrap();
+    with_preflight(|preflight| {
+        assert!(matches!(
+            store.initialize("setup", &[seed], preflight).unwrap(),
+            InitOutcome::Initialized { .. }
+        ))
+    });
     for directory in ["raw", "sources"] {
         fs::create_dir(home.join(directory)).unwrap();
     }

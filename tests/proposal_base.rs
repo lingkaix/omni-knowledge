@@ -19,7 +19,7 @@ use home::{LIBRARY, Policy};
 
 /// Bind and publish through the same terminal journey as the shared OKF publication tests.
 fn journey(root: &Path, case: &str) -> Vec<u8> {
-    home::initialize(root);
+    home::initialize(root, &[]);
     let result = Command::new("python3")
         .args([
             "-B",
