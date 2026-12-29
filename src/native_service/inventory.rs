@@ -344,7 +344,7 @@ impl NativeLibraryService {
         permit: &Permit,
         text_root: &str,
         context_funding: &InventoryCredit,
-        writing: bool,
+        original: Option<&str>,
     ) -> Result<(
         Store<InventoryPolicy>,
         LocalMount<InventoryPolicy>,
@@ -354,15 +354,20 @@ impl NativeLibraryService {
             matches!(text_root, "pages" | "wiki"),
             "invalid native text layout"
         );
-        let intent = permit.admitted_command().map_err(refused_error)?;
-        anyhow::ensure!(
-            if writing {
-                matches!(intent,wire::Command::Refresh{library_id,..} if library_id==&self.library)
-            } else {
-                matches!(intent,wire::Command::Query{query} if query.library_ids.contains(&self.library))
-            },
-            "actual matching inventory intent required"
-        );
+        let writing = match permit.admitted_command().map_err(refused_error)? {
+            wire::Command::Refresh { library_id, .. } if library_id == &self.library => true,
+            wire::Command::Query { query }
+                if original.is_none() && query.library_ids.contains(&self.library) =>
+            {
+                false
+            }
+            _ => bail!("actual matching inventory intent required"),
+        };
+        if let Some(path) = original {
+            permit
+                .check_path(&self.library, &wire::RelativePath::new(path)?)
+                .map_err(refused_error)?;
+        }
         let lease = owner
             .pin_selection(&self.selection)
             .map_err(refused_error)?;
@@ -443,9 +448,15 @@ impl NativeLibraryService {
             self.library.as_str(),
             None,
             policy.clone(),
-        )?
-        .with_corpus_filter(self.corpus_filter.clone());
+        )?;
         drop(host);
+        // Only the authorized import needs a direct read view. Storage independently binds
+        // the library's rules to all walks, including the one for that import.
+        let mount = if original.is_some() {
+            mount
+        } else {
+            mount.with_corpus_filter(self.corpus_filter.clone())
+        };
         Ok((store, mount, policy))
     }
     /// Bind an existing complete M1 snapshot under actual Query read intent, without filesystem
@@ -500,7 +511,7 @@ impl NativeLibraryService {
             "query inventory read exceeds actual Query budget"
         );
         let (store, mount, policy) =
-            self.inventory_bindings(owner, permit, text_root, &context_funding, false)?;
+            self.inventory_bindings(owner, permit, text_root, &context_funding, None)?;
         let root = mount.root_identity()?;
         let deadline = Instant::now()
             .checked_add(Duration::from_millis(requested.max_millis))
@@ -588,6 +599,20 @@ impl NativeLibraryService {
         context_funding: Holding,
         preflight: &Preflight<'_>,
     ) -> Result<(NativeInventory, Reconciled)> {
+        self.reconcile_selection(owner, permit, text_root, context_funding, preflight, None)
+    }
+
+    /// Bind the corpus, or only the named original for import annotation. The import receipt
+    /// is private to that action and is never an input to corpus publication or search.
+    pub(crate) fn reconcile_selection(
+        &self,
+        owner: &Owner,
+        permit: Permit,
+        text_root: &str,
+        context_funding: Holding,
+        preflight: &Preflight<'_>,
+        original: Option<&str>,
+    ) -> Result<(NativeInventory, Reconciled)> {
         let context_funding = InventoryCredit(Some(context_funding));
         anyhow::ensure!(
             context_funding.remaining()?.memory_bytes >= 1024 * 1024,
@@ -620,23 +645,26 @@ impl NativeLibraryService {
         );
         let verify_bytes = *verification == wire::Verification::FullHash;
         let (store, mount, policy) =
-            self.inventory_bindings(owner, &permit, text_root, &context_funding, true)?;
+            self.inventory_bindings(owner, &permit, text_root, &context_funding, original)?;
         let root = mount.root_identity()?;
-        let reconciled = store.reconcile_local(
-            &mount,
-            ReconcileOptions {
-                verify_bytes,
-                schedule: Schedule::Manual,
-            },
-            preflight,
-        )?;
+        let options = ReconcileOptions {
+            verify_bytes,
+            schedule: Schedule::Manual,
+        };
+        let (reconciled, mut view) = if let Some(path) = original {
+            let target = knowledge_core::data::RelativePath::new(path)?;
+            store.reconcile_original(&mount, &target, options, preflight)?
+        } else {
+            let report = store.reconcile_local(&mount, options, preflight)?;
+            anyhow::ensure!(report.complete, IncompleteInventory);
+            let view = store.snapshot_funded(
+                &mount,
+                preflight,
+                Some((&context_funding, policy.0.context_bytes)),
+            )?;
+            (report, view)
+        };
         permit.check().map_err(refused_error)?;
-        anyhow::ensure!(reconciled.complete, IncompleteInventory);
-        let mut view = store.snapshot_funded(
-            &mount,
-            preflight,
-            Some((&context_funding, policy.0.context_bytes)),
-        )?;
         // Persist deletion coverage after the live prefix without shifting any Query ordinal.
         view.records
             .retain(|r| r.availability == Availability::Available || r.deleted());

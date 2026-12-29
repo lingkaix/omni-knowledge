@@ -29,7 +29,8 @@ The public list and direct reads rely on that admission. The streaming walk and 
 A path equal to an outside scope, or a descendant of one, is refused before lookup.
 A prefix that does not end on a path boundary is not an exclusion (`hidden` does not exclude `hidden-file`).
 
-The native consumer can bind the [library corpus filter](../../docs/specs/storage.md#library-corpus-exclusions) to its inventory view.
+Storage supplies the [library corpus filter](../../docs/specs/storage.md#library-corpus-exclusions) to every tracking walk. Native corpus readers also bind it to their view.
+Direct file actions use the caller's own admitted mount. They can sample one exact target without listing its parent directory.
 The compiler refuses globs that overlap reserved paths and matches protected pages against the manifest's text root.
 `visit_corpus` counts matching entries it prunes before body verification. It descends through matching directories inside the text root.
 Its `CorpusCoverage` distinguishes a finished walk from proof that no file could have moved outside this caller's view.
@@ -55,7 +56,7 @@ A missing final node is an available observation of `Deleted`.
 A symlink or special node is an available observation of `Unsupported`.
 An excluded path is `Unavailable::Denied` before lookup, so denial is not an existence answer.
 `FileIdEvidence` carries the backend and inode only with actual birth time or generation. Device numbers do not qualify stored evidence. The live descriptor checks still enforce root containment.
-`visit_corpus` supplies the live device and inode for grouping links within one listing only. Use `tracking_name` to distinguish an unobserved name from a missing or obstructed one without following a link.
+`visit_corpus` and `tracking_name` supply the live device and inode for grouping links within one listing only. Storage groups names only with birth or generation evidence. Use `tracking_name` to distinguish an unobserved name from a missing or obstructed one without following a link.
 The `test-no-birth` feature lets Storage tests omit qualified evidence on one real mount. It does not change the files or the matching code.
 Linux `statx` birth time is used when the kernel mask includes it. Linux generation is not observed.
 macOS uses `st_birthtime` and nonzero `st_gen`. Zero birth and zero generation stay `None`.

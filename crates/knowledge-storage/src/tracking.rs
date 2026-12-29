@@ -6,7 +6,8 @@ use knowledge_core::{
     data::{ContentDigest, RelativePath},
 };
 use knowledge_local::{
-    CurrentAdmission, LocalMount, LocalReadPolicy, LocalityPremise, ReadDecision, TrackingName,
+    CorpusFilter, CurrentAdmission, LocalMount, LocalReadPolicy, LocalityPremise, ReadDecision,
+    TrackingName,
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -319,6 +320,7 @@ impl State {
                         r.availability,
                         Availability::Available | WITHDRAWN | DELETED
                     )
+                    || (!r.links.is_empty() && r.stat.file_id.is_none())
                     || r.verification != Verification::stored(&r.digest)
                     || (r.availability == Availability::Available
                         && r.names().any(|path| {
@@ -438,6 +440,32 @@ fn watch_error(e: knowledge_local::WatchError) -> Error {
     }
 }
 
+/// Effective library rules for exactly one admitted walk. A named action adds one
+/// direct observation, never a directory or another corpus permission.
+struct Selection<'a, R: LocalReadPolicy> {
+    mount: &'a LocalMount<R>,
+    filter: CorpusFilter,
+    direct: Option<&'a RelativePath>,
+    scope: String,
+    marker: [u64; 7],
+    _memory: Credit,
+}
+impl<R: LocalReadPolicy> Selection<'_, R> {
+    /// Use the same rules for prior names, final checks and projection. Local still enforces
+    /// the account and child-library boundaries on every directly selected name.
+    fn name(&self, path: &RelativePath) -> Result<TrackingName, Error> {
+        if self.direct != Some(path) && self.filter.excludes(path.as_str()) {
+            return Ok(TrackingName::Unobserved);
+        }
+        self.mount.tracking_name(path).map_err(Error::Backend)
+    }
+
+    /// The source stamp includes the size of the exact selected marker.
+    fn marker_bytes(&self) -> u64 {
+        self.marker[1]
+    }
+}
+
 /// Metadata-only access for the removal's already admitted home and exact exclusion revision.
 struct RemovalScope<'a, P: WritePolicy> {
     store: &'a Store<P>,
@@ -472,6 +500,80 @@ impl<P: WritePolicy> Store<P> {
         mount
             .read_scope(p.budget, p.holding)
             .map_err(Error::Backend)
+    }
+
+    /// Open only the marker in this selected home. An absent marker is not an empty rule list.
+    fn tracking_marker(&self) -> Result<(File, [u64; 7]), Error> {
+        let file = native::regular(&self.root, knowledge_core::manifest::MANIFEST_FILE_NAME)?
+            .ok_or(Error::Context)?;
+        let meta = file.metadata().map_err(|_| Error::Io)?;
+        Ok((file, knowledge_local::source_stamp(&meta)))
+    }
+
+    /// Bind the library's actual index rules once for all tracking callers, including implicit
+    /// walks. Reuse a matching paid matcher, but never accept a caller's omission as full coverage.
+    fn selection<'a, R: LocalReadPolicy>(
+        &self,
+        mount: &'a LocalMount<R>,
+        p: &Preflight<'_>,
+        bounds: &Bounds,
+        direct: Option<&'a RelativePath>,
+    ) -> Result<Selection<'a, R>, Error> {
+        /// Only the marker fields that affect the library identity and corpus matcher.
+        #[derive(Deserialize)]
+        struct Rules {
+            library_id: String,
+            text_root: Option<knowledge_core::manifest::TextRoot>,
+            #[serde(default)]
+            index_exclude: Vec<String>,
+        }
+        let scope = self.scope_of(mount, p)?;
+        let (file, marker) = self.tracking_marker()?;
+        if marker[1] > bounds.control() {
+            return Err(Error::Budget);
+        }
+        let rules: Rules = serde_json::from_reader(BufReader::new(file.take(marker[1])))
+            .map_err(|_| Error::Context)?;
+        if rules.library_id != self.library {
+            return Err(Error::Context);
+        }
+        let root = rules
+            .text_root
+            .unwrap_or(knowledge_core::manifest::TextRoot::Wiki);
+        let fingerprint = CorpusFilter::fingerprint_for(&rules.index_exclude, root);
+        let (filter, memory) = if mount.corpus_fingerprint() == fingerprint.as_deref() {
+            (mount.corpus_filter().clone(), Credit::default())
+        } else {
+            if mount.corpus_fingerprint().is_some() {
+                return Err(Error::Context);
+            }
+            let credit = Credit::reserve(CorpusFilter::MEMORY_BYTES)?;
+            let filter =
+                CorpusFilter::compile(&rules.index_exclude, root).map_err(|_| Error::Context)?;
+            (filter, credit)
+        };
+        Ok(Selection {
+            mount,
+            filter,
+            direct,
+            scope,
+            marker,
+            _memory: memory,
+        })
+    }
+
+    /// Reject a changed root, admission or library rule before selecting or installing a view.
+    fn check_selection<R: LocalReadPolicy>(
+        &self,
+        selected: &Selection<'_, R>,
+        p: &Preflight<'_>,
+    ) -> Result<(), Error> {
+        if self.tracking_marker()?.1 != selected.marker
+            || self.scope_of(selected.mount, p)? != selected.scope
+        {
+            return Err(Error::Context);
+        }
+        Ok(())
     }
 
     /// Read one selected state under actual read admission, without creating a lane or granting access to bytes.
@@ -552,20 +654,57 @@ impl<P: WritePolicy> Store<P> {
         options: ReconcileOptions,
         p: &Preflight<'_>,
     ) -> Result<Reconciled, Error> {
+        self.reconcile_selected(mount, options, p, None)
+            .map(|(report, _)| report)
+    }
+
+    /// Reconcile the filtered library and one independently authorized import. Return only the
+    /// import's live row, never an expanded corpus. Supply the action's direct read mount, not a
+    /// corpus reader. A partial walk cannot issue a receipt. The caller still verifies the bytes.
+    pub fn reconcile_original<R: LocalReadPolicy>(
+        &self,
+        mount: &LocalMount<R>,
+        path: &RelativePath,
+        options: ReconcileOptions,
+        p: &Preflight<'_>,
+    ) -> Result<(Reconciled, TrackingSnapshot), Error> {
+        let (report, receipt) = self.reconcile_selected(mount, options, p, Some(path))?;
+        Ok((report, receipt.ok_or(Error::Conflict)?))
+    }
+
+    /// Bind one selection and commit only a complete, revalidated walk under the existing lane.
+    fn reconcile_selected<R: LocalReadPolicy>(
+        &self,
+        mount: &LocalMount<R>,
+        options: ReconcileOptions,
+        p: &Preflight<'_>,
+        direct: Option<&RelativePath>,
+    ) -> Result<(Reconciled, Option<TrackingSnapshot>), Error> {
         let b = Bounds::new(p)?;
         let context = self.gate()?;
-        let scope = self.scope_of(mount, p)?;
+        let receipt_credit = if let Some(path) = direct {
+            self.scoped(path.as_str(), &context)?;
+            if mount.context().mount_id.is_some() || !original_path(path.as_str()) {
+                return Err(Error::Context);
+            }
+            Credit::reserve(2048 + 8 * path.as_str().len() as u64)?
+        } else {
+            Credit::default()
+        };
+        let selection = self.selection(mount, p, &b, direct)?;
         let lane = self.lane()?;
         let file = open_state(&lane.journal)?.ok_or(Error::Recovery)?;
-        let mut state = State::load(Some(&file), &self.library, b.bytes, 0)?;
-        let (mut report, next) = Self::resolve(&state, &file, &b, mount, p, options)?;
+        let mut state = State::load(
+            Some(&file),
+            &self.library,
+            b.bytes - selection.marker_bytes(),
+            0,
+        )?;
+        let (mut report, next) = Self::resolve(&state, &file, &b, &selection, p, options)?;
         let check = || {
             b.check()?;
             self.live(&context)?;
-            if self.scope_of(mount, p)? != scope {
-                return Err(Error::Context);
-            }
-            Ok(())
+            self.check_selection(&selection, p)
         };
         check()?;
         if let Some(next) = next {
@@ -573,7 +712,28 @@ impl<P: WritePolicy> Store<P> {
             state.commit(&lane.journal, check)?;
             report.generation = state.generation;
         }
-        Ok(report)
+        let receipt = if let Some(path) = direct
+            && report.complete
+        {
+            let mut row = state
+                .records
+                .into_iter()
+                .find(|r| r.owns(path.as_str()))
+                .ok_or(Error::Conflict)?;
+            row.stat.path = path.clone();
+            row.links.clear();
+            let record = row.visible(mount)?.ok_or(Error::Context)?;
+            check()?;
+            Some(TrackingSnapshot {
+                records: vec![record],
+                generation: state.generation,
+                file: Some(open_state(&lane.journal)?.ok_or(Error::Recovery)?),
+                _memory: receipt_credit,
+            })
+        } else {
+            None
+        };
+        Ok((report, receipt))
     }
 
     /// Resolve a whole admitted walk in memory. A removal can withdraw its actual occupant before
@@ -582,12 +742,11 @@ impl<P: WritePolicy> Store<P> {
         state: &State,
         file: &File,
         b: &Bounds,
-        mount: &LocalMount<R>,
+        selection: &Selection<'_, R>,
         p: &Preflight<'_>,
         options: ReconcileOptions,
     ) -> Result<(Reconciled, Option<Vec<Record>>), Error> {
-        let remaining = b
-            .bytes
+        let remaining = (b.bytes - selection.marker_bytes())
             .checked_sub(file.metadata().map_err(|_| Error::Io)?.len())
             .ok_or(Error::Budget)?;
         let mut report = Reconciled {
@@ -603,6 +762,7 @@ impl<P: WritePolicy> Store<P> {
             refusals: HashMap::new(),
             _memory: Credit::default(),
         };
+        let mut files = Vec::new();
         let mut groups: BTreeMap<(u64, u64), Vec<StatSnapshot>> = BTreeMap::new();
         let mut space = b.memory / 2;
         let budget = Budget {
@@ -610,23 +770,50 @@ impl<P: WritePolicy> Store<P> {
             max_memory_bytes: b.memory / 4,
             ..p.budget
         };
-        let (listing, coverage) = mount
-            .visit_corpus(budget, p.holding, |entry, key| {
+        let mut observe = |stat: StatSnapshot, key| {
+            space = space
+                .checked_sub(2048 + 8 * stat.path.as_str().len() as u64)
+                .ok_or(BackendError::BudgetExhausted)?;
+            // A live inode alone cannot keep two names together across later partial walks.
+            if stat.file_id.is_some() {
+                groups.entry(key).or_default().push(stat);
+            } else {
+                files.push(vec![stat]);
+            }
+            report.observed += 1;
+            Ok(())
+        };
+        let (listing, coverage) = selection
+            .mount
+            .visit_corpus(&selection.filter, budget, p.holding, |entry, key| {
                 if entry.kind == EntryKind::File && entry.path.as_str() != "omni-knowledge.json" {
-                    let stat = entry.stat.snapshot.ok_or(BackendError::Io)?;
-                    space = space
-                        .checked_sub(2048 + 8 * entry.path.as_str().len() as u64)
-                        .ok_or(BackendError::BudgetExhausted)?;
-                    report.observed += 1;
+                    observe(entry.stat.snapshot.ok_or(BackendError::Io)?, key)?;
                 }
                 Ok(())
             })
             .map_err(Error::Backend)?;
         report.excluded = coverage.excluded;
         b.check()?;
-        let Enumeration::Complete { progress, .. } = listing else {
+        let Enumeration::Complete { mut progress, .. } = listing else {
             return Ok((report, None));
         };
+        // Probe only the named target skipped by the matcher. Never descend into its excluded
+        // directory during enumeration or count this direct observation as full coverage.
+        if let Some(path) = selection.direct
+            && selection.filter.excludes(path.as_str())
+        {
+            progress.bytes_read = progress
+                .bytes_read
+                .checked_add(path.as_str().len() as u64)
+                .ok_or(Error::Budget)?;
+            if progress.examined >= budget.max_files || progress.bytes_read > budget.max_bytes {
+                return Err(Error::Budget);
+            }
+            let TrackingName::File(stat, key) = selection.name(path)? else {
+                return Err(Error::Context);
+            };
+            observe(*stat, key).map_err(Error::Backend)?;
+        }
         report.complete = true;
         // The state, directory entries and body reads share the same input ceiling and deadline.
         let body = Bounds {
@@ -635,14 +822,14 @@ impl<P: WritePolicy> Store<P> {
                 .ok_or(Error::Budget)?,
             ..*b
         };
-        let mut files = groups.into_values().collect::<Vec<_>>();
+        files.extend(groups.into_values());
         for names in &mut files {
             names.sort_unstable_by(|a, b| a.path.as_str().cmp(b.path.as_str()));
         }
         let mut next = reconcile(
             &state.records,
             &files,
-            mount,
+            selection,
             options.verify_bytes.then_some(p),
             &mut report,
             &body,
@@ -708,7 +895,7 @@ impl<P: WritePolicy> Store<P> {
         file: &File,
         path: &str,
         held: &File,
-    ) -> Result<Credit, Error> {
+    ) -> Result<Option<(Credit, [u64; 7])>, Error> {
         let write = self.gate()?;
         self.scoped(path, &write)?;
         let outside_scope = write
@@ -752,7 +939,7 @@ impl<P: WritePolicy> Store<P> {
         // A still-current claim needs only withdrawal, not a new reconciliation of the whole
         // library between two removals in one publication.
         if bound(&state.records)? {
-            return Ok(Credit::default());
+            return Ok(None);
         }
         let scratch = Credit::reserve(ORIGINAL_BUDGET.max_memory_bytes)?;
         let preflight = Preflight {
@@ -760,24 +947,27 @@ impl<P: WritePolicy> Store<P> {
             budget: ORIGINAL_BUDGET,
         };
         let b = Bounds::new(&preflight)?;
+        let target = RelativePath::new(path).map_err(|_| Error::Invalid)?;
+        let selection = self.selection(&mount, &preflight, &b, Some(&target))?;
         let (report, next) = Self::resolve(
             state,
             file,
             &b,
-            &mount,
+            &selection,
             &preflight,
             ReconcileOptions {
                 verify_bytes: false,
                 schedule: Schedule::Manual,
             },
         )?;
+        self.check_selection(&selection, &preflight)?;
         if !report.complete || !bound(next.as_deref().unwrap_or(&state.records))? {
             return Err(Error::Conflict);
         }
         if let Some(next) = next {
             state.records = next;
         }
-        Ok(scratch)
+        Ok(Some((scratch, selection.marker)))
     }
 
     /// Withdraw one live claim before an effect, while retaining all other names and the old descriptor.
@@ -798,26 +988,33 @@ impl<P: WritePolicy> Store<P> {
             return Err(Error::Conflict.into());
         }
         let file = open_state(&lane.journal)?.ok_or(Error::Recovery)?;
-        let _scratch;
         let mut state = State::load(Some(&file), &self.library, u64::MAX, 0)?;
-        if let Some(original) = &held
-            && !knowledge_local::BOOKKEEPING
-                .iter()
-                .any(|dir| Path::new(path).starts_with(dir))
-            && path != "omni-knowledge.json"
+        let walk = if let Some(original) = &held
+            && original_path(path)
             && state
                 .records
                 .iter()
                 .any(|r| r.stat.backend.mount_id.is_none() && r.availability != DELETED)
         {
             check()?;
-            _scratch = self.resolve_removal(&mut state, &file, path, original)?;
-        }
+            self.resolve_removal(&mut state, &file, path, original)?
+        } else {
+            None
+        };
+        let check = || {
+            check()?;
+            if let Some((_, marker)) = &walk
+                && self.tracking_marker()?.1 != *marker
+            {
+                return Err(Error::Context);
+            }
+            Ok(())
+        };
         let matched = state.records.iter().position(|r| r.owns(path));
         let old = if let Some(i) = matched {
             let old = state.records[i].clone();
             state.records[i].withdraw(path);
-            state.commit(&lane.journal, &check)?;
+            state.commit(&lane.journal, check)?;
             Some((i, old))
         } else {
             None
@@ -843,16 +1040,25 @@ impl<P: WritePolicy> Store<P> {
     }
 }
 
+/// A direct observation selects a source, never an annotation, marker or internal name.
+fn original_path(path: &str) -> bool {
+    path != knowledge_core::manifest::MANIFEST_FILE_NAME
+        && !knowledge_local::BOOKKEEPING
+            .iter()
+            .any(|dir| Path::new(path).starts_with(dir))
+}
+
 /// Assign names to IDs in evidence order, never by digest. Retain every displaced ID.
 fn reconcile<R: LocalReadPolicy>(
     old: &[Record],
     files: &[Vec<StatSnapshot>],
-    mount: &LocalMount<R>,
+    selection: &Selection<'_, R>,
     verify: Option<&Preflight<'_>>,
     report: &mut Reconciled,
     b: &Bounds,
     full: bool,
 ) -> Result<Vec<Record>, Error> {
+    let mount = selection.mount;
     let backend = mount.context();
     let names: HashMap<_, _> = files
         .iter()
@@ -894,19 +1100,21 @@ fn reconcile<R: LocalReadPolicy>(
                 candidates.push(i);
                 continue;
             }
-            let sample = mount.tracking_name(path).map_err(Error::Backend)?;
+            let sample = selection.name(path)?;
             match sample {
                 TrackingName::Unobserved => hidden[j].push(path.clone()),
-                TrackingName::File(_) => return Err(Error::Conflict),
+                TrackingName::File(..) => return Err(Error::Conflict),
                 _ => absent.push((path, sample)),
             }
         }
         if claimed[j] || r.availability != Availability::Available {
             continue;
         }
+        // R2 requires a single file at the entry's names and no unobserved claim.
         candidates.sort_unstable();
         candidates.dedup();
-        if let [i] = candidates.as_slice()
+        if hidden[j].is_empty()
+            && let [i] = candidates.as_slice()
             && ids[*i].is_none()
         {
             ids[*i] = Some(j);
@@ -984,15 +1192,15 @@ fn reconcile<R: LocalReadPolicy>(
     // ancestor, a changed obstruction or a substituted file invalidates this whole decision.
     for stat in files.iter().flatten() {
         b.check()?;
-        if !matches!(mount.tracking_name(&stat.path).map_err(Error::Backend)?,
-            TrackingName::File(current) if *current == *stat)
+        if !matches!(selection.name(&stat.path)?,
+            TrackingName::File(current, _) if *current == *stat)
         {
             return Err(Error::Conflict);
         }
     }
     for (path, sample) in absent {
         b.check()?;
-        if mount.tracking_name(path).map_err(Error::Backend)? != sample {
+        if selection.name(path)? != sample {
             return Err(Error::Conflict);
         }
     }

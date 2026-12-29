@@ -59,6 +59,10 @@ Inside the declared text root, the walker still descends through matching direct
 For example, `["logs", "tools", "wiki/**/*.json"]` keeps those entries out of the corpus.
 The files remain in their authored locations and can stay tracked by Git.
 
+Storage binds the selected library's rules to every tracking walk, including walks for capture, import, removal and publication. The caller's access restrictions still apply.
+An authorized action can observe its exact target inside an excluded directory. The target joins the same identity and withdrawal decisions as ordinary observations. Do not list or decide other names there.
+The direct observation does not establish full coverage or add the target to a corpus view. A later filtered scan preserves its ID and notes.
+
 An omitted or empty array uses the default corpus.
 The setting permits up to 64 patterns of at most 256 UTF-8 bytes each.
 Negation, bracket classes, braces, and backslash escapes are unsupported.
@@ -225,8 +229,11 @@ Parent operations exclude child-owned paths; recursive search returns distinct l
 Captured work binds the opened root and library identity; root replacement/removal must not redirect work to an ancestor.
 
 Content digest identifies a byte version; source ID identifies an asset; file ID is move/rename evidence.
+Group hard-link names only with qualified identity. First match the same backend and inode with known matching birth time or generation. Device numbers are not stored evidence.
+Without birth time or generation, each name has its own ID and notes, even when two names currently link to the same file.
 Then match unclaimed live records by a surviving path. In a merge prefer the smallest eligible ID.
-An unobserved recorded link reserves its ID against a different visible file. Keep a linked file at its own unchanged name; never infer a move from size, time or an unqualified inode.
+An unobserved recorded link reserves its ID against a different visible file. Never infer a move from size, time or an unqualified inode.
+If several different files stand at an entry's names and none matches the original by qualified identity, none inherits the ID.
 An ordinary same-path save retains its ID unless the prior loss was observed or either file is identified elsewhere. Deletion and recreation between observations can be indistinguishable from a save.
 An editor that moves the original to a backup leaves the ID with the backup when file evidence identifies it there.
 Across mounts, preserve source identity only for an explicit transfer or confirmed association.

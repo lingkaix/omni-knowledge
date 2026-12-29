@@ -17,6 +17,8 @@ Public types: `omni_knowledge::native_service::{NativeLibraryService, NativeSour
 
 `reconcile_inventory(owner, actual_refresh_permit, native_text_root, context_holding, &Preflight)` consumes the existing M1 Store/LocalMount with the **actual selected directory FDs** and current owner policy/exclusions. Both context and scan scratch are prepaid before inspection; legacy homes require explicit durable library identity upgrade. Actual `StatFirst` remains metadata-only; actual `FullHash` requests bounded verification. Child-owned homes and native bookkeeping are outside the parent source inventory.
 
+For an import, `reconcile_selection` requests a receipt for only the approved name. Storage applies the library's normal exclusions during the walk even when the named original is itself excluded. Only annotation creation consumes that receipt.
+
 `inventory.page(ordinal, budget, holding)` selects records in a single paid, immutable Storage view. Follow `next_offset`, `issue` and `complete` within that view. `newer_available()` signals replacement without changing the selected rows. Only live admitted rows yield `NativeObservedSource` handles. Their credit survives the final dependent delivery.
 A published ordinal is not a locator in another selection. Query looks up the source ID and admitted path in the current live rows before borrowing the page, including when exclusions alone shift its position.
 

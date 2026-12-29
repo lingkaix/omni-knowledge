@@ -63,7 +63,7 @@ fn source(kb: &KnowledgeBase, path: &str, observed_bytes: u64) -> Result<NativeS
     let mut scratch = holding(ORIGINAL_BUDGET.max_memory_bytes, 16 * 1024 * 1024)?;
     let result = (|| {
         let context = holding(2 * 1024 * 1024, 0)?;
-        service.reconcile_inventory(
+        service.reconcile_selection(
             &owner,
             permit.clone(),
             "pages",
@@ -72,61 +72,43 @@ fn source(kb: &KnowledgeBase, path: &str, observed_bytes: u64) -> Result<NativeS
                 holding: &scratch,
                 budget: ORIGINAL_BUDGET,
             },
+            Some(path),
         )
     })();
     scratch.finish()?;
     let (inventory, _) = result?;
-    let mut offset = 0;
-    loop {
-        let funding = holding(2 * 1024 * 1024 + 128 * 1024, 0)?;
-        let page = inventory.page(
-            offset,
-            Budget {
-                max_files: 64,
-                max_bytes: 64 * 1024 * 1024,
-                max_millis: 120000,
-                max_memory_bytes: 2 * 1024 * 1024,
-            },
-            funding,
-        )?;
-        anyhow::ensure!(
-            page.issue().is_none() && !page.newer_available(),
-            "import inventory changed"
-        );
-        let found = page
-            .observations()
-            .find(|row| row.observation().stat.path.as_str() == path);
-        if let Some(observed) = found {
-            let verify_bytes = observed.observation().stat.size_bytes.max(1);
-            anyhow::ensure!(
-                verify_bytes <= allowance,
-                "native verification byte budget exhausted"
-            );
-            let source = service.source_for_observed(
-                &permit,
-                observed,
-                Budget {
-                    max_files: 1,
-                    max_bytes: verify_bytes,
-                    max_millis: 120000,
-                    max_memory_bytes: 4 * 1024 * 1024,
-                },
-            )?;
-            drop(page);
-            return Ok(source);
-        }
-        let next = page.next_offset();
-        let complete = page.complete();
-        let mut funding = page
-            .into_funding()
-            .map_err(|_| anyhow::anyhow!("import inventory page still borrowed"))?;
-        funding.finish()?;
-        anyhow::ensure!(
-            !complete && next > offset,
-            "imported source absent from actual M1 inventory"
-        );
-        offset = next;
-    }
+    let page = inventory.page(
+        0,
+        Budget {
+            max_files: 1,
+            max_memory_bytes: 2 * 1024 * 1024,
+            ..ORIGINAL_BUDGET
+        },
+        holding(2 * 1024 * 1024 + 128 * 1024, 0)?,
+    )?;
+    anyhow::ensure!(
+        page.complete() && page.issue().is_none() && !page.newer_available(),
+        "import inventory changed"
+    );
+    let observed = page
+        .observations()
+        .find(|row| row.observation().stat.path.as_str() == path)
+        .context("imported source absent from its receipt")?;
+    let verify_bytes = observed.observation().stat.size_bytes.max(1);
+    anyhow::ensure!(
+        verify_bytes <= allowance,
+        "native verification byte budget exhausted"
+    );
+    service.source_for_observed(
+        &permit,
+        observed,
+        Budget {
+            max_files: 1,
+            max_bytes: verify_bytes,
+            max_memory_bytes: 4 * 1024 * 1024,
+            ..ORIGINAL_BUDGET
+        },
+    )
 }
 
 /// Create exactly one visible pointer for a newly copied original.

@@ -19,8 +19,8 @@ pub enum TrackingName {
     Missing,
     /// A directory, covering regular file or special node occupies the name or an ancestor.
     Obstructed(u64, u64),
-    /// An actual regular file at the name, never authority to read it.
-    File(Box<StatSnapshot>),
+    /// An actual regular file and its walk-local grouping key, never authority to read it.
+    File(Box<StatSnapshot>, (u64, u64)),
 }
 
 /// Open the observed directory without following substitutions or crossing a library marker.
@@ -66,9 +66,10 @@ impl<P: LocalReadPolicy> LocalMount<P> {
                 Err(e) => return Err(e),
             };
             if parts.peek().is_none() && observed.kind == native::NodeKind::File {
-                return Ok(TrackingName::File(Box::new(snapshot_from(
-                    self, path, &observed,
-                ))));
+                return Ok(TrackingName::File(
+                    Box::new(snapshot_from(self, path, &observed)),
+                    (observed.device, observed.inode),
+                ));
             }
             if parts.peek().is_none() || observed.kind != native::NodeKind::Directory {
                 return Ok(TrackingName::Obstructed(observed.device, observed.inode));
@@ -108,7 +109,13 @@ impl<P: LocalReadPolicy> LocalMount<P> {
         holding: &knowledge_core::admission::Holding,
         mut consume: impl FnMut(ListedEntry) -> Result<(), BackendError>,
     ) -> Result<Enumeration, BackendError> {
-        self.visit_entries(budget, holding, |entry, _| consume(entry), None)
+        self.visit_entries(
+            &self.corpus,
+            budget,
+            holding,
+            |entry, _| consume(entry),
+            None,
+        )
     }
 
     /// Counts only pruned corpus exclusions encountered by this walk, including one per
@@ -117,18 +124,20 @@ impl<P: LocalReadPolicy> LocalMount<P> {
     /// Never persist the pair or use it to compare two listings.
     pub fn visit_corpus(
         &self,
+        filter: &CorpusFilter,
         budget: Budget,
         holding: &knowledge_core::admission::Holding,
         consume: impl FnMut(ListedEntry, (u64, u64)) -> Result<(), BackendError>,
     ) -> Result<(Enumeration, CorpusCoverage), BackendError> {
         let mut coverage = CorpusCoverage::default();
-        let result = self.visit_entries(budget, holding, consume, Some(&mut coverage))?;
+        let result = self.visit_entries(filter, budget, holding, consume, Some(&mut coverage))?;
         Ok((result, coverage))
     }
 
     /// Streams the selected corpus and records each pruned entry before lookup or descent.
     fn visit_entries(
         &self,
+        filter: &CorpusFilter,
         budget: Budget,
         holding: &knowledge_core::admission::Holding,
         mut consume: impl FnMut(ListedEntry, (u64, u64)) -> Result<(), BackendError>,
@@ -151,7 +160,7 @@ impl<P: LocalReadPolicy> LocalMount<P> {
             }
             Gate::Refuse(e) => return Err(e),
         };
-        coverage.full = self.corpus_fingerprint().is_none()
+        coverage.full = filter.fingerprint().is_none()
             && a.outside.iter().all(|p| BOOKKEEPING.contains(&p.as_str()));
         if !budget_allows_start(budget) || budget.max_memory_bytes < FRAME_RESERVE {
             return Ok(partial(
@@ -239,8 +248,8 @@ impl<P: LocalReadPolicy> LocalMount<P> {
                     if outside(path.as_str(), &a.outside) {
                         continue;
                     }
-                    let matches_rule = self.corpus_excludes(path.as_str());
-                    if matches_rule && !self.corpus.protects_descendants(path.as_str()) {
+                    let matches_rule = filter.excludes(path.as_str());
+                    if matches_rule && !filter.protects_descendants(path.as_str()) {
                         coverage.excluded += 1;
                         continue;
                     }

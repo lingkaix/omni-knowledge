@@ -99,7 +99,8 @@ The local adapter supplies admitted full-source verification, admitted stat-firs
 ## File State
 
 `tracking` alone reads and replaces `journal/tracking.json`. It is authoritative, not cache data.
-`Store::reconcile_local` groups current hard links and assigns one ID per file. It uses qualified file evidence before matching unclaimed names. Equal bytes never transfer an ID.
+`Store::reconcile_local` groups hard links only when birth time or generation qualifies the inode. Without that evidence each name has a separate ID and separate notes.
+It matches qualified file evidence before unclaimed names. Several competing files without an evidence winner cannot inherit one ID. Equal bytes never transfer an ID.
 The state contains the library ID, generation and records sorted by source ID. The first name is the stat path. `links` holds the remaining names in order. A nullable digest belongs to that stat.
 `Reconciled` reports failed and deferred body checks for the call. Its paid refusal list prevents an extractor from retrying a denied read during the same refresh. A change in the caller's budget does not change the stored digest or generation.
 Unobserved names reserve their ID. A confirmed vacancy ends the name's claim even without full coverage. Only full coverage can retire the ID.
@@ -107,7 +108,9 @@ Writers share the home lane. They sync and rename a whole replacement only on ch
 A nonempty operation stream without file state requires conversion or restoration. The product does not decode old tracking streams.
 `Store::snapshot` reads an immutable descriptor under live selection and exclusion checks. The consumer retains the paid view and checks for a newer selection before continuing. The state size, not the number of past runs, determines working memory.
 `Store::with_tracking_effect` protects explicit creates and removals. It accepts owned originals outside `raw/` under explicit original-write admission, without changing the publication path list.
-A removal uses the same matching rules under the same lane before it withdraws the actual held file. The metadata walk uses the writer's current exclusions and does not read source bodies.
+A removal uses the same matching rules under the same lane before it withdraws the actual held file. Its metadata walk does not read source bodies.
+Every walk checks the selected marker and applies `index_exclude` in addition to the caller's access restrictions. An excluded target of a direct action joins that walk by its exact name. Its siblings remain unobserved.
+`Store::reconcile_original` returns only the imported name's row for pointer creation. It does not add that name to the corpus. A direct `snapshot` follows its own read admission and can inspect tracked originals outside the corpus.
 A missing last claim remains unavailable until complete reconciliation proves the result. A deleted ID is not a candidate for name matching.
 If a stop precedes removal, an untouched original can recover its ID only with birth or generation evidence. Otherwise its old ID stays deleted and the file gets a new ID.
 

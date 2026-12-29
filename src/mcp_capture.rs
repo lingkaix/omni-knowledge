@@ -332,9 +332,11 @@ impl ApprovedCapture<'_> {
             .import_copy(&self.stage_id, &source, self.relative.as_str(), preflight)
             .map_err(|_| ErrorCode::Indeterminate)?;
         let finish = || -> Result<Value, ErrorCode> {
-            let scan = store
-                .reconcile_local(
+            let raw_path = StoragePath::new(&imported.path).map_err(|_| ErrorCode::Internal)?;
+            let (_, view) = store
+                .reconcile_original(
                     &mount,
+                    &raw_path,
                     ReconcileOptions {
                         verify_bytes: true,
                         schedule: Schedule::Manual,
@@ -342,23 +344,11 @@ impl ApprovedCapture<'_> {
                     preflight,
                 )
                 .map_err(storage_error)?;
-            if !scan.complete {
+            store.check_view(&view).map_err(storage_error)?;
+            let [observed] = view.records.as_slice() else {
                 return Err(ErrorCode::Indeterminate);
-            }
-            let view = store.snapshot(&mount, preflight).map_err(storage_error)?;
-            if view.generation != scan.generation {
-                return Err(ErrorCode::Changed);
-            }
-            let observed = view
-                .records
-                .iter()
-                .find(|r| {
-                    r.availability == knowledge_core::backend::Availability::Available
-                        && r.stat.path.as_str() == imported.path
-                })
-                .ok_or(ErrorCode::Indeterminate)?;
+            };
             let source_id = &observed.source_id;
-            let raw_path = StoragePath::new(&imported.path).map_err(|_| ErrorCode::Internal)?;
             let confirmed = mount
                 .verify(
                     &raw_path,

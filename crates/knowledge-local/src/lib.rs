@@ -242,6 +242,11 @@ impl<P: LocalReadPolicy> LocalMount<P> {
         self.corpus.excludes(path)
     }
 
+    /// Reuse the caller's paid matcher only after checking it against the selected home marker.
+    pub fn corpus_filter(&self) -> &CorpusFilter {
+        &self.corpus
+    }
+
     /// Returns the compiled rules' identity for the bound corpus view.
     pub fn corpus_fingerprint(&self) -> Option<&str> {
         self.corpus.fingerprint()
