@@ -413,12 +413,25 @@ fn save_requires_a_native_session_bound_to_the_exact_request() {
             let draft = format!("{}!", fixture.base_text);
             let message = fixture.message(PAGE, &fixture.base, &draft);
             let before = fixture.journal();
+            // A capability probe cannot approve a save or change accepted state.
+            use omni_knowledge::publication::CuratorSave;
+            let foreign = "018fd2fb-90e5-7000-8000-000000000001";
+            assert!(!CuratorSave::can_bind(&fixture.home, foreign, PAGE));
+            assert!(!CuratorSave::can_bind(
+                &fixture.home,
+                &fixture.library,
+                "../cited"
+            ));
+            assert!(CuratorSave::can_bind(&fixture.home, &fixture.library, PAGE));
+            refuses(&answer(&bridge, &message), "owner_required");
+            assert_eq!(fixture.journal(), before);
+            assert_eq!(fixture.accepted("probe-head"), vec![fixture.base.clone()]);
             let forged = json!({"op":"bind_curator", "save":message}).to_string();
             assert!(ui_bridge::answer(&bridge, &forged).is_none());
             refuses(&answer(&bridge, &message), "owner_required");
 
             let mut other_library = message.clone();
-            other_library["library_id"] = json!("018fd2fb-90e5-7000-8000-000000000001");
+            other_library["library_id"] = json!(foreign);
             assert!(ui_bridge::bind_curator(&mut bridge, &other_library.to_string()).is_err());
             let edits = [
                 ("library_id", other_library["library_id"].clone()),
