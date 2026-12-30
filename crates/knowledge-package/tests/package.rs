@@ -48,7 +48,6 @@ fn open_account() -> Session {
             directory,
             Configuration {
                 memory_bytes: Some(16 * 1024 * 1024),
-                storage_bytes: Some(256 * 1024 * 1024),
             },
             Scheduling {
                 max_pending: 8,
