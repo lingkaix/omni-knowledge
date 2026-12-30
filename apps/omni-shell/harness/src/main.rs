@@ -15,6 +15,10 @@ use std::time::{Duration, Instant};
 fn main() {
     let mut args = env::args().skip(1);
     match args.next().as_deref() {
+        Some("--publish-intervening") => {
+            publish_intervening(Path::new(&args.next().expect("private fixture")));
+            return;
+        }
         Some("--init-packaged") => {
             init_packaged(Path::new(&args.next().expect("private fixture")));
             return;
@@ -1191,7 +1195,8 @@ fn render_click_controlled(
             && snap.shown.history.contains(history_marker)
         {
             if width == 600 {
-                writeln!(input, "{}", serde_json::json!({"inspectFacts": true})).expect("open and close Facts");
+                writeln!(input, "{}", serde_json::json!({"inspectFacts": true}))
+                    .expect("open and close Facts");
                 snap = read_snap(&mut lines);
                 assert_eq!(snap.shown.layout, "600:overlay");
             }
@@ -1580,6 +1585,41 @@ fn show_page_meta() {
     let _ = fs::remove_dir_all(&work);
 }
 
+/// Build the known mixed-ending page for the two packaged publications.
+fn packaged_text(id: &str) -> String {
+    fixture_text(id)
+        .replace("x-kept: yes\n", "x-kept: yes\ntags: [alpha, beta]\n")
+        .replace(
+            "second line\n",
+            "quartztrail e\u{301}  \nFirst line\r\nSecond line\nLast line",
+        )
+}
+
+/// Publish only over the disposable editor's exact first save while its second draft is open.
+/// Refuse a different root, library, or body before invoking the fixture publisher.
+fn publish_intervening(root: &Path) {
+    let home = root.join("library");
+    let history = root.join("history");
+    assert_eq!(home.canonicalize().unwrap(), home);
+    assert_eq!(history.canonicalize().unwrap(), history);
+    let selected = PathBuf::from(env::var_os("OMNI_HISTORY_ROOT").unwrap());
+    assert_eq!(selected, history);
+    let kb = omni_knowledge::KnowledgeBase::open(&home).unwrap();
+    let id = kb.config.library_id.unwrap();
+    let saved = packaged_text(&id) + "你好";
+    let installed = fs::read_to_string(home.join("pages/one.md")).unwrap();
+    assert_eq!(installed, saved);
+    publish_changes(
+        edit_account(),
+        &home,
+        &history.join(&id),
+        &id,
+        "packaged-intervening",
+        false,
+        &[("pages/one.md", &(saved + " winner"))],
+    );
+}
+
 /// Seed one disposable packaged journey through the same native publication as the editor test.
 /// Return its library ID on stdout so the runner can observe accepted History independently.
 fn init_packaged(root: &Path) {
@@ -1588,7 +1628,11 @@ fn init_packaged(root: &Path) {
     let kb = omni_knowledge::KnowledgeBase::init(&home, "Notebook fixture").unwrap();
     let id = kb.config.library_id.unwrap();
     let history = PathBuf::from(env::var_os("OMNI_HISTORY_ROOT").unwrap());
-    let page = fixture_text(&id).replace("second line\n", "First line\r\nSecond line\nLast line");
+    let page = packaged_text(&id);
+    let other = page
+        .replace("title: One", "title: Two")
+        .replace("[alpha, beta]", "[alpha]")
+        .replace("Last line", "Other result");
     publish_changes(
         edit_account(),
         &home,
@@ -1598,7 +1642,11 @@ fn init_packaged(root: &Path) {
         true,
         &[
             ("pages/one.md", &page),
-            ("pages/index.md", "---\nokf_version: \"0.2\"\n---\n# Notebook\n"),
+            ("pages/two.md", &other),
+            (
+                "pages/index.md",
+                "---\nokf_version: \"0.2\"\n---\n# Notebook\n",
+            ),
             ("pages/log.md", "# Fixture update log\n"),
         ],
     );
@@ -3208,7 +3256,12 @@ fn prove_line_endings(
                     assert_eq!(receipt["op"], "saveText");
                     assert_eq!(receipt["changed"], false);
                     assert_eq!(receipt["content_digest"], hex_sha(case.original.as_bytes()));
-                    writeln!(input, "{}", serde_json::json!({"deliverBatch":[saving,reply]})).expect("save restored draft");
+                    writeln!(
+                        input,
+                        "{}",
+                        serde_json::json!({"deliverBatch":[saving,reply]})
+                    )
+                    .expect("save restored draft");
                 } else {
                     writeln!(input, "{}", save.gesture(&snap, library))
                         .expect("native save with original terminators");

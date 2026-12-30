@@ -53,7 +53,7 @@ def named(label, *, button=False):
             continue
         if label in ("Light", "Dark") and node.get_role() != Atspi.Role.RADIO_BUTTON:
             continue
-        if label in ("Page body", "Search") and not node.get_state_set().contains(Atspi.StateType.EDITABLE):
+        if label in ("Page body", "Search", "Require all tags") and not node.get_state_set().contains(Atspi.StateType.EDITABLE):
             continue
         box = node.get_extents(Atspi.CoordType.SCREEN)
         if box.width > 0 and box.height > 0 and 0 <= box.x < 1440 and 0 <= box.y < 1050:
@@ -83,7 +83,7 @@ def visible(fragment):
     """Require the selected page or status to appear on a non-editable accessibility node."""
     for node in nodes():
         if node.get_role() not in (Atspi.Role.STATIC, Atspi.Role.PARAGRAPH, Atspi.Role.HEADING,
-                                    Atspi.Role.LABEL, Atspi.Role.TEXT, Atspi.Role.STATUS_BAR):
+                                    Atspi.Role.LABEL, Atspi.Role.TEXT, Atspi.Role.STATUS_BAR, Atspi.Role.ALERT):
             continue
         if node.get_state_set().contains(Atspi.StateType.EDITABLE):
             continue
@@ -111,13 +111,69 @@ def engine(name):
     wait(f"IBus engine {name}", lambda: run("ibus", "engine").decode().strip() == name)
 
 
+def pinyin():
+    """Compose the same two syllables with the real input method, without accepting a candidate."""
+    engine("libpinyin")
+    for letter in "nihao":
+        key(letter)
+
+
+def hits():
+    """Return the fixture paths carried by rendered result buttons, not the tree or preview."""
+    return {path for node in nodes() if node.get_role() == Atspi.Role.PUSH_BUTTON
+            for path in ("pages/one.md", "pages/two.md") if (node.get_name() or "").endswith(path)}
+
+
+def search(args):
+    """Compose in the focused field and prove the applied all-tag search drops just one match."""
+    pinyin()
+    key("space")
+    wait("composed Chinese query", lambda: text(named("Search")) == "你好")
+    capture(args, "search-ime")
+    engine("xkb:us::eng")
+    key("ctrl+a")
+    run("xdotool", "type", "quartztrail")
+    key("Return")
+    wait("two keyword results", lambda: hits() == {"pages/one.md", "pages/two.md"})
+    click("Require all tags", button=False)
+    run("xdotool", "type", "alpha,beta")
+    assert hits() == {"pages/one.md", "pages/two.md"}
+    key("Return")
+    wait("applied all-tag results", lambda: visible("Require all tags alpha, beta") and
+         hits() == {"pages/one.md"} and visible("Coverage"))
+    capture(args, "filtered")
+    click("Clear search")
+    wait("browse restored", lambda: named("raw", button=True) and not hits())
+
+
+def conflict(args, home, repo, base, published):
+    """Install an intervening accepted revision and require conflict with the local draft intact."""
+    click("Edit")
+    click("Page body", button=False)
+    key("ctrl+End")
+    engine("xkb:us::eng")
+    key("x")
+    local = published.decode().replace("\r\n", "\n") + "x"
+    wait("new unsaved draft", lambda: text(named("Page body")) == local and visible("Unsaved"))
+    run(args.harness, "--publish-intervening", args.root)
+    winner = accepted(repo)
+    assert winner != base and accepted(repo, winner + "^1") == base
+    expected = published + b" winner"
+    assert run("git", "--git-dir", repo, "show", f"{winner}:pages/one.md") == expected
+    key("ctrl+s")
+    wait("conflict with winning revision", lambda: visible("This page changed.") and visible(winner))
+    assert text(named("Page body")) == local and named("Compare", button=True)
+    assert (home / "pages/one.md").read_bytes() == expected and accepted(repo) == winner
+    capture(args, "conflict")
+
+
 def journey(args, home, repo):
     """Verify reading, keyboard access, edition restrictions and a settled native save."""
     page = home / "pages/one.md"
     original = page.read_bytes()
     base = accepted(repo)
     assert run("git", "--git-dir", repo, "show", f"{base}:pages/one.md") == original
-    assert b"First line\r\nSecond line\nLast line" in original
+    assert original.endswith("quartztrail e\u0301  \nFirst line\r\nSecond line\nLast line".encode())
     click("Settings")
     mode = args.scheme.title()
     click(mode, button=False)
@@ -126,7 +182,7 @@ def journey(args, home, repo):
     key("ctrl+k")
     wait("focused search", lambda: named("Search") and
          named("Search").get_state_set().contains(Atspi.StateType.FOCUSED))
-    key("Escape")
+    search(args)
     click("raw")
     click("note.md")
     wait("raw original", lambda: visible("Unreviewed original"))
@@ -149,15 +205,23 @@ def journey(args, home, repo):
     key("ctrl+End")
     normalized = original.decode().replace("\r\n", "\n")
     wait("complete authored bytes in the editor", lambda: text(named("Page body")) == normalized)
-    engine("libpinyin")
-    # Physical Latin keys must produce Chinese via the actual input method, not a paste.
-    for letter in "nihao":
-        key(letter)
+    pinyin()
+    wait("active preedit before cancellation", lambda: text(named("Page body")).startswith(normalized)
+         and len(text(named("Page body"))) > len(normalized))
     capture(args, "composing")
+    key("Escape")
+    wait("cancelled composition", lambda: text(named("Page body")) == normalized and visible("Unchanged"))
+    pinyin()
     assert accepted(repo) == base and page.read_bytes() == original
     key("space")
     wait("IBus Pinyin composition committed 你好", lambda: text(named("Page body")) == normalized + "你好")
     wait("unsaved state", lambda: visible("Unsaved"))
+    key("ctrl+z")
+    wait("undo of committed composition", lambda: text(named("Page body")) == normalized and visible("Unchanged"))
+    assert accepted(repo) == base and page.read_bytes() == original
+    pinyin()
+    key("space")
+    wait("new committed draft", lambda: text(named("Page body")) == normalized + "你好" and visible("Unsaved"))
     assert accepted(repo) == base and page.read_bytes() == original
     capture(args, "unsaved")
     key("ctrl+s")
@@ -170,6 +234,7 @@ def journey(args, home, repo):
          visible(revision) and visible("Last line你好") and not named("Page body"))
     capture(args, "saved")
     assert accepted(repo) == revision
+    conflict(args, home, repo, revision, expected)
 
 
 def main():
