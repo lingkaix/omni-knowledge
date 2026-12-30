@@ -1167,6 +1167,10 @@ function Workspace({
     }
     scope("navigation");
     const current = scope("preview");
+    if (!selected) {
+      scope("history");
+      setHistory(null);
+    }
     scope("comparison");
     setOpening(true);
     setRecheck(!!selected?.identity?.editable);
@@ -1219,9 +1223,9 @@ function Workspace({
       });
     } catch (error) {
       if (!current(error)) return;
-      if (selected?.node.id === path) {
-        scope("history");
-        setHistory(null);
+      if (!selected || selected.node.id === path) {
+        // A failed read alone cannot distinguish denied History from a damaged repository.
+        void loadHistory(path);
         setSelected(null);
         setEditing(null);
         setReceipt(null);
@@ -1435,6 +1439,11 @@ function Workspace({
           : !settings && (
               <article>
                 <h1>{library}</h1>
+                {history && history.status !== "ok" && (
+                  <p role="status" id="omni-history-status">
+                    {historyLabels[history.status]}
+                  </p>
+                )}
                 <p>Select a page or search the library.</p>
               </article>
             )}
