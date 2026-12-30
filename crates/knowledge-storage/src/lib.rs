@@ -35,6 +35,17 @@ use std::{
     time::Instant,
 };
 
+/// The call that failed during [`Store::apply`], independent of the last proven durable [`Phase`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApplyPhase {
+    /// Record the request and prepare its History candidate.
+    Prepare,
+    /// Install the selected home files.
+    Install,
+    /// Publish through History and verify the result.
+    Publish,
+}
+
 /// Errors never disclose rejected content, native paths or Git stderr.
 /// A retained native History error can own unsettled resources and is deliberately not Copy.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,6 +76,13 @@ pub enum Error {
     Recovery,
     /// Some effects may have happened; never infer rollback or replay automatically.
     Indeterminate,
+    /// An apply error requires inspection even if its immediate cause normally permits retry.
+    ApplyIndeterminate {
+        /// The failing call does not establish which effects completed.
+        phase: ApplyPhase,
+        /// Retain the original error and any unsettled native owner.
+        cause: Box<Error>,
+    },
     /// The one existing process resource account refused admission.
     Admission(knowledge_core::admission::Error),
     /// Actual source backend refusal, never an empty successful observation.
@@ -74,17 +92,47 @@ pub enum Error {
     /// The independently owned local Git seam refused the operation.
     History(knowledge_history::Error),
 }
+impl Error {
+    /// Preserve the cause when home effects make the outcome uncertain.
+    fn indeterminate_at(self, phase: ApplyPhase) -> Self {
+        Self::ApplyIndeterminate {
+            phase,
+            cause: Box::new(self),
+        }
+    }
+
+    /// Before home installation or for a proposal, keep direct refusals distinct.
+    fn tag_unknown(self, phase: ApplyPhase) -> Self {
+        match self {
+            Self::Indeterminate => self.indeterminate_at(phase),
+            other => other,
+        }
+    }
+}
 impl std::fmt::Display for Error {
     /// Format only a fixed classification.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::ApplyIndeterminate { phase, cause } => write!(
+                f,
+                "storage write Indeterminate during {phase:?} ({cause:?}). Inspect the operation before retrying."
+            ),
             Self::History(error) => write!(f, "storage History({error})"),
             Self::OldTracking => f.write_str("This library has old or missing file tracking. Convert or restore the library before use."),
             _ => write!(f, "storage {self:?}"),
         }
     }
 }
-impl std::error::Error for Error {}
+impl std::error::Error for Error {
+    /// Expose the typed cause through History to the exact owner of any unsettled process.
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::ApplyIndeterminate { cause, .. } => Some(cause.as_ref()),
+            Self::History(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 impl From<knowledge_core::admission::Error> for Error {
     /// Preserve typed memory/wait/account errors without input reflection.
     fn from(e: knowledge_core::admission::Error) -> Self {
@@ -602,12 +650,16 @@ impl<P: WritePolicy> Store<P> {
         expected: &[Expected],
         scope: &Scope<'_>,
     ) -> Result<Inspection, Error> {
-        let prepared = self.prepare(history, request, expected, scope)?;
+        let prepared = self
+            .prepare(history, request, expected, scope)
+            .map_err(|error| error.tag_unknown(ApplyPhase::Prepare))?;
         if !prepared.newly_prepared {
             return Ok(prepared);
         }
         if matches!(request.destination, Destination::Proposal { .. }) {
-            return self.publish(history, &request.operation_id, scope);
+            return self
+                .publish(history, &request.operation_id, scope)
+                .map_err(|error| error.tag_unknown(ApplyPhase::Publish));
         }
         match self.install(history, &request.operation_id, scope) {
             Ok(_) => {}
@@ -620,10 +672,10 @@ impl<P: WritePolicy> Store<P> {
                     git: None,
                 });
             }
-            Err(_) => return Err(Error::Indeterminate),
+            Err(error) => return Err(error.indeterminate_at(ApplyPhase::Install)),
         }
         self.publish(history, &request.operation_id, scope)
-            .map_err(|_| Error::Indeterminate)
+            .map_err(|error| error.indeterminate_at(ApplyPhase::Publish))
     }
     /// Persist visible normalized intent/candidates and prepare real Git BEFORE any home replacement.
     /// An existing operation is inspected rather than replayed; differing normalized intent refuses.
