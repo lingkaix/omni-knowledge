@@ -689,7 +689,7 @@ fn governed_grep_preserves_page_and_original_locations() {
     };
     check("item[0-9]+", &["item42", "item7"]);
     check("Z{700}", &[&long]);
-    check("^title:.*", &["title:"]);
+    check("^title: (PassageHeaderOnly|OriginalOnly)$", &["title:"]);
 }
 
 /// Prove the governed hit contract carries exact page evidence without widening source access.
