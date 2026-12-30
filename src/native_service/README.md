@@ -10,6 +10,10 @@ If a version changed, the existing eligible-source path computes statistics for 
 For a literal word or phrase, the scan can prove absence in the verified representation before invoking the kernel.
 This includes a capped prefix, with partial extraction coverage retained.
 The kernel checks possible matches and other patterns, and the controller applies the existing metadata fallback.
+For literal and regex hits, `bm25_excerpt` uses the admitted Markdown body boundary without moving the occurrence.
+A header match retains its location as a metadata observation with no snippet. A filename fallback has no location.
+A body match shows only the bounded kernel match, not the search expression. The locator still covers the full match.
+Published pages and included originals use their admitted bytes. Local scans read the bounded header once per retained Markdown file in each scan.
 
 Public types: `omni_knowledge::native_service::{NativeLibraryService, NativeSource, NativeProcessing, NativeJobPlan}`. Runtime/authority types remain in `omni_service::{runtime,authority}`. This is an additive native SDK surface, NOT another wire command, scheduler, pool, permission DTO, or competing writer.
 

@@ -1,6 +1,7 @@
 //! Body-only presentation of admitted lexical evidence.
 
 use anyhow::Result;
+use omni_service::EvidenceKind;
 use std::ops::Range;
 
 /// Maximum bytes retrieved beyond the bounded Markdown header for an excerpt.
@@ -22,6 +23,24 @@ pub(super) fn body_offset(text: &str) -> Option<usize> {
         }
     }
     None
+}
+
+/// Present a literal or regex occurrence at its original representation byte offset.
+/// The kernel preview contains only matched bytes, possibly a bounded prefix.
+/// Withhold it if the match starts in front matter or the body boundary is not proved.
+pub(super) fn scan_excerpt(
+    start: u64,
+    body: Option<usize>,
+    matched: &str,
+) -> (String, EvidenceKind) {
+    if body.is_some_and(|offset| start >= offset as u64) {
+        (
+            matched.chars().take(500).collect(),
+            EvidenceKind::VerifiedMatch,
+        )
+    } else {
+        (String::new(), EvidenceKind::MetadataObservation)
+    }
 }
 
 /// Remove a final partial line from a preview that ended before the original EOF.

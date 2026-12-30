@@ -2992,7 +2992,7 @@ impl NativeScanRun {
                         start,
                         end,
                         snippet: hit.snippet.chars().take(500).collect(),
-                        metadata: false,
+                        metadata: start.is_none(),
                         representation_digest: source.representation_digest.clone(),
                         processor: hit.processor,
                         source_digest: hit.digest,
@@ -3226,14 +3226,14 @@ impl NativeScanRun {
         Ok((self.query, self.claim))
     }
 }
+/// Shift only text matches by the partition origin. Identity offsets are not tape coordinates.
 fn shifted_span(locator: &knowledge_retrieval::Locator, origin: u64) -> (Option<u64>, Option<u64>) {
     match locator {
-        knowledge_retrieval::Locator::Text { start, end, .. }
-        | knowledge_retrieval::Locator::Title { start, end, .. }
-        | knowledge_retrieval::Locator::Metadata { start, end, .. } => (
+        knowledge_retrieval::Locator::Text { start, end, .. } => (
             Some(start.saturating_add(origin)),
             Some(end.saturating_add(origin)),
         ),
+        _ => (None, None),
     }
 }
 use std::collections::BTreeSet;
@@ -4302,6 +4302,8 @@ fn capture_scan(
     }
     Ok(DeliveryList { ids, files })
 }
+/// Map a retained file's occurrences without shifting lines or displaying header bytes.
+/// Propagate source, budget and tape failures rather than reporting unverified passages.
 fn scan_wire_evidence(
     run: &NativeScanRun,
     source_id: &str,
@@ -4312,33 +4314,52 @@ fn scan_wire_evidence(
     let Some(file) = data.files.get(source_id) else {
         return Ok(Vec::new());
     };
+    let source = data.sources.get(source_id).context("actual scan source")?;
+    let body = if source
+        .part
+        .document
+        .metadata
+        .contains_key("frontmatter_page")
+        && file.occurrences.iter().any(|item| !item.metadata)
+    {
+        with_markdown_body(&run.query, &run.claim, source, |_, _, _, offset| {
+            Ok(Some(offset))
+        })?
+    } else {
+        Some(0)
+    };
     file.occurrences
         .iter()
         .map(|item| {
-            let locator = match (item.start, item.end, item.metadata) {
-                (Some(start), Some(end), false) => {
-                    let source = data.sources.get(source_id).context("actual scan source")?;
-                    representation_locator(
+            let (locator, snippet, kind) = match (item.start, item.end) {
+                (Some(start), Some(end)) => {
+                    let locator = representation_locator(
                         &run.query,
                         &run.claim,
                         source,
                         &item.representation_digest,
                         start,
                         end,
-                    )?
+                    )?;
+                    let (snippet, kind) = crate::native_service::bm25_excerpt::scan_excerpt(
+                        start,
+                        body,
+                        &item.snippet,
+                    );
+                    (locator, snippet, kind)
                 }
-                _ => wire::Locator::Unlocated,
+                _ => (
+                    wire::Locator::Unlocated,
+                    item.snippet.clone(),
+                    wire::EvidenceKind::MetadataObservation,
+                ),
             };
             Ok(wire::Evidence {
                 method,
                 keyword: Some(keyword.to_owned()),
                 locator,
-                snippet: item.snippet.clone(),
-                kind: if item.metadata {
-                    wire::EvidenceKind::MetadataObservation
-                } else {
-                    wire::EvidenceKind::VerifiedMatch
-                },
+                snippet,
+                kind,
                 source_digest: wire::Digest::new(item.source_digest.clone()).ok(),
                 representation_digest: wire::Digest::new(item.representation_digest.clone()).ok(),
                 processor_id: item.processor.clone(),
@@ -4432,16 +4453,15 @@ fn bm25_evidence(run: &NativeBm25Run, hit: &Hit, keyword: &str) -> Result<wire::
     })
 }
 
-/// Select a matching line from the admitted Markdown body and retain its exact tape coordinate.
-fn markdown_bm25_passage(
-    run: &NativeBm25Run,
+/// Lend the verified tape, representation base, bounded prefix and body start to one reader.
+/// Return no excerpt for an unresolved header. Rejoin the claim even on read or selection errors.
+fn with_markdown_body<T>(
+    query: &NativeTupleQuery,
+    claim: &Arc<Claim>,
     source: &NativeQuerySource,
-    scored: Option<&(&str, std::ops::Range<u64>)>,
-    keyword: &str,
-) -> Result<Option<(std::ops::Range<u64>, String)>> {
-    use crate::native_service::bm25_excerpt::{WINDOW, body_offset, complete_lines, passage};
-    let query = &run.query;
-    let claim = &run.claim;
+    select: impl FnOnce(&File, u64, &str, usize) -> Result<Option<T>>,
+) -> Result<Option<T>> {
+    use crate::native_service::bm25_excerpt::{WINDOW, body_offset, complete_lines};
     let mut work = Work::split_claim(
         claim,
         query.key(),
@@ -4451,7 +4471,6 @@ fn markdown_bm25_passage(
         },
     )?;
     let located = (|| {
-        let digest = source.part.representation_digest.as_str();
         let base = source
             .part
             .tape_start
@@ -4484,9 +4503,29 @@ fn markdown_bm25_passage(
         } else {
             prefix
         };
-        let Some(body) = body_offset(prefix).filter(|offset| *offset > 0) else {
-            return Ok(None);
+        let result = match body_offset(prefix).filter(|offset| *offset > 0) {
+            Some(body) => select(&file, base, prefix, body)?,
+            None => None,
         };
+        source.source().check()?;
+        Ok(result)
+    })();
+    work.rejoin(claim, query.key())?;
+    located
+}
+
+/// Select a matching admitted body line with its exact tape coordinate, or propagate read errors.
+fn markdown_bm25_passage(
+    run: &NativeBm25Run,
+    source: &NativeQuerySource,
+    scored: Option<&(&str, std::ops::Range<u64>)>,
+    keyword: &str,
+) -> Result<Option<(std::ops::Range<u64>, String)>> {
+    use crate::native_service::bm25_excerpt::{WINDOW, passage};
+    let query = &run.query;
+    let claim = &run.claim;
+    with_markdown_body(query, claim, source, |file, base, prefix, body| {
+        let digest = source.part.representation_digest.as_str();
         let language = source
             .part
             .document
@@ -4517,17 +4556,12 @@ fn markdown_bm25_passage(
                         .context("Markdown tape offset overflow")?,
                 )?;
                 if let Some(excerpt) = select(std::str::from_utf8(&chunk)?, start)? {
-                    source.source().check()?;
                     return Ok(Some(excerpt));
                 }
             }
         }
-        let excerpt = select(&prefix[body..], body as u64)?;
-        source.source().check()?;
-        Ok(excerpt)
-    })();
-    work.rejoin(claim, query.key())?;
-    located
+        select(&prefix[body..], body as u64)
+    })
 }
 fn metadata_evidence(
     annotations: &NativeQueryAnnotations,

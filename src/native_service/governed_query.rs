@@ -315,6 +315,8 @@ struct Candidate {
     description: String,
     tags: Vec<String>,
     body: Option<String>,
+    /// First byte available for scan excerpts, or `None` for an unresolved header.
+    scan_body_start: Option<usize>,
     digest: wire::Digest,
     size: u64,
     ungoverned: bool,
@@ -788,6 +790,7 @@ fn project(
             tags: row.facts.tags,
             digest: row.digest,
             size: row.content.len() as u64,
+            scan_body_start: bm25_excerpt::body_offset(&row.content),
             body: Some(row.content),
             ungoverned: false,
             notebook,
@@ -1926,7 +1929,7 @@ fn add_bucket(
             .rejoin_processing_scope(&job.claim, job.key())
             .map_err(|_| anyhow::anyhow!("raw source loan rejoin"))?;
         let text = String::from_utf8(bytes).ok();
-        let (title, descriptions, tags, _) = text
+        let (title, descriptions, tags, has_frontmatter) = text
             .as_deref()
             .map(super::inventory::parse_frontmatter_fields)
             .unwrap_or_default();
@@ -1939,6 +1942,11 @@ fn add_bucket(
             path: path.clone(),
             description: descriptions.join("\n"),
             tags,
+            scan_body_start: if has_frontmatter {
+                text.as_deref().and_then(bm25_excerpt::body_offset)
+            } else {
+                Some(0)
+            },
             body: text,
             digest,
             size,
@@ -2198,8 +2206,8 @@ fn kernel_matches(
                         } else {
                             None
                         };
-                        let (locator, snippet, kind) = match body {
-                            Some((locator, snippet)) => {
+                        let (locator, snippet, kind) = match (body, hit.locator) {
+                            (Some((locator, snippet)), _) => {
                                 let kind = if snippet.is_empty() {
                                     wire::EvidenceKind::MetadataObservation
                                 } else {
@@ -2207,15 +2215,29 @@ fn kernel_matches(
                                 };
                                 (locator, snippet, kind)
                             }
-                            None => (
-                                match hit.locator {
-                                    knowledge_retrieval::Locator::Text { start, end, .. } => {
-                                        lines(row, start, end)?
-                                    }
-                                    _ => wire::Locator::Unlocated,
-                                },
+                            (None, knowledge_retrieval::Locator::Text { start, end, .. }) => {
+                                let (snippet, kind) = if method == wire::SearchMethod::Bm25 {
+                                    (
+                                        hit.snippet.chars().take(500).collect(),
+                                        wire::EvidenceKind::VerifiedMatch,
+                                    )
+                                } else {
+                                    bm25_excerpt::scan_excerpt(
+                                        start,
+                                        row.scan_body_start,
+                                        &hit.snippet,
+                                    )
+                                };
+                                (lines(row, start, end)?, snippet, kind)
+                            }
+                            (None, _) => (
+                                wire::Locator::Unlocated,
                                 hit.snippet.chars().take(500).collect(),
-                                wire::EvidenceKind::VerifiedMatch,
+                                if method == wire::SearchMethod::Bm25 {
+                                    wire::EvidenceKind::VerifiedMatch
+                                } else {
+                                    wire::EvidenceKind::MetadataObservation
+                                },
                             ),
                         };
                         entry.evidence.push(wire::Evidence {
