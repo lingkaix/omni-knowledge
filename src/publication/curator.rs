@@ -194,11 +194,6 @@ impl CuratorSave {
             .accepted_snapshot(scope)?
             .ok_or(CuratorSaveError::Unavailable)?;
         let base = snapshot.revision();
-        if base != &self.expected {
-            return Ok(CuratorSaveOutcome::Conflict {
-                current_version: base.clone(),
-            });
-        }
         let path = self.path.as_str();
         let base_body = governed_query::editable_body(
             &snapshot,

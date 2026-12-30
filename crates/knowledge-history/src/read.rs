@@ -403,17 +403,6 @@ impl History {
         if self.reference(ACCEPTED, dir, &call)?.as_ref() != Some(base) {
             return Err(Error::ContextMismatch);
         }
-        // Git can report a damaged object on stderr alongside an apparently successful miss.
-        let query = |args: &[&str], input: &[u8]| -> Result<Vec<u8>, Error> {
-            self.validate()?;
-            let mut command = git_command(&self.repo, dir, self.runtime.git_program(&call)?);
-            command.args(args);
-            let output = self.runtime.execute(command, input, &call)?;
-            if !output.status.success() || !output.stderr.is_empty() {
-                return Err(Error::Git);
-            }
-            Ok(output.stdout)
-        };
         let blob = oid_output(query(&["hash-object", "--stdin"], candidate)?)?;
         let id = blob.as_str();
         let info = query(&["cat-file", "--batch-check"], format!("{id}\n").as_bytes())?;
@@ -671,8 +660,6 @@ impl History {
                 "diff-tree",
                 "--root",
                 "--no-commit-id",
-                "--first-parent",
-                "-m",
                 "-r",
                 "--name-only",
                 "-z",
