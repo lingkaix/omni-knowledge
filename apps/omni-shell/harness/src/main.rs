@@ -1085,6 +1085,8 @@ fn render_click(
     render_click_controlled(dir, library, target, width, Some(expected), "", &mut || {})
 }
 
+/// Render one target under the supplied opening callback and return its observed page state.
+/// Never reuse a profile: Chromium descendants can outlive their parent and its debug port.
 fn render_click_controlled(
     dir: &Path,
     library: &ui_bridge::Library,
@@ -1094,14 +1096,16 @@ fn render_click_controlled(
     history_marker: &str,
     before_click: &mut dyn FnMut(),
 ) -> Shown {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT_PROFILE: AtomicUsize = AtomicUsize::new(0);
     let page = omni_shell_page::document();
     let stub = "<head><script>window.__posts=[];window.nsh={postMessage:function(data){window.__posts.push(String(data));}};</script>";
     let page = page.replacen("<head>", stub, 1);
     let html = dir.join("accepted.html");
     fs::write(&html, page).expect("html");
-    let profile = dir.join("profile-accepted");
-    let _ = fs::remove_dir_all(&profile);
-    fs::create_dir_all(&profile).expect("profile");
+    let render = NEXT_PROFILE.fetch_add(1, Ordering::Relaxed);
+    let profile = dir.join(format!("profile-accepted-{render}"));
+    fs::create_dir(&profile).expect("fresh render profile");
     let chromium = env::var("CHROMIUM").unwrap_or_else(|_| chromium_bin());
     let user_data = format!("--user-data-dir={}", profile.display());
     let window = format!("--window-size={width},800");
