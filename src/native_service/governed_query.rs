@@ -1156,6 +1156,7 @@ impl NotebookOutput {
             expires: self.expires,
         };
         deliver(&self.bytes, &|_| {
+            // A withdrawn permit must take precedence over a changed snapshot.
             job.check()?;
             permit.check().map_err(refused_error)?;
             current.check()?;
