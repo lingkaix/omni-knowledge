@@ -9,6 +9,11 @@ on:
       - 'src/native_service/reader_filters.rs'
       - '.github/workflows/omni-ui-shell.yml'
   workflow_dispatch:
+    inputs:
+      ime_only:
+        description: Add a separate packaged editor input check in both color schemes
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -69,8 +74,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if git grep -nE 'omniAwait|__formId|omni-filter-submit|omniResetLibraryBoundary|query_including_sources|result\["bytes"\] *=' -- \
-            apps/omni-shell/{page,shell}/src 'apps/omni-shell/reader/*.tsx' src/native_service/reader_filters.rs crates/ui-bridge/src/lib.rs
+          if git grep -nE 'omniAwait|__formId|omni-filter-submit|omniResetLibraryBoundary|query_including_sources|delimiterChange|reconstructDraft|pendingCalls|requestScope|result\["bytes"\] *=' -- \
+            apps/omni-shell/{page,shell}/src 'apps/omni-shell/reader/*.ts' 'apps/omni-shell/reader/*.tsx' src/native_service/reader_filters.rs crates/ui-bridge/src/lib.rs
           then exit 1
           else test "$?" -eq 1
           fi
@@ -222,7 +227,13 @@ jobs:
           retention-days: 14
 
   linux-packaged-bridge:
-    name: linux-packaged-bridge
+    name: ${{ matrix.journey == 'ime' && 'linux-packaged-ime' || 'linux-packaged-bridge' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        journey: ${{ fromJSON(inputs.ime_only && '["full","ime"]' || '["full"]') }}
+    env:
+      JOURNEY: ${{ matrix.journey }}
     needs: [linux]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -244,27 +255,31 @@ jobs:
             xvfb libwebkitgtk-6.0-4 libgtk-4-1 ca-certificates file imagemagick xdotool dbus-x11 git \
             python3-gi gir1.2-atspi-2.0 at-spi2-core gsettings-desktop-schemas \
             ibus ibus-gtk4 ibus-libpinyin fonts-noto-cjk
-      - name: Chromium harness
+      - name: Prepare the harness and run Chromium for the full journey
         shell: bash
         run: |
           set -euo pipefail
           unset CARGO_TARGET_DIR
-          # The harness polls DevToolsActivePort in the host temp profile it created.
-          # Ubuntu's chromium apt package is the snap, whose private /tmp hides that file.
-          # The runner already has Google Chrome; do not install the snap.
-          if command -v google-chrome >/dev/null; then
-            export CHROMIUM=google-chrome
-          elif command -v google-chrome-stable >/dev/null; then
-            export CHROMIUM=google-chrome-stable
-          else
-            echo "preinstalled Google Chrome was not found" >&2
-            exit 1
-          fi
           rust=$(python3 -c 'import re; print(re.search(r"^rust = \"([^\"]+)\"", open("mise.toml").read(), re.M)[1])')
           rustup toolchain install "$rust" --profile minimal
           rustup override set "$rust"
-          cargo run --quiet --manifest-path apps/omni-shell/Cargo.toml -p omni-shell-harness | tee "$RUNNER_TEMP/omni-shell-harness.txt"
-          grep -F 'chromium harness showed the typed conflict' "$RUNNER_TEMP/omni-shell-harness.txt"
+          if [[ $JOURNEY == ime ]]; then
+            cargo build --locked --manifest-path apps/omni-shell/Cargo.toml -p omni-shell-harness
+          else
+            # The harness polls DevToolsActivePort in the host temp profile it created.
+            # Ubuntu's chromium apt package is the snap, whose private /tmp hides that file.
+            # The runner already has Google Chrome; do not install the snap.
+            if command -v google-chrome >/dev/null; then
+              export CHROMIUM=google-chrome
+            elif command -v google-chrome-stable >/dev/null; then
+              export CHROMIUM=google-chrome-stable
+            else
+              echo "preinstalled Google Chrome was not found" >&2
+              exit 1
+            fi
+            cargo run --quiet --manifest-path apps/omni-shell/Cargo.toml -p omni-shell-harness | tee "$RUNNER_TEMP/omni-shell-harness.txt"
+            grep -F 'chromium harness showed the typed conflict' "$RUNNER_TEMP/omni-shell-harness.txt"
+          fi
       - name: Launch the packaged ELF under Xvfb
         shell: bash
         run: |
@@ -291,41 +306,46 @@ jobs:
             mkdir -m 700 "$1"
             mkdir -m 700 "$1"/{home,config,data,runtime,cache,tmp,derived,history}
           }
-          reader=$(unpack_shell reader '')
-          editor=$(unpack_shell editor -editor)
-          bin=$reader
-          isolate_window "$RUNNER_TEMP/probe"
-          lib="$RUNNER_TEMP/probe/library"
-          "$harness" --init-fixture "$lib"
-          printf '%s\n' 'bridge raw hello' > "$lib/raw/hello.md"
-          printf '%s\n' 'GOVERNED-BODY-B' > "$lib/pages/home.md"
-          printf '%s\n' 'pointer body' > "$lib/sources/ks_1.md"
-          proof="$RUNNER_TEMP/bridge-proof.txt"
           # Ubuntu 24.04's AppArmor blocks the user namespace bwrap uses for its
           # loopback address. The WebKit sandbox stays enabled.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          xvfb-run -a timeout 60s env \
-            OMNI_BRIDGE_PROOF="$proof" \
-            "$bin" --root "$lib"
-          test -s "$proof"
-          grep -F 'bridge raw hello' "$proof"
-          xvfb-run -a timeout 20s sh -c '
-            "$1" --root "$2" &
-            app=$!
-            sleep 5
-            import -window root "$3"
-            kill "$app" 2>/dev/null || true
-            wait "$app" 2>/dev/null || true
-          ' sh "$bin" "$lib" "$RUNNER_TEMP/omni-packaged-after.png"
-          test -s "$RUNNER_TEMP/omni-packaged-after.png"
-          if grep -F 'GOVERNED-BODY-B' "$proof"; then exit 1; fi
-          if grep -F 'published' "$proof"; then exit 1; fi
-          style="$RUNNER_TEMP/style-proof.txt"
-          xvfb-run -a timeout 60s env \
-            OMNI_STYLE_PROOF="$style" \
-            "$bin" --root "$lib"
-          test -s "$style"
-          python3 - "$style" <<'PYSTYLE'
+          editor=$(unpack_shell editor -editor)
+          editions=(editor)
+          flags=(--ime-only)
+          if [[ $JOURNEY == full ]]; then
+            editions=(reader editor)
+            flags=()
+            reader=$(unpack_shell reader '')
+            bin=$reader
+            isolate_window "$RUNNER_TEMP/probe"
+            lib="$RUNNER_TEMP/probe/library"
+            "$harness" --init-fixture "$lib"
+            printf '%s\n' 'bridge raw hello' > "$lib/raw/hello.md"
+            printf '%s\n' 'GOVERNED-BODY-B' > "$lib/pages/home.md"
+            printf '%s\n' 'pointer body' > "$lib/sources/ks_1.md"
+            proof="$RUNNER_TEMP/bridge-proof.txt"
+            xvfb-run -a timeout 60s env \
+              OMNI_BRIDGE_PROOF="$proof" \
+              "$bin" --root "$lib"
+            test -s "$proof"
+            grep -F 'bridge raw hello' "$proof"
+            xvfb-run -a timeout 20s sh -c '
+              "$1" --root "$2" &
+              app=$!
+              sleep 5
+              import -window root "$3"
+              kill "$app" 2>/dev/null || true
+              wait "$app" 2>/dev/null || true
+            ' sh "$bin" "$lib" "$RUNNER_TEMP/omni-packaged-after.png"
+            test -s "$RUNNER_TEMP/omni-packaged-after.png"
+            if grep -F 'GOVERNED-BODY-B' "$proof"; then exit 1; fi
+            if grep -F 'published' "$proof"; then exit 1; fi
+            style="$RUNNER_TEMP/style-proof.txt"
+            xvfb-run -a timeout 60s env \
+              OMNI_STYLE_PROOF="$style" \
+              "$bin" --root "$lib"
+            test -s "$style"
+            python3 - "$style" <<'PYSTYLE'
           import json
           import sys
           proof = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -335,19 +355,20 @@ jobs:
           assert proof["controlMinHeight"].endswith("px"), proof
           assert float(proof["controlMinHeight"][:-2]) >= 40, proof
           PYSTYLE
-          disconnected="$RUNNER_TEMP/bridge-disconnected.txt"
-          set +e
-          xvfb-run -a timeout 20s env \
-            OMNI_BRIDGE_PROOF="$disconnected" \
-            OMNI_BRIDGE_DISCONNECT=1 \
-            "$bin" --root "$lib"
-          code=$?
-          set -e
-          test "$code" -ne 0
-          test ! -e "$disconnected"
+            disconnected="$RUNNER_TEMP/bridge-disconnected.txt"
+            set +e
+            xvfb-run -a timeout 20s env \
+              OMNI_BRIDGE_PROOF="$disconnected" \
+              OMNI_BRIDGE_DISCONNECT=1 \
+              "$bin" --root "$lib"
+            code=$?
+            set -e
+            test "$code" -ne 0
+            test ! -e "$disconnected"
+          fi
           export NO_AT_BRIDGE=0 GTK_IM_MODULE=ibus LANG=C.UTF-8
           status=0
-          for edition in reader editor; do
+          for edition in "${editions[@]}"; do
             for scheme in light dark; do
               case_dir="$RUNNER_TEMP/$edition-$scheme"
               captures="$RUNNER_TEMP/images/$edition-$scheme"
@@ -356,7 +377,7 @@ jobs:
               timeout 240s xvfb-run -a -s '-screen 0 1440x1050x24' dbus-run-session -- \
                 /usr/bin/python3 -B apps/omni-shell/harness/packaged.py \
                 --app "${!edition}" --harness "$harness" --edition "$edition" --scheme "$scheme" \
-                --root "$case_dir" --images "$captures" || status=1
+                --root "$case_dir" --images "$captures" "${flags[@]}" || status=1
             done
           done
           exit "$status"
@@ -364,7 +385,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: omni-packaged-after
+          name: ${{ matrix.journey == 'ime' && 'omni-packaged-ime' || 'omni-packaged-after' }}
           path: |
             ${{ runner.temp }}/omni-packaged-after.png
             ${{ runner.temp }}/images/**/*.png

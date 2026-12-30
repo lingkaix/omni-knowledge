@@ -273,6 +273,53 @@ def navigate(args, home, repo, draft=None):
         assert not named("Edit", button=True)
 
 
+def compose_draft(args, home, repo, base, original):
+    """Use real Pinyin and the mounted editor, then undo and redo after a page round trip."""
+    page = home / "pages/one.md"
+    sibling = home / "pages/two.md"
+    other = run("git", "--git-dir", repo, "show", f"{base}:pages/two.md")
+    normalized = original.decode().replace("\r\n", "\n")
+    draft = normalized + "你好"
+
+    def unchanged():
+        """Neither composition nor navigation authorizes a home write or publication."""
+        assert accepted(repo) == base and page.read_bytes() == original and sibling.read_bytes() == other
+
+    def expect_editor(label, expected, status):
+        """Require the complete accessible draft and its settled status before the next gesture."""
+        wait(label, lambda: text(named("Page body")) == expected and visible(status))
+        unchanged()
+
+    click("Edit")
+    click("Page body", button=False)
+    key("ctrl+End")
+    expect_editor("complete authored text", normalized, "Unchanged")
+    pinyin()
+    wait("active preedit before cancellation", lambda: text(named("Page body")).startswith(normalized)
+         and len(text(named("Page body"))) > len(normalized))
+    unchanged()
+    capture(args, "composing")
+    key("Escape")
+    expect_editor("cancelled composition", normalized, "Unchanged")
+    pinyin()
+    key("space")
+    expect_editor("IBus Pinyin composition committed 你好", draft, "Unsaved")
+    capture(args, "unsaved")
+    click("two.md")
+    wait("clean sibling", lambda: visible("Other result") and not named("Page body"))
+    unchanged()
+    click("one.md")
+    expect_editor("draft after reattachment", draft, "Unsaved")
+    click("Page body", button=False)
+    key("ctrl+z")
+    expect_editor("undo after reattachment", normalized, "Unchanged")
+    capture(args, "undo")
+    key("ctrl+shift+z")
+    expect_editor("redo after reattachment", draft, "Unsaved")
+    capture(args, "redo")
+    return draft
+
+
 def journey(args, home, repo):
     """Verify reading, keyboard access, edition restrictions and a settled native save."""
     page = home / "pages/one.md"
@@ -287,14 +334,15 @@ def journey(args, home, repo):
     wait("settings library", lambda: visible(str(home)))
     capture(args, "settings")
     click("Back to app")
-    key("ctrl+k")
-    wait("focused search", lambda: named("Search") and
-         named("Search").get_state_set().contains(Atspi.StateType.FOCUSED))
-    search(args)
-    click("raw")
-    click("note.md")
-    wait("raw original", lambda: visible("Unreviewed original"))
-    assert not named("Edit", button=True)
+    if not args.ime_only:
+        key("ctrl+k")
+        wait("focused search", lambda: named("Search") and
+             named("Search").get_state_set().contains(Atspi.StateType.FOCUSED))
+        search(args)
+        click("raw")
+        click("note.md")
+        wait("raw original", lambda: visible("Unreviewed original"))
+        assert not named("Edit", button=True)
     click("pages")
     click("one.md")
     wait("accepted page", lambda: visible("Last line") and visible(base))
@@ -310,34 +358,14 @@ def journey(args, home, repo):
         assert page.read_bytes() == original and accepted(repo) == base
         return
 
-    click("Edit")
-    click("Page body", button=False)
-    key("ctrl+End")
-    normalized = original.decode().replace("\r\n", "\n")
-    wait("complete authored bytes in the editor", lambda: text(named("Page body")) == normalized)
-    pinyin()
-    wait("active preedit before cancellation", lambda: text(named("Page body")).startswith(normalized)
-         and len(text(named("Page body"))) > len(normalized))
-    capture(args, "composing")
-    key("Escape")
-    wait("cancelled composition", lambda: text(named("Page body")) == normalized and visible("Unchanged"))
-    pinyin()
-    assert accepted(repo) == base and page.read_bytes() == original
-    key("space")
-    wait("IBus Pinyin composition committed 你好", lambda: text(named("Page body")) == normalized + "你好")
-    wait("unsaved state", lambda: visible("Unsaved"))
-    key("ctrl+z")
-    wait("undo of committed composition", lambda: text(named("Page body")) == normalized and visible("Unchanged"))
-    assert accepted(repo) == base and page.read_bytes() == original
-    pinyin()
-    key("space")
-    wait("new committed draft", lambda: text(named("Page body")) == normalized + "你好" and visible("Unsaved"))
-    assert accepted(repo) == base and page.read_bytes() == original
-    capture(args, "unsaved")
-    navigate(args, home, repo, normalized + "你好")
+    draft = compose_draft(args, home, repo, base, original)
+    if args.ime_only:
+        return
+    navigate(args, home, repo, draft)
     assert accepted(repo) == base and page.read_bytes() == original
     key("ctrl+s")
-    expected = original + "你好".encode()
+    # This mixed fixture saves with LF. The initial read and every pre-Save check use original bytes.
+    expected = original.replace(b"\r\n", b"\n") + "你好".encode()
     wait("home and published head", lambda: page.read_bytes() == expected and accepted(repo) != base)
     revision = accepted(repo)
     assert revision != base and accepted(repo, revision + "^1") == base
@@ -356,7 +384,10 @@ def main():
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--edition", choices=("reader", "editor"), required=True)
     parser.add_argument("--scheme", choices=("light", "dark"), required=True)
+    parser.add_argument("--ime-only", action="store_true", help="stop after editor composition and undo/redo")
     args = parser.parse_args()
+    if args.ime_only and args.edition != "editor":
+        parser.error("--ime-only requires the editor archive")
     if not __debug__ or not os.environ.get("DBUS_SESSION_BUS_ADDRESS") or not os.environ.get("DISPLAY"):
         raise SystemExit("Requires Python assertions, private Xvfb and a private session bus")
     assert args.app.is_absolute() and args.harness.is_absolute() and args.images.is_absolute()
@@ -400,7 +431,8 @@ def main():
     finally:
         run("ibus", "exit")
         Atspi.exit()
-    print(f"Packaged {args.edition} {args.scheme} journey passed")
+    scope = "IME only" if args.ime_only else "full journey"
+    print(f"Packaged {args.edition} {args.scheme} {scope} passed")
 
 
 if __name__ == "__main__":

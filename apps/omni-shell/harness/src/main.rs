@@ -1653,7 +1653,7 @@ fn publish_intervening(root: &Path) {
     assert_eq!(selected, history);
     let kb = omni_knowledge::KnowledgeBase::open(&home).unwrap();
     let id = kb.config.library_id.unwrap();
-    let saved = packaged_text(&id) + "你好";
+    let saved = packaged_text(&id).replace("\r\n", "\n") + "你好";
     let installed = fs::read_to_string(home.join("pages/one.md")).unwrap();
     assert_eq!(installed, saved);
     publish_changes(
