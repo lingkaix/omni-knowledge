@@ -7,7 +7,10 @@
 //! `OMNI_BRIDGE_DISCONNECT` posts nothing. `OMNI_BRIDGE_PROOF` receives the page echo, then
 //! the process exits. `OMNI_STYLE_PROOF` receives the computed stylesheet proof the same way.
 
+use std::collections::HashMap;
 use std::io::ErrorKind;
+use std::sync::Arc;
+use std::time::Duration;
 use std::path::{Path, PathBuf};
 
 use nsh_core::desktop::WindowAttributes;
@@ -32,6 +35,9 @@ fn editor() -> bool {
 #[derive(Clone, Copy)]
 struct Session {
     library: Signal<LibraryState>,
+    selected: Stored<Option<Arc<ui_bridge::Library>>>,
+    access: Stored<u64>,
+    deliveries: Stored<HashMap<String, Option<ui_bridge::Access>>>,
     picking: Stored<bool>,
     web: Stored<Option<ElementRef>>,
     composing: Stored<bool>,
@@ -42,14 +48,23 @@ struct Session {
 /// The native controls and menu share the same actions.
 #[component]
 pub fn Shell() -> impl IntoElement {
+    let initial = initial_library();
+    let state = match &initial {
+        Ok(Some(library)) => LibraryState::Ready(ui_bridge::root(library).to_owned()),
+        _ => LibraryState::Choose { problem: initial.as_ref().err().cloned() },
+    };
     let session = Session {
-        library: signal(initial_library_state()),
+        library: signal(state),
+        selected: stored(initial.ok().flatten()),
+        access: stored(1),
+        deliveries: stored(HashMap::new()),
         picking: stored(false),
         web: stored(None),
         composing: stored(false),
         dirty: stored(false),
         closing: signal(false),
     };
+    session.observe_access();
     let mut items = vec![
         MenuItem::new("Open Library...")
             .shortcut("mod+o")
@@ -77,15 +92,6 @@ pub fn Shell() -> impl IntoElement {
 enum LibraryState {
     Ready(PathBuf),
     Choose { problem: Option<LibraryProblem> },
-}
-
-impl LibraryState {
-    fn root(&self) -> Option<&PathBuf> {
-        match self {
-            LibraryState::Ready(root) => Some(root),
-            LibraryState::Choose { .. } => None,
-        }
-    }
 }
 
 /// Why a library or its remembered selection cannot be used.
@@ -181,9 +187,99 @@ impl Session {
         }
     }
 
-    /// Return the current root, or none while no library is open.
-    fn root(self) -> Option<PathBuf> {
-        self.library.with_untracked(|state| state.root().cloned())
+    /// Compare both the handle and its access number. A path can be selected more than once.
+    fn current(self, library: &Arc<ui_bridge::Library>, access: u64) -> bool {
+        self.access.get() == access && self.selected.with(|live| {
+            live.as_ref().is_some_and(|value| Arc::ptr_eq(value, library))
+        })
+    }
+
+    /// Invalidate all pending and displayed deliveries before notifying the mounted document.
+    fn advance(self, event: &str) {
+        let access = self.access.get() + 1;
+        self.access.replace(access);
+        self.deliveries.with(|items| items.clear());
+        self.composing.replace(false);
+        self.send(json!({"op":event, "access":access}));
+    }
+
+    /// Revalidate the selection and visible contributions even in an idle window.
+    fn observe_access(self) {
+        spawn(async move {
+            loop {
+                timer(Duration::from_secs(2)).await;
+                let Some(library) = self.selected.get() else { continue };
+                let access = self.access.get();
+                let receipts = self.deliveries.with(|items| {
+                    items.iter().filter_map(|(id, entry)| Some((id.clone(), entry.clone()?))).collect::<Vec<_>>()
+                });
+                let selected = library.clone();
+                let result = blocking(move || {
+                    ui_bridge::check_selection(&selected)?;
+                    Ok::<_, ui_bridge::Error>(receipts.into_iter().find_map(|(id, receipt)| {
+                        ui_bridge::check_access(&selected, &receipt).err().map(|_| id)
+                    }))
+                }).await;
+                if !self.current(&library, access) { continue; }
+                match result {
+                    Ok(Ok(None)) => {}
+                    Ok(Ok(Some(id))) if !self.deliveries.with(|items| items.contains_key(&id)) => {}
+                    Ok(Ok(Some(_))) => self.advance("withdraw"),
+                    _ => {
+                        self.selected.replace(None);
+                        self.advance("withdraw");
+                    }
+                }
+            }
+        });
+    }
+
+    /// Run a bounded read off the UI thread. Only the bridge can release its checked bytes.
+    fn request(self, mut message: Value, id: String) {
+        let Some(library) = self.selected.get() else {
+            self.send(json!({"op":"error","code":"selection","id":id,"access":self.access.get()}));
+            return;
+        };
+        let access = self.access.get();
+        let boot = message["op"] == "browse" && message["path"] == "" && message["access"] == 0;
+        if boot {
+            // A new document cannot display the previous document's deliveries.
+            self.deliveries.with(|items| items.clear());
+        } else if message["access"] != access {
+            self.send(json!({"op":"withdraw","access":access}));
+            return;
+        }
+        if self.deliveries.with(|items| items.contains_key(&id)) { return; }
+        self.deliveries.with(|items| items.insert(id.clone(), None));
+        let selected = library.clone();
+        if let Some(object) = message.as_object_mut() {
+            object.remove("id");
+            object.remove("access");
+        }
+        spawn(async move {
+            let prepared = blocking(move || ui_bridge::prepare(&selected, &message.to_string())).await;
+            if !self.current(&library, access) || !self.deliveries.with(|items| items.contains_key(&id)) {
+                return;
+            }
+            let Ok(Ok(delivery)) = prepared else {
+                self.deliveries.with(|items| items.remove(&id));
+                self.send(json!({"op":"error","code":"unavailable","id":id,"access":access}));
+                return;
+            };
+            match ui_bridge::deliver(&library, delivery, |mut value| {
+                value["id"] = json!(id);
+                value["access"] = json!(access);
+                if !editor() && value["op"] == "read" {
+                    value["editable"] = json!(false);
+                }
+                self.send(value);
+            }) {
+                Ok(receipt) => {
+                    self.deliveries.with(|items| items.insert(id, Some(receipt)));
+                }
+                Err(_) => self.advance("withdraw"),
+            }
+        });
     }
 
     /// Route picker requests, draft updates and allowlisted reads. A page cannot bind a write.
@@ -206,7 +302,15 @@ impl Session {
         if std::env::var_os("OMNI_BRIDGE_DISCONNECT").is_some() {
             return;
         }
+        let request_id = message["id"].as_str().filter(|id| !id.is_empty() && id.len() <= 80);
         match op {
+            "browse" | "read" if let Some(id) = request_id => {
+                let id = id.to_owned();
+                self.request(message, id);
+            }
+            "release" if let Some(id) = request_id && message["access"] == self.access.get() => {
+                self.deliveries.with(|items| items.remove(id));
+            }
             "seen"
                 if let Ok(path) = std::env::var("OMNI_BRIDGE_PROOF")
                     && data.contains("ungoverned_source") =>
@@ -237,89 +341,6 @@ impl Session {
         }
     }
 
-    /// Pick one original. The native picker supplies both the name and bytes.
-    fn import(self, root: PathBuf, id: Value) {
-        self.send(json!({"op":"choosing","id":id}));
-        let picked = pick_paths(
-            OpenDialog::files()
-                .title("Import into raw/")
-                .button_label("Copy into raw/"),
-        );
-        spawn(async move {
-            let choice = picked.await;
-            self.picking.replace(false);
-            match choice {
-                Ok(Some(paths)) if paths.len() == 1 && self.root().as_ref() == Some(&root) => {
-                    self.send(json!({"op":"importing","id":id}));
-                    self.submit(id, move || import_original(&root, &paths[0]));
-                }
-                Ok(None) => self.send(json!({"op":"error","code":"cancelled","id":id})),
-                _ => self.send(json!({"op":"error","code":"picker","id":id})),
-            }
-        });
-    }
-
-}
-
-/// Read only the selected regular file. Detect a path substitution or concurrent edit before binding.
-fn original(path: &Path) -> std::io::Result<Vec<u8>> {
-    use std::io::{Error, Read};
-    use std::os::unix::fs::MetadataExt;
-    let identity = |m: &std::fs::Metadata| {
-        (
-            m.dev(),
-            m.ino(),
-            m.len(),
-            m.mtime(),
-            m.mtime_nsec(),
-            m.ctime(),
-            m.ctime_nsec(),
-        )
-    };
-    let selected = path.symlink_metadata()?;
-    if !selected.is_file() {
-        return Err(Error::other("Select a regular file"));
-    }
-    let mut file = std::fs::File::open(path)?;
-    if identity(&file.metadata()?) != identity(&selected) {
-        return Err(Error::other("Selection changed"));
-    }
-    let mut bytes = Vec::new();
-    file.by_ref()
-        .take((ui_bridge::MAX_MESSAGE_BYTES / 2) as u64)
-        .read_to_end(&mut bytes)?;
-    if identity(&file.metadata()?) != identity(&selected)
-        || identity(&path.symlink_metadata()?) != identity(&selected)
-    {
-        return Err(Error::other("Selection changed during read"));
-    }
-    Ok(bytes)
-}
-
-/// Import the selected bytes only if they fit the existing hexadecimal bridge envelope.
-fn import_original(root: &Path, path: &Path) -> Option<Value> {
-    use std::fmt::Write;
-    let (Some(name), Ok(bytes)) = (
-        path.file_name().and_then(|name| name.to_str()),
-        original(path),
-    ) else {
-        return Some(json!({"op":"error","code":"source_unavailable"}));
-    };
-    let mut encoded = String::with_capacity(bytes.len() * 2);
-    for byte in &bytes {
-        write!(encoded, "{byte:02x}").ok()?;
-    }
-    let command = json!({"op":"import","name":name,"bytes_hex":encoded}).to_string();
-    if command.len() > ui_bridge::MAX_MESSAGE_BYTES {
-        return Some(json!({"op":"error","code":"budget_exhausted"}));
-    }
-    let Ok(mut library) = ui_bridge::open(root) else {
-        return Some(json!({"op":"error","code":"offline"}));
-    };
-    if ui_bridge::bind_import(&mut library, &command).is_err() {
-        return Some(json!({"op":"error","code":"refused"}));
-    }
-    serde_json::from_str(&ui_bridge::answer(&library, &command)?).ok()
 }
 
 /// Render the state as a document. Ready roots deliberately share one document: a switch is
@@ -364,68 +385,51 @@ fn request_library_pick(session: Session) {
     );
     spawn(async move {
         let next = match picked.await {
-            Ok(Some(paths)) => paths
-                .into_iter()
-                .next()
-                .map(|path| match validate_library(&path) {
-                    Ok(root) => match remember_library(&root) {
-                        Ok(()) => LibraryState::Ready(root),
-                        Err(reason) => LibraryState::Choose {
-                            problem: Some(LibraryProblem::at(root, reason)),
-                        },
-                    },
-                    Err(problem) => LibraryState::Choose {
-                        problem: Some(problem),
-                    },
-                }),
-            Ok(None) => None,
-            Err(error) => Some(LibraryState::Choose {
-                problem: Some(LibraryProblem::picker(error)),
+            Ok(Some(paths)) if paths.len() == 1 => select_library(&paths[0]).and_then(|library| {
+                let root = ui_bridge::root(&library);
+                remember_library(root).map_err(|reason| LibraryProblem::at(root, reason))?;
+                Ok(library)
             }),
+            Ok(_) => {
+                session.picking.replace(false);
+                return;
+            }
+            Err(error) => Err(LibraryProblem::picker(error)),
         };
         session.picking.replace(false);
-        if let Some(next) = next {
-            let current = session.root();
-            match &next {
-                LibraryState::Choose {
-                    problem: Some(problem),
-                } if current.is_some() => {
-                    session.send(json!({"op":"picker","problem":problem_text(problem)}));
+        let mounted = session.library.with_untracked(|state| matches!(state, LibraryState::Ready(_)));
+        match next {
+            Ok(library) => {
+                if !mounted {
+                    session.library.set(LibraryState::Ready(ui_bridge::root(&library).to_owned()));
                 }
-                LibraryState::Ready(root) if current.as_ref() != Some(root) => {
-                    session.library.set(next.clone());
-                }
-                _ => session.library.set(next),
+                session.selected.replace(Some(library));
+                session.advance("library");
             }
+            Err(problem) if mounted => session.send(json!({"op":"picker","problem":problem_text(&problem)})),
+            Err(problem) => session.library.set(LibraryState::Choose { problem: Some(problem) }),
         }
     });
 }
 
-/// Resolve the launch root, remembered root, or first-run picker state.
-fn initial_library_state() -> LibraryState {
-    if let Some(path) = library_root() {
-        return state_for_library(path);
-    }
-    match remembered_library() {
-        Ok(Some(path)) => state_for_library(path),
-        Ok(None) => LibraryState::Choose { problem: None },
-        Err(problem) => LibraryState::Choose {
-            problem: Some(problem),
-        },
+/// Prefer an explicit launch root. Remembered paths must pass the same checks as a new pick.
+fn initial_library() -> Result<Option<Arc<ui_bridge::Library>>, LibraryProblem> {
+    match library_root() {
+        Some(path) => select_library(&path).map(Some),
+        None => remembered_library()?.as_deref().map(select_library).transpose(),
     }
 }
 
-/// Validate one candidate into shell state without remembering it.
-fn state_for_library(path: PathBuf) -> LibraryState {
-    match validate_library(&path) {
-        Ok(root) => LibraryState::Ready(root),
-        Err(problem) => LibraryState::Choose {
-            problem: Some(problem),
-        },
-    }
+/// Open exactly one handle and verify its native identity before accepting the selection.
+fn select_library(path: &Path) -> Result<Arc<ui_bridge::Library>, LibraryProblem> {
+    let root = validate_library(path)?;
+    ui_bridge::open(&root).and_then(|library| {
+        ui_bridge::check_selection(&library)?;
+        Ok(Arc::new(library))
+    }).map_err(|_| LibraryProblem::at(path, "not an Omni library"))
 }
 
-/// Validate that `path` is a readable Omni library and return its canonical root.
+/// Resolve picker diagnostics for a missing folder or unreadable library marker.
 fn validate_library(path: &Path) -> Result<PathBuf, LibraryProblem> {
     let root = path.canonicalize().map_err(|error| {
         let reason = match error.kind() {
@@ -446,9 +450,7 @@ fn validate_library(path: &Path) -> Result<PathBuf, LibraryProblem> {
         };
         return Err(LibraryProblem::at(path, reason));
     }
-    ui_bridge::open(&root)
-        .map(|_| root)
-        .map_err(|_| LibraryProblem::at(path, "not an Omni library"))
+    Ok(root)
 }
 
 /// The file holding the last library chosen in the picker.
