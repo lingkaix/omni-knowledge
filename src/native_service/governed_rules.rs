@@ -119,6 +119,7 @@ fn run(
             refused_error(wire::ErrorCode::Offline)
         }
     })?;
+    let history = history.map(Arc::new);
     let snapshot = match &history {
         Some(history) => history.accepted_snapshot(&scope)?,
         None => None,
@@ -191,8 +192,10 @@ fn run(
         bytes,
         paths: view.pages.into_iter().map(|(path, _)| path).collect(),
         reference_paths: view.reference_paths,
+        expires: None,
     }
     .deliver(job, history, &snapshot, permit, library, deliver)
+    .map(drop)
 }
 
 /// Union the subject index in published path order, filtering rows before recording matches.

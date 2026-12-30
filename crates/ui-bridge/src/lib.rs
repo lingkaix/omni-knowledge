@@ -1,10 +1,12 @@
 //! Scoped reads and exact native-approved notebook saves for one selected library.
 //!
-//! [`governed_body`] is where U2 eligibility and the U3 revision-bound read plug in.
-//! The reader still withholds governed bodies while the native save port is tested independently.
+//! Read governed text only through accepted History. A native action supplies write authority.
 
+mod access;
 mod import;
 mod publish;
+use access::Dependencies;
+pub use access::{Access, Delivery, check_access, check_selection, deliver, library_id, prepare};
 pub use import::bind_import;
 pub use publish::bind_curator;
 
@@ -22,6 +24,9 @@ macro_rules! owner_error {
     }};
 }
 
+/// Maximum encoded length of an approved command, including its JSON envelope.
+pub const MAX_MESSAGE_BYTES: usize = publish::MAX_MESSAGE_BYTES;
+
 /// Largest browse page. Native browse uses the same ceiling.
 pub const BROWSE_LIMIT_MAX: u32 = 1_000;
 /// Largest read. Native `ReadRange` uses the same ceiling.
@@ -31,6 +36,8 @@ pub const READ_LIMIT_MAX: u64 = 524_288;
 #[derive(Debug)]
 pub struct Library {
     root: PathBuf,
+    directory: std::sync::Arc<fs::File>,
+    id: String,
     approval: Mutex<Option<omni_knowledge::publication::CuratorSave>>,
     import_approval: Mutex<Option<import::ImportApproval>>,
     /// `pages` or `wiki`.
@@ -62,7 +69,7 @@ pub enum NodeKind {
     Directory,
 }
 
-/// Bytes from a raw original or other ungoverned text.
+/// Text and its disclosure label from a verified original or accepted revision.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Body {
     pub path: String,
@@ -104,21 +111,24 @@ pub enum Error {
 /// Open the selected library and read its declared text root.
 pub fn open(root: &Path) -> Result<Library, Error> {
     let root = root.canonicalize().map_err(|_| Error::NotFound)?;
-    let marker = fs::read(root.join("omni-knowledge.json")).map_err(|_| Error::NotFound)?;
-    let value: serde_json::Value = serde_json::from_slice(&marker).map_err(|_| Error::Invalid)?;
-    let text_root = value
-        .get("text_root")
-        .and_then(|item| item.as_str())
-        .unwrap_or("wiki");
-    if !matches!(text_root, "pages" | "wiki") {
-        return Err(Error::Invalid);
-    }
-    Ok(Library {
+    let directory = std::sync::Arc::new(fs::File::open(&root).map_err(|_| Error::NotFound)?);
+    let kb = omni_knowledge::KnowledgeBase::open(&root).map_err(|_| Error::Invalid)?;
+    let text_root = access::text_root(&kb)?;
+    let id = kb
+        .config
+        .library_id
+        .filter(|id| !id.is_empty())
+        .ok_or(Error::Invalid)?;
+    let library = Library {
         root,
+        directory,
+        id,
         approval: Mutex::new(None),
         import_approval: Mutex::new(None),
-        text_root: text_root.to_owned(),
-    })
+        text_root,
+    };
+    check_selection(&library)?;
+    Ok(library)
 }
 
 /// The selected library root. Callers pass it to the native search owner.
@@ -144,6 +154,17 @@ pub fn browse(
     cursor: Option<&str>,
     limit: u32,
 ) -> Result<Vec<Node>, Error> {
+    browse_at(library, path, cursor, limit, &mut Dependencies::default())
+}
+
+/// Collect the working and accepted dependencies of one direct listing.
+fn browse_at(
+    library: &Library,
+    path: &str,
+    cursor: Option<&str>,
+    limit: u32,
+    dependencies: &mut Dependencies,
+) -> Result<Vec<Node>, Error> {
     if cursor.is_some() {
         return Err(Error::UnsupportedCursor);
     }
@@ -154,33 +175,30 @@ pub fn browse(
         return Err(Error::NotFound);
     }
     let _ = relative(path)?;
-    if let Some(kb) = governed_library(library)? {
-        if text_root_path(path, &library.text_root) {
-            return bounded(history_entries(kb, path, limit, &library.text_root)?, limit);
-        }
-        let found = omni_knowledge::native_service::scoped_read::browse_direct(
+    let kb = governed_library(library)?;
+    let mut entries = Vec::new();
+    if kb.is_none() || !text_root_path(path, &library.text_root) {
+        let (found, access) = omni_knowledge::native_service::scoped_read::checked_browse(
             root(library),
             path,
             None,
             BROWSE_LIMIT_MAX,
         )
         .map_err(|error| native_error(error, limit))?;
-        let mut entries = working_nodes(library, found, limit);
-        entries.retain(|node| !text_root_path(&node.path, &library.text_root));
-        entries.extend(history_entries(kb, path, limit, &library.text_root)?);
-        return bounded(direct_nodes(path, entries), limit);
+        dependencies.working = Some(access);
+        entries = working_nodes(library, found, limit);
     }
-    let found = omni_knowledge::native_service::scoped_read::browse_direct(
-        root(library),
-        path,
-        None,
-        BROWSE_LIMIT_MAX,
-    )
-    .map_err(|error| native_error(error, limit))?;
-    bounded(
-        direct_nodes(path, working_nodes(library, found, limit)),
-        limit,
-    )
+    if let Some(kb) = kb {
+        entries.retain(|node| !text_root_path(&node.path, &library.text_root));
+        entries.extend(history_entries(
+            kb,
+            path,
+            limit,
+            &library.text_root,
+            dependencies,
+        )?);
+    }
+    bounded(direct_nodes(path, entries), limit)
 }
 
 fn working_nodes(
@@ -207,9 +225,10 @@ fn history_entries(
     path: &str,
     limit: u32,
     text_root: &str,
+    dependencies: &mut Dependencies,
 ) -> Result<Vec<Node>, Error> {
     let mut entries = Vec::new();
-    for page in admitted_pages(kb, text_root)? {
+    for page in admitted_pages(kb, text_root, dependencies)? {
         entries.push(Node {
             path: page,
             kind: NodeKind::Governed,
@@ -284,8 +303,27 @@ fn text_root_path(path: &str, text_root: &str) -> bool {
     path == text_root || path.starts_with(&format!("{text_root}/"))
 }
 
-/// Read one raw original or ungoverned text file. Governed and reserved paths stop at [`governed_body`].
+/// Read the current accepted page or a scoped range of an original source.
 pub fn read(library: &Library, path: &str, offset: u64, length: u64) -> Result<Body, Error> {
+    read_at(
+        library,
+        path,
+        offset,
+        length,
+        None,
+        &mut Dependencies::default(),
+    )
+}
+
+/// Historical reads must use accepted History and remain subject to current disclosure.
+fn read_at(
+    library: &Library,
+    path: &str,
+    offset: u64,
+    length: u64,
+    revision: Option<&str>,
+    dependencies: &mut Dependencies,
+) -> Result<Body, Error> {
     if length == 0 || length > READ_LIMIT_MAX {
         return Err(Error::Invalid);
     }
@@ -294,21 +332,24 @@ pub fn read(library: &Library, path: &str, offset: u64, length: u64) -> Result<B
     match kind {
         NodeKind::Governed | NodeKind::Reserved => {
             if let Some(kb) = governed_library(library)? {
-                accepted_body(kb, path, length)
+                accepted_body(kb, &library.text_root, path, length, revision, dependencies)
             } else {
                 governed_body(path)
             }
         }
         NodeKind::Pointer => Err(Error::NotAPage),
         NodeKind::Directory => Err(Error::Invalid),
+        NodeKind::Original | NodeKind::Ungoverned if revision.is_some() => Err(Error::NotAPage),
         NodeKind::Original | NodeKind::Ungoverned => {
-            let range = omni_knowledge::native_service::scoped_read::read_range(
+            check_selection(library)?;
+            let (range, access) = omni_knowledge::native_service::scoped_read::checked_read(
                 root(library),
                 relative_path.to_str().ok_or(Error::Invalid)?,
                 offset,
                 length,
             )
             .map_err(|error| native_error(error, 0))?;
+            dependencies.working = Some(access);
             Ok(Body {
                 path: path.to_owned(),
                 label: "ungoverned_source",
@@ -337,43 +378,15 @@ pub fn answer(library: &Library, message: &str) -> Option<String> {
     match op {
         "saveText" => Some(publish::save(library, &value)),
         "import" => Some(import::import(library, &value)),
-        "read" => {
-            let path = value
-                .get("path")
-                .and_then(|item| item.as_str())
-                .unwrap_or("");
-            let length = value
-                .get("length")
-                .and_then(|item| item.as_u64())
-                .unwrap_or(READ_LIMIT_MAX);
-            Some(match read(library, path, 0, length) {
-                Ok(body) => {
-                    let mut reply = serde_json::json!({
-                        "op": "read",
-                        "root": root_key(library),
-                        "label": body.label,
-                        "path": body.path,
-                        "text": body.text,
-                        "truncated": body.truncated,
-                        "limit": body.limit,
-                        "text_root": library.text_root,
-                    });
-                    if let Some(version) = body.version {
-                        reply["version"] = serde_json::Value::String(version);
-                    }
-                    if let Some(page_id) = body.page_id {
-                        reply["page_id"] = serde_json::Value::String(page_id);
-                    }
-                    if let Some(library_id) = body.library_id {
-                        reply["library_id"] = serde_json::Value::String(library_id);
-                    }
-                    if let Some(facts) = body.facts {
-                        reply["facts"] = facts;
-                    }
-                    reply.to_string()
-                }
-                Err(error) => error_json(&error, path),
-            })
+        "read" | "browse" => {
+            let path = value["path"].as_str().unwrap_or("");
+            let mut reply = None;
+            match access::prepare_value(library, &value).and_then(|delivery| {
+                deliver(library, delivery, |value| reply = Some(value.to_string()))
+            }) {
+                Ok(_) => reply,
+                Err(error) => Some(error_json(&error, path)),
+            }
         }
         "history" => {
             let path = value
@@ -400,6 +413,79 @@ pub fn answer(library: &Library, message: &str) -> Option<String> {
                 Err(error) => error_json(&error, ""),
             })
         }
+        _ => None,
+    }
+}
+
+/// Project the worker response once and retain its native proof separately from JSON.
+fn project(
+    library: &Library,
+    value: &serde_json::Value,
+    dependencies: &mut Dependencies,
+) -> Result<serde_json::Value, Error> {
+    match value["op"].as_str().ok_or(Error::Invalid)? {
+        "read" => {
+            let path = value
+                .get("path")
+                .and_then(|item| item.as_str())
+                .unwrap_or("");
+            let length = value
+                .get("length")
+                .and_then(|item| item.as_u64())
+                .unwrap_or(READ_LIMIT_MAX);
+            let revision = match value.get("revision") {
+                Some(serde_json::Value::String(id)) => Some(id.as_str()),
+                None => None,
+                _ => return Err(Error::Invalid),
+            };
+            let body = read_at(library, path, 0, length, revision, dependencies)?;
+            let mut reply = serde_json::json!({
+                "op": "read",
+                "root": root_key(library),
+                "label": body.label,
+                "path": body.path,
+                "text": body.text,
+                "truncated": body.truncated,
+                "limit": body.limit,
+                "text_root": library.text_root,
+            });
+            // Only the editor package can use this readiness signal. It grants no approval.
+            reply["editable"] = serde_json::json!(
+                revision.is_none()
+                    && body.label == "accepted"
+                    && !body.truncated
+                    && library.text_root == "pages"
+                    && classify(&library.text_root, path) == NodeKind::Governed
+                    && body
+                        .facts
+                        .as_ref()
+                        .is_some_and(|facts| facts["eligible"] == true)
+                    && body
+                        .library_id
+                        .as_deref()
+                        .zip(body.page_id.as_deref())
+                        .is_some_and(|(id, page)| {
+                            omni_knowledge::publication::CuratorSave::can_bind(
+                                root(library),
+                                id,
+                                page,
+                            )
+                        })
+            );
+            if let Some(version) = body.version {
+                reply["version"] = serde_json::Value::String(version);
+            }
+            if let Some(page_id) = body.page_id {
+                reply["page_id"] = serde_json::Value::String(page_id);
+            }
+            if body.library_id.as_ref().is_some_and(|id| id != &library.id) {
+                return Err(Error::Invalid);
+            }
+            if let Some(facts) = body.facts {
+                reply["facts"] = facts;
+            }
+            Ok(reply)
+        }
         "browse" => {
             let path = value
                 .get("path")
@@ -411,23 +497,20 @@ pub fn answer(library: &Library, message: &str) -> Option<String> {
                 .unwrap_or(50);
             let cursor = value.get("cursor").and_then(|item| item.as_str());
             let limit = u32::try_from(limit).unwrap_or(0);
-            Some(match browse(library, path, cursor, limit) {
-                Ok(entries) => serde_json::json!({
-                    "op": "browse",
-                    "root": root_key(library),
-                    "text_root": library.text_root,
-                    "history": matches!(governed_library(library), Ok(Some(_))),
-                    "limit": limit,
-                    "entries": entries.iter().map(|node| serde_json::json!({
-                        "path": node.path,
-                        "kind": kind_name(node.kind_ref()),
-                    })).collect::<Vec<_>>(),
-                })
-                .to_string(),
-                Err(error) => error_json(&error, path),
-            })
+            let entries = browse_at(library, path, cursor, limit, dependencies)?;
+            Ok(serde_json::json!({
+                "op": "browse",
+                "root": root_key(library),
+                "text_root": library.text_root,
+                "history": dependencies.notebook.is_some(),
+                "limit": limit,
+                "entries": entries.iter().map(|node| serde_json::json!({
+                    "path": node.path,
+                    "kind": kind_name(node.kind_ref()),
+                })).collect::<Vec<_>>(),
+            }))
         }
-        _ => None,
+        _ => Err(Error::Invalid),
     }
 }
 
@@ -579,7 +662,7 @@ struct SearchHit {
 
 /// Governed libraries are the ones the history owner already recognizes.
 fn governed_library(library: &Library) -> Result<Option<omni_knowledge::KnowledgeBase>, Error> {
-    let kb = omni_knowledge::KnowledgeBase::open(root(library)).map_err(|_| Error::Invalid)?;
+    let kb = access::selected(library)?;
     match omni_knowledge::publication::LocalHistory::governs(&kb) {
         Ok(true) => Ok(Some(kb)),
         Ok(false) => Ok(None),
@@ -591,9 +674,10 @@ fn governed_library(library: &Library) -> Result<Option<omni_knowledge::Knowledg
 fn admitted_pages(
     kb: omni_knowledge::KnowledgeBase,
     text_root: &str,
+    dependencies: &mut Dependencies,
 ) -> Result<Vec<String>, Error> {
     let mut output = Vec::new();
-    omni_knowledge::mcp_native::NativeQueryHost::write_notebook_cli(
+    let access = omni_knowledge::mcp_native::NativeQueryHost::write_notebook_checked(
         kb,
         omni_knowledge::mcp_native::NotebookCommand::List {
             include_inactive: true,
@@ -602,6 +686,7 @@ fn admitted_pages(
         &mut output,
     )
     .map_err(|error| owner_error!(&error))?;
+    dependencies.notebook = Some(access);
     let output = String::from_utf8(output).map_err(|_| Error::Invalid)?;
     let value: serde_json::Value =
         serde_json::from_str(output.trim()).map_err(|_| Error::Invalid)?;
@@ -623,25 +708,30 @@ fn admitted_pages(
 /// Accepted bytes for one page. This reads the pinned revision, not the working file.
 fn accepted_body(
     kb: omni_knowledge::KnowledgeBase,
+    text_root: &str,
     path: &str,
     length: u64,
+    revision: Option<&str>,
+    dependencies: &mut Dependencies,
 ) -> Result<Body, Error> {
     let id = path
-        .strip_prefix("pages/")
+        .strip_prefix(text_root)
+        .and_then(|relative| relative.strip_prefix('/'))
         .and_then(|page| page.strip_suffix(".md"))
         .ok_or(Error::NotAPage)?;
     let mut output = Vec::new();
-    omni_knowledge::mcp_native::NativeQueryHost::write_notebook_cli(
+    let access = omni_knowledge::mcp_native::NativeQueryHost::write_notebook_checked(
         kb,
         omni_knowledge::mcp_native::NotebookCommand::Read {
             page_id: id,
-            revision: None,
+            revision,
             include_inactive: true,
         },
         true,
         &mut output,
     )
     .map_err(|error| owner_error!(&error))?;
+    dependencies.notebook = Some(access);
     let output = String::from_utf8(output).map_err(|_| Error::Invalid)?;
     let value: serde_json::Value =
         serde_json::from_str(output.trim()).map_err(|_| Error::Invalid)?;
