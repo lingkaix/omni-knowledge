@@ -339,22 +339,26 @@ def check_storage_owners():
                 raise GateError(f"tracking state outside Storage: {path.relative_to(root)}")
 
 
+def read_mcp_source(name):
+    """Read the named Rust source or return empty text if absent from the export. Propagate read errors."""
+    source = Path(__file__).resolve().parents[1] / "src" / name
+    try:
+        source.lstat()
+    except FileNotFoundError:
+        return ""
+    return source.read_text(encoding="utf-8")
+
+
 def check_capture_terminal():
     """Reject the retired terminal poll when the export includes the capture source."""
-    capture = Path(__file__).resolve().parents[1] / "src/mcp_capture.rs"
-    try:
-        capture.lstat()
-    except FileNotFoundError:
-        return
-    if re.search(r"\bPollFd\b", capture.read_text(encoding="utf-8")):
+    if re.search(r"\bPollFd\b", read_mcp_source("mcp_capture.rs")):
         raise GateError("capture must use the shared bounded terminal wait")
 
 
 def check_direct_reads():
     """Reject the retired direct stdio arm that refused reads together with drafting."""
-    source = Path(__file__).resolve().parents[1] / "src/mcp.rs"
     stub = r"StdioTool::KnowledgeRetrieval\s*\|\s*StdioTool::NotebookList\s*\|\s*StdioTool::ProposalDraft\s*=>\s*\{?\s*Err\(ErrorCode::Unsupported"
-    if re.search(stub, source.read_text(encoding="utf-8")):
+    if re.search(stub, read_mcp_source("mcp.rs")):
         raise GateError("retired direct stdio notebook refusal")
 
 
