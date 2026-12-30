@@ -535,6 +535,7 @@ impl Mcp {
         self.request("tools/call", json!({"name":name,"arguments":arguments}))
     }
     /// Require identical native notebook JSON in both successful direct result representations.
+    #[cfg(target_os = "linux")]
     fn notebook(&mut self, name: &str, arguments: Value) -> Value {
         let reply = self.tool(name, arguments);
         assert_eq!(reply["result"]["isError"], false, "{reply}");
