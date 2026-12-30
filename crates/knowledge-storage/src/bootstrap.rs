@@ -493,9 +493,6 @@ impl<P: WritePolicy> Store<P> {
             }
             self.live(c)?;
             let proof = journal.append(&intent.operation_id, &fp, None, "initialized")?;
-            if native::regular(dir, "initialized.json")?.is_none() {
-                native::control_new(dir, "initialized.json", &proof)?;
-            }
             native::observe(&self.root, "omni-knowledge.json", b.bytes, b.deadline)?
                 .ok_or(Error::Indeterminate)
         })();

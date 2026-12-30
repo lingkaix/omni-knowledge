@@ -1442,13 +1442,6 @@ impl<P: WritePolicy> Store<P> {
                 work.check()
             },
         )?;
-        if native::regular(&dir, "saved.json")?.is_none() {
-            self.admit_intent(&intent, c, work)?;
-            native::control_new_checked(&dir, "saved.json", &proof, || {
-                self.live(c)?;
-                work.check()
-            })?;
-        }
         Ok(Inspection {
             newly_prepared: false,
             phase: Phase::SavedLocal,
