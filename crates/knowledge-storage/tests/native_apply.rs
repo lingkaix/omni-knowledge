@@ -1538,6 +1538,103 @@ fn actual_saved_reopens_and_duplicate_delivery_does_not_reinstall() {
     assert_eq!(f.account.status().unwrap().reserved.memory_bytes, 96 * M);
     assert_eq!(f.account.status().unwrap().holdings, 0);
 }
+
+/// A changed History binding leaves the write uncertain at two phases with opposite home effects.
+#[test]
+fn uncertain_apply_reports_the_failed_phase_and_history_cause() {
+    /// Replace only the selected repository directory after a visible writer outcome.
+    struct ReplaceRepository<'a> {
+        root: &'a Path,
+        policy: &'a Policy,
+        after: &'static str,
+    }
+    impl WritePolicy for ReplaceRepository<'_> {
+        /// Preserve admission while the real History owner detects the new directory identity.
+        fn current(&self) -> Result<WriteContext, Error> {
+            let saved = self.root.join("retained");
+            if !saved.exists()
+                && fs::read_to_string(self.root.join("home/journal/writer-a.jsonl")).is_ok_and(
+                    |log| {
+                        log.lines().any(|line| {
+                            serde_json::from_str::<serde_json::Value>(line)
+                                .is_ok_and(|row| row["outcome"] == self.after)
+                        })
+                    },
+                )
+            {
+                let repo = self.root.join("repo");
+                fs::rename(&repo, saved).unwrap();
+                fs::create_dir(repo).unwrap();
+            }
+            self.policy.current()
+        }
+    }
+
+    let outcomes = ["prepared", "files_installed"].map(|after| {
+        let f = Fixture::new();
+        let history = f.history();
+        let policy = ReplaceRepository {
+            root: f.parent.path(),
+            policy: &f.policy,
+            after,
+        };
+        let store = Store::open(&f.home(), "lib", "writer-a", policy).unwrap();
+        let path = "pages/sample-note.md";
+        let req = request("sample-change", None, &[(path, Some("sample body"))]);
+        let expected = [Expected {
+            path: path.into(),
+            version: None,
+        }];
+        let Err(error) = store.apply(&history, &req, &expected, &f.scope()) else {
+            panic!("a replaced repository cannot confirm a save");
+        };
+        assert_eq!(
+            history.check_home(&f.home()),
+            Err(knowledge_history::Error::ContextMismatch)
+        );
+        if after == "prepared" {
+            assert!(!f.home().join(path).try_exists().unwrap());
+        } else {
+            assert_eq!(fs::read(f.home().join(path)).unwrap(), b"sample body");
+        }
+        error
+    });
+    for (phase, error) in [ApplyPhase::Install, ApplyPhase::Publish]
+        .into_iter()
+        .zip(outcomes)
+    {
+        let Error::ApplyIndeterminate {
+            phase: failed,
+            cause,
+        } = &error
+        else {
+            panic!("the operation still needs inspection");
+        };
+        assert_eq!(*failed, phase);
+        assert!(matches!(
+            cause.as_ref(),
+            Error::History(knowledge_history::Error::ContextMismatch)
+        ));
+        let storage = std::error::Error::source(&error).unwrap();
+        assert_eq!(storage.downcast_ref::<Error>(), Some(cause.as_ref()));
+        assert_eq!(
+            storage
+                .source()
+                .unwrap()
+                .downcast_ref::<knowledge_history::Error>(),
+            Some(&knowledge_history::Error::ContextMismatch)
+        );
+        let phase = format!("{phase:?}").to_ascii_lowercase();
+        for report in [format!("{error:?}"), error.to_string()] {
+            let report = report.to_ascii_lowercase();
+            assert!(!report.contains("sample") && !report.contains("fixture@example.invalid"));
+            for category in [phase.as_str(), "history", "context", "mismatch"] {
+                assert!(report.contains(category), "missing {category}");
+            }
+        }
+    }
+}
+
 /// A real competing destination after preparation is preserved with the exact candidate untouched.
 #[test]
 fn competing_create_is_not_clobbered() {
