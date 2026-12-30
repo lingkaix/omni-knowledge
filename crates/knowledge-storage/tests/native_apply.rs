@@ -1539,6 +1539,155 @@ fn actual_saved_reopens_and_duplicate_delivery_does_not_reinstall() {
     assert_eq!(f.account.status().unwrap().holdings, 0);
 }
 
+/// Locate the operation's visible recovery evidence for interruption and damage checks.
+fn receipt_path(home: &Path, operation: &str, name: &str) -> PathBuf {
+    home.join("journal/recovery")
+        .join(format!("{:x}", Sha256::digest(operation.as_bytes())))
+        .join(name)
+}
+
+/// Install an approved page through Storage and return the immutable candidate for publication.
+fn install_receipt_page(f: &Fixture, history: &History, operation: &str) -> Oid {
+    let store = f.store();
+    let req = request(operation, None, &[("pages/a.md", Some("approved\n"))]);
+    let expected = [Expected {
+        path: "pages/a.md".into(),
+        version: None,
+    }];
+    let prepared = store.prepare(history, &req, &expected, &f.scope()).unwrap();
+    assert_eq!(
+        store.install(history, operation, &f.scope()).unwrap().phase,
+        Phase::FilesInstalled
+    );
+    prepared.prepared.unwrap().candidate.unwrap()
+}
+
+/// Stop after the visible journal result, then check that recovery exposes only a complete receipt.
+#[test]
+fn saved_receipt_becomes_visible_complete_on_explicit_recovery() {
+    /// Withdraw the first writer's authority at the visible save and observe recovery with fresh authority.
+    struct PublicationPolicy<'a> {
+        context: WriteContext,
+        journal: PathBuf,
+        receipt: PathBuf,
+        observed: Option<&'a OnceLock<Vec<u8>>>,
+    }
+    impl WritePolicy for PublicationPolicy<'_> {
+        /// Require stable final bytes from first visibility through inspection, independent of staging names.
+        fn current(&self) -> Result<WriteContext, Error> {
+            if let Some(observed) = self.observed {
+                match fs::read(&self.receipt) {
+                    Ok(bytes) => {
+                        assert_eq!(
+                            observed.get_or_init(|| bytes.clone()),
+                            &bytes,
+                            "incomplete saved.json exposed"
+                        );
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return Err(Error::Io),
+                }
+            } else if fs::read_to_string(&self.journal)
+                .unwrap()
+                .lines()
+                .any(|line| {
+                    serde_json::from_str::<serde_json::Value>(line)
+                        .is_ok_and(|record| record["outcome"] == "saved_local")
+                })
+            {
+                return Err(Error::Context);
+            }
+            Ok(self.context.clone())
+        }
+    }
+    let f = Fixture::new();
+    let history = f.history();
+    let operation = "publish-page";
+    let candidate = install_receipt_page(&f, &history, operation);
+    let path = receipt_path(&f.home(), operation, "saved.json");
+    let observed = OnceLock::new();
+    let writer = |observation| {
+        Store::open(
+            &f.home(),
+            "lib",
+            "writer-a",
+            PublicationPolicy {
+                context: f.policy.current().unwrap(),
+                journal: f.home().join("journal/writer-a.jsonl"),
+                receipt: path.clone(),
+                observed: observation,
+            },
+        )
+        .unwrap()
+    };
+    assert!(matches!(
+        writer(None).publish(&history, operation, &f.scope()),
+        Err(Error::Context)
+    ));
+    assert!(!path.try_exists().unwrap());
+    let history = f.reopen_history(false);
+    let scope = f.scope();
+    let store = f.store();
+    let published = history.inspect(operation, &f.claim).unwrap();
+    assert!(matches!(published, GitState::Published(_)));
+    assert_eq!(history.head(&f.claim).unwrap().as_ref(), Some(&candidate));
+    assert_ne!(
+        store.inspect(&history, operation, &scope).unwrap().phase,
+        Phase::SavedLocal
+    );
+    assert!(matches!(
+        store.accepted_snapshot(&history, &scope),
+        Err(Error::Indeterminate)
+    ));
+
+    let store = writer(Some(&observed));
+    let saved = store.publish(&history, operation, &scope).unwrap();
+    assert_eq!(saved.phase, Phase::SavedLocal);
+    let inspected = store.inspect(&history, operation, &scope).unwrap();
+    assert_eq!(inspected.phase, Phase::SavedLocal);
+    assert!(inspected.current_matches);
+    assert_eq!(inspected.git, Some(published));
+    let snapshot = store.accepted_snapshot(&history, &scope).unwrap().unwrap();
+    assert_eq!(snapshot.revision(), &candidate);
+    let installed = fs::read_to_string(f.home().join("pages/a.md")).unwrap();
+    assert_eq!(installed, "approved\n");
+    assert_eq!(snapshot.page("pages/a.md").unwrap(), Some(installed));
+    assert_eq!(observed.get(), Some(&fs::read(path).unwrap()));
+}
+
+/// Reopening a damaged proof must preserve its bytes and refuse publication success.
+#[test]
+fn damaged_saved_receipt_refuses_publication() {
+    let f = Fixture::new();
+    let history = f.history();
+    let operation = "publish-page";
+    let candidate = install_receipt_page(&f, &history, operation);
+    assert_eq!(
+        f.store()
+            .publish(&history, operation, &f.scope())
+            .unwrap()
+            .phase,
+        Phase::SavedLocal
+    );
+    let path = receipt_path(&f.home(), operation, "saved.json");
+    fs::write(&path, b"{").unwrap();
+    let store = f.store();
+    let history = f.reopen_history(false);
+    let scope = f.scope();
+    assert!(matches!(
+        store.inspect(&history, operation, &scope),
+        Err(Error::Recovery)
+    ));
+    assert!(matches!(
+        store.accepted_snapshot(&history, &scope),
+        Err(Error::Recovery)
+    ));
+    let result = store.publish(&history, operation, &scope);
+    assert_eq!(fs::read(path).unwrap(), b"{");
+    assert_eq!(history.head(&f.claim).unwrap(), Some(candidate));
+    assert_eq!(result.map(|s| s.phase), Err(Error::Recovery));
+}
+
 /// A changed History binding leaves the write uncertain at two phases with opposite home effects.
 #[test]
 fn uncertain_apply_reports_the_failed_phase_and_history_cause() {
@@ -1799,6 +1948,41 @@ fn initializer_marker_last_and_explicit_recovery_preserve_competitor() {
     ));
     holding.finish().unwrap();
 }
+/// Resuming initialization must preserve a damaged proof and refuse a completed outcome.
+#[test]
+fn damaged_initialization_receipt_refuses_completion() {
+    let f = Fixture::new();
+    let root = f.parent.path().join("new-home");
+    fs::create_dir(&root).unwrap();
+    let store = Store::open(&root, "lib", "writer-a", f.policy.clone()).unwrap();
+    let mut holding = f.preflight_holding();
+    let pre = Preflight {
+        holding: &holding,
+        budget: f.claim.budget(),
+    };
+    let seeds = [Seed {
+        path: "omni-knowledge.json",
+        bytes: MARKER,
+    }];
+    assert!(matches!(
+        store.initialize("init", &seeds, &pre).unwrap(),
+        InitOutcome::Initialized { .. }
+    ));
+    let path = receipt_path(&root, "init", "initialized.json");
+    fs::write(&path, b"{").unwrap();
+    assert!(matches!(
+        store.inspect_initialization("init", &pre),
+        Err(Error::Recovery)
+    ));
+    let outcome = store.resume_initialization("init", &pre);
+    holding.finish().unwrap();
+    assert_eq!(fs::read(path).unwrap(), b"{");
+    match outcome {
+        Ok(InitOutcome::Initialized { .. }) => panic!("damaged receipt reported Initialized"),
+        Ok(InitOutcome::Partial { cause, .. }) | Err(cause) => assert_eq!(cause, Error::Recovery),
+    }
+}
+
 /// Colliding templates refuse before any payload or manifest is installed; original data survives.
 #[test]
 fn initializer_preflight_refuses_existing_destination() {
