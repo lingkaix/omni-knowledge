@@ -1,15 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
-import {
-  isKnowledgeVersionConflict,
-  type KnowledgeClient,
-  type KnowledgeNode,
-  type KnowledgeRead,
-  type KnowledgeSearchPage,
-  type PageHistory,
-  type Passage,
-  type Saved,
-} from "./client";
-import { allowEdit, allowImport } from "./capabilities";
+import type { KnowledgeRead, KnowledgeSearchPage } from "./client";
+import { editor } from "./capabilities";
+import type { Draft, WindowStore } from "./window";
 import { Markdown } from "./Markdown";
 import "./knowledge.css";
 
@@ -69,6 +61,58 @@ function prose(source: string) {
   return source.replace(/^---\n[\s\S]*?\n---(?:\n|$)/, "");
 }
 
+/** Only the view is mounted here. The window retains the entire editor state between visits. */
+function PageInput({ store, draft }: { store: WindowStore; draft: Draft }) {
+  const parent = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (!parent.current || !editor) return;
+    return editor.mount(parent.current, draft.state, (next) => store.update(draft, next));
+  }, [store, draft]);
+  return <div className="page-input" ref={parent} />;
+}
+
+/** Render the admitted window. Keep only mounted controls, sizing, scroll and focus here. */
+export function KnowledgeBrowser({ store }: { store: WindowStore }) {
+  const { root: rootId, folders, settings, mode, offline, notice, preview: current, result } = store;
+  const root = folders.get("")?.value;
+  const library = rootId?.split("/").pop() || "Library";
+  const textRoot = root?.textRoot;
+  const governed = root?.governed;
+  const selected = current?.value;
+  const editing = store.draft;
+  const opening = current && !selected && !current.error;
+  const history = current?.history;
+  const receipt = current?.receipt;
+  const preview = useRef<HTMLElement>(null);
+  const sidebar = useRef<HTMLElement>(null);
+  const menu = useRef<HTMLButtonElement>(null);
+  const search = useRef<HTMLInputElement>(null);
+  const resultOpener = useRef<HTMLButtonElement>(null);
+  const factsButton = useRef<HTMLButtonElement>(null);
+  const factsClose = useRef<HTMLButtonElement>(null);
+  const [drawer, setDrawer] = useState(false);
+  const [facts, setFacts] = useState(false);
+  const [docked, setDocked] = useState(false);
+  const [line, setLine] = useState<number>();
+  const [query, setQuery] = useState("");
+  const [tags, setTags] = useState("");
+  const [enabled, setEnabled] = useState(["bm25"]);
+  const [sources, setSources] = useState(false);
+  const [inactive, setInactive] = useState(false);
+
+  /** Clear only the mounted search controls. */
+  function clearSearch() {
+    setQuery("");
+    setTags("");
+  }
+
+  /** Move focus out of the drawer when opening a page. */
+  function openPage(path: string) {
+    setDrawer(false);
+    setLine(undefined);
+    store.open(path);
+  }
+
   /** Navigate through the same reader and never put an authored URL into the WebView. */
   function follow(href: string) {
     if (!selected || offline) return;
@@ -76,7 +120,7 @@ function prose(source: string) {
       if (/^https?:\/\//i.test(href)) {
         const url = new URL(href);
         if (url.username || url.password) throw new Error();
-        if (window.confirm("Open in your browser?\n" + url.href)) client.external(url.href);
+        if (window.confirm("Open in your browser?\n" + url.href)) store.post({ op: "external", url: url.href });
         return;
       }
       if (/^(\/\/|[a-z][a-z0-9+.-]*:)/i.test(href)) throw new Error();
@@ -94,15 +138,15 @@ function prose(source: string) {
           if (!parts.pop()) throw new Error();
         } else parts.push(part);
       }
-      void openPage(parts.join("/"), undefined, undefined, undefined, anchor);
+      openPage(parts.join("/"));
     } catch {
-      setNotice("This link cannot be opened.");
+      store.message("This link cannot be opened.");
     }
   }
 
   /** Arrow navigation stays in the current result or tree, independent of page selection. */
   function move(event: KeyboardEvent<HTMLDivElement>) {
-    if (composingNow.current) return;
+    if (store.composing) return;
     const rows = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>(".knowledge-ui-title"));
     const index = rows.indexOf(event.target as HTMLButtonElement);
     if (index < 0) return;
@@ -140,9 +184,12 @@ function prose(source: string) {
 
   /** One ordered tree of directly browsed children. */
   function tree(parent: string, depth = 0): ReactNode {
-    return folders[parent]?.map((node) => {
+    const lane = folders.get(parent);
+    if (lane?.error) return <li role="alert">{lane.error}</li>;
+    if (!lane?.value) return <li role="status">Loading…</li>;
+    return lane.value.nodes.map((node) => {
       const folder = node.kind === "folder";
-      const open = expanded.includes(node.id);
+      const open = folders.has(node.id);
       return (
         <li key={node.id} style={{ paddingInlineStart: depth ? 12 : 0 }}>
           <button
@@ -152,7 +199,7 @@ function prose(source: string) {
             data-path={node.id}
             aria-expanded={folder ? open : undefined}
             aria-current={selected?.node.id === node.id}
-            onClick={() => (folder ? toggle(node.id) : void openPage(node.id))}
+            onClick={() => (folder ? store.browse(node.id) : openPage(node.id))}
           >
             {folder && <span aria-hidden="true">{open ? "▾ " : "▸ "}</span>}
             {node.title}
@@ -160,7 +207,7 @@ function prose(source: string) {
           {open && (
             <ul>
               {tree(node.id, depth + 1)}
-              {folders[node.id]?.length === 0 && <li>Empty folder</li>}
+              {folders.get(node.id)?.value?.nodes.length === 0 && <li>Empty folder</li>}
             </ul>
           )}
         </li>
@@ -200,7 +247,7 @@ function prose(source: string) {
                 aria-current={selected?.node.id === node.id}
                 onClick={(event) => {
                   resultOpener.current = event.currentTarget;
-                  void openPage(node.id, undefined, passages[0], version);
+                  openPage(node.id);
                 }}
               >
                 {node.title !== node.id && (
@@ -223,10 +270,10 @@ function prose(source: string) {
                   key={i}
                   onClick={(event) => {
                     resultOpener.current = event.currentTarget;
-                    void openPage(node.id, undefined, passage, version);
+                    openPage(node.id);
                   }}
                 >
-                  {passage.location} · {excerpt(passage)}
+                  {passage.location} · {passage.snippet}
                 </button>
               ))}
             </li>
@@ -289,20 +336,9 @@ function prose(source: string) {
         </p>
         {page.truncated && <p role="alert">Partial preview. This file exceeds the read limit.</p>}
         <div className="actions">
-          {allowEdit && !editing && !page.historical && page.identity?.editable && state?.eligible && (
-            <button
-              disabled={offline || opening || recheck}
-              onClick={() => {
-                stayHere();
-                setEditing(begin(page));
-              }}
-            >
+          {store.canEdit && !editing && (
+            <button disabled={offline} onClick={() => store.edit()}>
               Edit
-            </button>
-          )}
-          {recheck && !opening && !saving && (
-            <button disabled={offline} onClick={() => void openPage(page.node.id)}>
-              Reopen to verify before editing
             </button>
           )}
           <button
@@ -379,13 +415,13 @@ function prose(source: string) {
             </aside>
           )}
         </div>
-        <details id="omni-history">
+        <details id="omni-history" hidden={!history}>
           <summary>History</summary>
           <p id="omni-history-status">{history ? historyLabels[history.status] : "Loading history…"}</p>
           <ol id="omni-history-list">
             {history?.entries.map((entry) => (
               <li key={entry.commit}>
-                <button className="link" onClick={() => void openPage(page.node.id, entry.commit)}>
+                <button className="link" disabled>
                   {entry.commit}
                 </button>{" "}
                 <time dateTime={new Date(entry.time * 1000).toISOString()}>
@@ -400,64 +436,36 @@ function prose(source: string) {
     );
   }
 
+  /** Preserve a single editor across status redraws and confirmation dialogs. */
+  function editorView(session: Draft) {
+    const dirty = !session.state.doc.eq(session.original);
+    return (
+      <>
+        <PageInput store={store} draft={session} />
         <div className="actions">
-          <span role="status">{saving ? "Saving" : dirty ? "Unsaved" : "Unchanged"}</span>
+          <span role="status">{dirty ? "Unsaved" : "Unchanged"}</span>
+          <button className="primary" disabled>
+            Save
+          </button>
           <button
             onClick={async () => {
+              try {
+                await navigator.clipboard.writeText(session.state.doc.sliceString(0, undefined, session.newline));
+              } catch {
+                store.message("Cannot copy the draft. Select and copy the text instead.");
+              }
+            }}
+          >
             Copy draft
           </button>
-          {session.conflict && <button onClick={() => void compare()}>Compare</button>}
           <button
-            disabled={saving}
+            onClick={() => {
+              if (!dirty || window.confirm("Discard the unsaved draft?")) store.discard();
             }}
           >
             {dirty ? "Discard draft" : "Cancel"}
           </button>
         </div>
-        {session.unknown && <p role="alert">Outcome unknown. Check History before another save.</p>}
-        {session.conflict && (
-          <p className="knowledge-ui-conflict" role="alert">
-            This page changed. Current version {session.conflict}.
-          </p>
-        )}
-        {comparing && (
-          <>
-            <div className="comparison">
-              <div>
-                <h3>{winner ? "Current page" : "Original page"}</h3>
-                <pre>{(winner ?? session.base).body}</pre>
-              </div>
-              <div>
-                <h3>Your draft</h3>
-                <pre>{session.mark.draft}</pre>
-              </div>
-            </div>
-            <div className="actions">
-              <button
-                onClick={() => {
-                  scope("comparison");
-                  setComparing(false);
-                }}
-              >
-                Close comparison
-              </button>
-              {winner?.identity?.editable && (
-                <button
-                  onClick={() => {
-                    if (
-                      !window.confirm(
-                        "Use this current revision as the base for your draft? Check the changes before saving.",
-                      )
-                    )
-                      return;
-                  }}
-                >
-                  Reconcile against current
-                </button>
-              )}
-            </div>
-          </>
-        )}
       </>
     );
   }
@@ -477,11 +485,7 @@ function prose(source: string) {
                   type="radio"
                   name="appearance"
                   checked={mode === value}
-                  onChange={() => {
-                    document.documentElement.dataset.scheme = value;
-                    client.appearance(value);
-                    setMode(value);
-                  }}
+                  onChange={() => store.appearance(value)}
                 />
                 {label}
               </label>
@@ -509,12 +513,7 @@ function prose(source: string) {
       <form
         className="search"
         inert={drawer}
-        onFocusCapture={stayHere}
-        onChangeCapture={stayHere}
-        onSubmit={(event) => {
-          event.preventDefault();
-          if (!composingNow.current) void submitSearch();
-        }}
+        onSubmit={(event) => event.preventDefault()}
       >
         <div className="toolbar">
           <button
@@ -542,7 +541,7 @@ function prose(source: string) {
               </button>
             )}
           </div>
-          <button className="primary" type="submit" disabled={offline}>
+          <button className="primary" type="submit" disabled>
             Search pages
           </button>
         </div>
@@ -633,7 +632,7 @@ function prose(source: string) {
   /** Dismiss the top transient surface. Do not intercept native editing commands. */
   useEffect(() => {
     const handle = (e: globalThis.KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229 || composingNow.current) return;
+      if (e.isComposing || e.keyCode === 229 || store.composing) return;
       if (drawer && e.key === "Tab" && sidebar.current) {
         const controls = Array.from(
           sidebar.current.querySelectorAll<HTMLButtonElement>("button:enabled"),
@@ -644,24 +643,20 @@ function prose(source: string) {
         }
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        stayHere();
         setDrawer(false);
-        setSettings(false);
+        store.showSettings(false);
         requestAnimationFrame(() => search.current?.focus());
       } else if (e.key === "Escape") {
         if (drawer) {
           closeDrawer();
         } else if (facts && !docked && !settings) {
           closeFacts();
-        } else if (comparing) {
-          scope("comparison");
-          setComparing(false);
-        } else if (settings) setSettings(false);
+        } else if (settings) store.showSettings(false);
       }
     };
     document.addEventListener("keydown", handle);
     return () => document.removeEventListener("keydown", handle);
-  }, [drawer, settings, comparing, scope, facts, docked]);
+  }, [drawer, settings, store, facts, docked]);
 
   /** The result list stays mounted, retaining its scroll position across a narrow drawer close. */
   function focusResults() {
@@ -681,6 +676,8 @@ function prose(source: string) {
   return (
     <div
       className="knowledge-ui"
+      onCompositionStartCapture={() => store.composition(true)}
+      onCompositionEndCapture={() => store.composition(false)}
     >
       {drawer && <div className="backdrop" aria-hidden="true" onClick={closeDrawer} />}
       <aside
@@ -697,42 +694,34 @@ function prose(source: string) {
           className="brand"
           title={rootId ?? ""}
           onClick={() => {
-            setSettings(false);
+            store.showSettings(false);
             clearSearch();
           }}
         >
           {library}
         </button>
         <small>
-          {rootId} · {textRoot}/
+          {rootId && `${rootId} · ${textRoot}/`}
         </small>
-        <button id="omni-switch-library" disabled={importing || saving} onClick={client.chooseLibrary}>
+        <button
+          id="omni-switch-library"
+          disabled={offline}
+          onClick={() => store.post({ op: "chooseLibrary" })}
+        >
           Switch library
         </button>
         <div className="navigation" onKeyDown={move}>
           <div hidden={settings}>
             <h2>{result ? "Results" : "Browse"}</h2>
-            {loading && (
-              <p className="loading" role="status">
-                {loading}
-              </p>
-            )}
-            {listError && <p role="alert">{listError}</p>}
             {result ? results(result) : <ul aria-label="Pages">{tree("")}</ul>}
-            {folders[""]?.length === 0 && !result && !loading && (
+            {root?.nodes.length === 0 && !result && (
               <p>Empty library. Choose another library to browse.</p>
             )}
           </div>
         </div>
-        {allowImport && !settings && (
-          <button disabled={offline || importing || saving} onClick={() => void importChosen()}>
-            Import file
-          </button>
-        )}
         <button
           onClick={() => {
-            stayHere();
-            setSettings(!settings);
+            store.showSettings(!settings);
             setDrawer(false);
           }}
         >
@@ -746,9 +735,9 @@ function prose(source: string) {
             Opening page…
           </p>
         )}
-        {(importing || importStatus) && (
-          <p role="status">{importing ? "Import in progress…" : importStatus}</p>
-        )}
+        {offline && <p role="alert">Offline. Reconnect to use library actions.</p>}
+        {current?.error && <p role="alert">{current.error}</p>}
+        {store.kept && <p role="status">Unsaved text is kept while this window is open.</p>}
         {notice && (
           <p className="knowledge-ui-status" role="status">
             {notice}
@@ -771,10 +760,7 @@ function prose(source: string) {
       </main>
       <footer inert={drawer}>
         <span>{library}</span>
-        <span id="omni-refresh-status" role="status">
-          {refreshing ? "Refreshing index…" : index}
-        </span>
-        <button id="omni-refresh" disabled={refreshing || offline} onClick={() => void refresh()}>
+        <button id="omni-refresh" disabled>
           Refresh index
         </button>
       </footer>

@@ -108,18 +108,17 @@ export interface KnowledgeVersionConflict {
   currentVersion: string;
 }
 
-/** The desktop adapter is the only host surface used by the knowledge browser. */
-export interface KnowledgeClient {
-  list(parentId: string | null, cursor?: string): Promise<KnowledgeListPage>;
-  read(id: string, revision?: string): Promise<KnowledgeRead>;
-  search(query: Search): Promise<KnowledgeSearchPage>;
-  history(path: string): Promise<PageHistory>;
-  refresh(): Promise<{ complete: boolean; files: number }>;
-  importFile(): Promise<{ node: KnowledgeNode; bytes: number }>;
-  chooseLibrary(): void;
-  appearance(mode: string): void;
-  composition(active: boolean): void;
-  external(url: string): void;
+/** Native fields stay untrusted until projected for the matching window request. */
+export type Reply = Record<string, unknown>;
+
+/** Decode without dispatching or retaining a second copy of a native response. */
+export interface Projections {
+  list(reply: Reply): KnowledgeListPage;
+  read(reply: Reply, id: string, revision?: string): KnowledgeRead;
+  search(reply: Reply, query: Search): KnowledgeSearchPage;
+  history(reply: Reply, path: string): PageHistory;
+  refresh(reply: Reply): { complete: boolean; files: number };
+  importFile(reply: Reply): { node: KnowledgeNode; bytes: number };
 }
 
 /** True when `saveText` rejected because the page version moved. */

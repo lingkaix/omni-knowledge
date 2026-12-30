@@ -1,3 +1,2 @@
-/** Reader build. Import and Edit stay off. The editor build replaces this module. */
-export const allowImport = false;
-export const allowEdit = false;
+/** The reader has no editor code. The editor build replaces this module. */
+export const editor: typeof import("./capabilities.editor").editor | undefined = undefined;

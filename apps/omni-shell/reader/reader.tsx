@@ -1,15 +1,7 @@
 import { createRoot } from "react-dom/client";
-import { useLayoutEffect, useState } from "react";
 import { KnowledgeBrowser } from "./KnowledgeBrowser";
-import { allowEdit, allowImport } from "./capabilities";
-import type {
-  KnowledgeClient,
-  KnowledgeNode,
-  KnowledgePageFacts,
-  KnowledgeRead,
-  PageHistory,
-  Saved,
-} from "./client";
+import { WindowStore } from "./window";
+import type { KnowledgeNode, KnowledgePageFacts, KnowledgeRead, PageHistory, Projections, Reply } from "./client";
 
 interface Bridge {
   postMessage: (data: string) => void;
@@ -21,8 +13,6 @@ function bridge(): Bridge {
   return host.nsh;
 }
 
-/** A JSON reply is only accepted for an outstanding ID and the same root. */
-type Reply = Record<string, unknown>;
 function parent(path: string): string | null {
   const at = path.lastIndexOf("/");
   return at < 0 ? null : path.slice(0, at);
@@ -144,11 +134,11 @@ function passage(item: { snippet: string; keyword?: string; locator: Record<stri
 }
 
 /** Project the selected library's native replies. Reject incompatible shapes before display. */
-const client: KnowledgeClient = {
+const decode: Projections = {
   /** Load direct children. A refused page must not look like an empty folder. */
-  async list(parentId: string | null) {
-    const reply = await call({ op: "browse", path: parentId ?? "", limit: 1000 });
-    const textRoot = typeof reply.text_root === "string" ? reply.text_root : "pages";
+  list(reply) {
+    const textRoot = reply.text_root;
+    if (typeof textRoot !== "string" || !textRoot) throw new Error("invalid");
     const history = reply.history === true;
     if (!Array.isArray(reply.entries)) throw new Error("invalid");
     const entries = reply.entries;
@@ -168,8 +158,7 @@ const client: KnowledgeClient = {
     };
   },
   /** Preserve facts and identity from the same exact revision as the returned text. */
-  async read(id: string, revision?: string): Promise<KnowledgeRead> {
-    const reply = await call({ op: "read", path: id, revision });
+  read(reply, id, revision): KnowledgeRead {
     if (
       (reply.label !== "ungoverned_source" && reply.label !== "accepted") ||
       (revision !== undefined && reply.version !== revision) ||
@@ -221,8 +210,7 @@ const client: KnowledgeClient = {
     };
   },
   /** Return the applied selection and the matching native evidence in ranked order. */
-  async search(query) {
-    const reply = await call({ op: "search", ...query });
+  search(reply, query) {
     if (
       !Array.isArray(reply.hits) ||
       !Array.isArray(reply.coverage) ||
@@ -261,8 +249,7 @@ const client: KnowledgeClient = {
     };
   },
   /** Admit only redacted commit metadata for the requested path. */
-  async history(path) {
-    const reply = await call({ op: "history", path });
+  history(reply, path) {
     const { status, entries } = reply;
     if (
       reply.path !== path ||
@@ -286,8 +273,7 @@ const client: KnowledgeClient = {
     };
   },
   /** Require an explicit lexical-only completion or partial outcome. */
-  async refresh() {
-    const reply = await call({ op: "refresh" });
+  refresh(reply) {
     if (
       reply.error ||
       reply.embeddings !== false ||
@@ -298,39 +284,36 @@ const client: KnowledgeClient = {
     return { complete: reply.complete, files: reply.files };
   },
   /** The native picker chooses the original and returns its actual destination. */
-  async importFile() {
-    if (!allowImport) throw new Error("hidden");
-    const reply = await call({ op: "chooseImport" });
+  importFile(reply) {
     if (typeof reply.path !== "string" || !reply.path.startsWith("raw/") || typeof reply.bytes !== "number")
       throw new Error("indeterminate");
     return { node: node(reply.path), bytes: reply.bytes };
-  },
-  /** Request a folder choice. Only the native reply selects another library. */
-  chooseLibrary() {
-    post({ op: "chooseLibrary" });
-  },
-  /** Match the window chrome to the selected scheme. */
-  appearance(mode) {
-    post({ op: "appearance", mode });
-  },
-  /** Suppress publication while the input method controls provisional text. */
-  composition(active) {
-    post({ op: "composition", active });
-  },
-  /** Hand an explicitly selected web link to the system browser. */
-  external(url) {
-    post({ op: "external", url });
   },
 };
 
 const host = document.getElementById("knowledge-ui");
 if (host) {
-  createRoot(host).render(<OmniKnowledgeBrowser />);
-  if (host.hasAttribute("data-proof"))
-    void call({ op: "read", path: "raw/hello.md" }).then(
-      (reply) => {
-        if (reply.label === "ungoverned_source") post({ op: "seen", text: JSON.stringify(reply) });
-      },
-      () => {},
-    );
+  const root = createRoot(host);
+  const store: WindowStore = new WindowStore(
+    decode,
+    (message) => bridge().postMessage(JSON.stringify(message)),
+    () => root.render(<KnowledgeBrowser store={store} />),
+  );
+  window.addEventListener("message", ({ data }) => {
+    if (typeof data !== "string") return;
+    let reply: Reply;
+    try {
+      reply = JSON.parse(data);
+    } catch {
+      return;
+    }
+    if (!reply || typeof reply !== "object") return;
+    store.receive(reply);
+    if (host.hasAttribute("data-proof") && store.root) {
+      if (!store.preview) store.open("raw/hello.md");
+      else if (store.preview.id === reply.id && store.preview.value?.label === "ungoverned_source")
+        store.post({ op: "seen", text: JSON.stringify(reply) });
+    }
+  });
+  store.browse("");
 }
