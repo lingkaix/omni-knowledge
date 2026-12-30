@@ -253,7 +253,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y \
             xvfb libwebkitgtk-6.0-4 libgtk-4-1 ca-certificates file imagemagick xdotool dbus-x11 git \
-            python3-gi gir1.2-atspi-2.0 at-spi2-core gsettings-desktop-schemas \
+            python3-gi gir1.2-atspi-2.0 at-spi2-core gsettings-desktop-schemas libglib2.0-bin \
             ibus ibus-gtk4 ibus-libpinyin fonts-noto-cjk
       - name: Prepare the harness and run Chromium for the full journey
         shell: bash
