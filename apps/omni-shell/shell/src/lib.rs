@@ -480,8 +480,7 @@ fn import_original(root: &Path, path: &Path) -> Option<Value> {
     if ui_bridge::bind_import(&mut library, &command).is_err() {
         return Some(json!({"op":"error","code":"refused"}));
     }
-    let mut result: Value = serde_json::from_str(&ui_bridge::answer(&library, &command)?).ok()?;
-    Some(result)
+    serde_json::from_str(&ui_bridge::answer(&library, &command)?).ok()
 }
 
 /// Render the state as a document. Ready roots deliberately share one document: a switch is

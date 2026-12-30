@@ -65,11 +65,11 @@ jobs:
           cargo build --release --locked --manifest-path "$RUNNER_TEMP/nsh-0.8.1/Cargo.toml" -p nsh-cli
           echo "$RUNNER_TEMP/nsh-0.8.1/target/release" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/nsh-0.8.1/target/release/nsh" --version | grep -F 0.8.1
-      - name: Reject retired reader dispatch and duplicate search controls
+      - name: Reject retired reader dispatch, duplicate search controls and host import counts
         shell: bash
         run: |
           set -euo pipefail
-          if git grep -nE 'omniAwait|__formId|omni-filter-submit|omniResetLibraryBoundary|query_including_sources' -- \
+          if git grep -nE 'omniAwait|__formId|omni-filter-submit|omniResetLibraryBoundary|query_including_sources|result\["bytes"\] *=' -- \
             apps/omni-shell/{page,shell}/src 'apps/omni-shell/reader/*.tsx' src/native_service/reader_filters.rs crates/ui-bridge/src/lib.rs
           then exit 1
           else test "$?" -eq 1

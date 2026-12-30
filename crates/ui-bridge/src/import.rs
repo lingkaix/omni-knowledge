@@ -72,7 +72,7 @@ pub(super) fn import(library: &Library, value: &Value) -> String {
             .map_err(|error| import_error(&format!("{error:#}")))
     })();
     match result {
-        Ok(path) => json!({"op":"import","path":path}).to_string(),
+        Ok(path) => json!({"op":"import","path":path,"bytes":approved.bytes.len()}).to_string(),
         Err(error) => error_json(&error, name),
     }
 }
