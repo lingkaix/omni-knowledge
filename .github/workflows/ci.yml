@@ -140,6 +140,39 @@ jobs:
         env:
           OMNI_NATIVE_TRACE: '1'
         run: python3 scripts/native-gate-observer.py
+      - name: Check bridge history publication in separate processes
+        if: ${{ github.event_name == 'workflow_dispatch' && !cancelled() }}
+        timeout-minutes: 30
+        env:
+          OMNI_NATIVE_TRACE: '1'
+        shell: bash
+        run: |
+          set -eo pipefail
+          mkdir -p temp/ci-evidence
+          python3 -B -u - <<'PY' 2>&1 | tee temp/ci-evidence/bridge-publication.log
+          import os
+          from pathlib import Path
+          import subprocess
+          from scripts.gate import isolated_test_environment
+
+          deps = Path(os.environ.get("CARGO_TARGET_DIR") or "target").resolve() / "debug/deps"
+          binaries = [p for p in deps.glob("publish-*") if p.is_file() and os.access(p, os.X_OK)]
+          if len(binaries) != 1:
+              raise SystemExit(f"Expected one ui-bridge publish executable, found {binaries}")
+          case = "history_drops_sibling_paths_the_reader_cannot_see"
+          with isolated_test_environment() as (env, _):
+              for number in range(1, 51):
+                  print(f"Run {number}/50: {binaries[0]} --exact {case}")
+                  result = subprocess.run(
+                      [binaries[0], "--exact", case, "--format=pretty"],
+                      cwd="crates/ui-bridge", env=env, stdout=subprocess.PIPE, text=True, errors="replace",
+                  )
+                  print(result.stdout, end="")
+                  result.check_returncode()
+                  lines = result.stdout.splitlines()
+                  if "running 1 test" not in lines or f"test {case} ... ok" not in lines:
+                      raise SystemExit(f"Expected exactly one passing test named {case}")
+          PY
       - name: Stage macOS headless artifact
         run: |
           python3 -B tests/tools/headless_stage.py
