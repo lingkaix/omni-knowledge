@@ -2393,6 +2393,59 @@ fn accepted_byte_lookup_requires_the_exact_path_and_first_parent() {
     );
 }
 
+/// Direct Save follows only accepted first parents, excluding the edge into the seen revision.
+#[test]
+fn unchanged_paths_require_the_complete_accepted_interval() {
+    let f = Fixture::new();
+    let claim = &f.admission.claim;
+    let base = f.commit("initial", None, "original");
+    let approval = proposal(&f, "edit", &base, "edited");
+    let merge = f
+        .history
+        .prepare_confirmation("merge", &approval, claim)
+        .unwrap()
+        .candidate
+        .unwrap();
+    assert!(matches!(
+        f.history.publish("merge", claim).unwrap(),
+        State::Published(_)
+    ));
+    let unchanged = |seen, head, path| {
+        f.history
+            .accepted_paths_unchanged(seen, head, &[path], claim)
+            .unwrap()
+    };
+    assert!(!unchanged(&base, &merge, "pages/a.md"));
+    assert!(unchanged(&base, &merge, "pages/b.md"));
+    assert!(!unchanged(&approval.candidate, &merge, "pages/b.md"));
+
+    // Only History permits removal of the marker. Both endpoints lack that entry.
+    let marker = "omni-knowledge.json";
+    let publish = |id, parent, text| {
+        let request = f.request(id, Some(parent), &[(marker, text)]);
+        let prepared = f.history.prepare(&request, claim).unwrap();
+        assert!(matches!(
+            f.history.publish(id, claim).unwrap(),
+            State::Published(_)
+        ));
+        prepared.candidate.unwrap()
+    };
+    let added = publish("add-marker", merge.clone(), Some("{}"));
+    let head = publish("remove-marker", added.clone(), None);
+    assert!(!unchanged(&merge, &head, marker));
+    assert!(!unchanged(&merge, &added, "pages/a.md"));
+    assert!(unchanged(&merge, &head, "pages/a.md"));
+    let limited = Admission::with_budget(Budget {
+        max_files: 1,
+        ..claim.budget()
+    });
+    assert_eq!(
+        f.history
+            .accepted_paths_unchanged(&merge, &head, &["pages/a.md"], &limited.claim),
+        Err(Error::Capacity)
+    );
+}
+
 /// Stop before the first tree or commit pin and reopen the private recipe.
 /// Changing only the input that maps to the same stamped bytes must still refuse.
 #[test]
