@@ -256,6 +256,56 @@ fn cli_bm25_excerpts_never_use_markdown_frontmatter() {
     assert_eq!(header["kind"], "metadata_observation");
 }
 
+/// Keep original scan ranges through Markdown front matter and clipped matches.
+/// Only a verified body match supplies text that the caller can mark as a passage.
+#[test]
+fn cli_grep_preserves_markdown_match_locations() {
+    let fixture = Fixture::new();
+    let path = "pages/passage.md";
+    let title = "title: PassageHeaderOnly";
+    let long = "Z".repeat(700);
+    let page = format!("---\n{title}\n---\n前置 item42!\nitem7 end\n{long}\n");
+    fs::write(fixture.root.join(path), &page).unwrap();
+    fixture.index(&fixture.root);
+
+    // Each tuple describes a known source line and its exact match, not the rendered snippet.
+    let check = |pattern: &str, occurrences: &[(usize, &str)]| {
+        let result = fixture.search(&[pattern, "--mode", "grep"]);
+        let hit = result["groups"][0]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|hit| hit["source"]["path"] == path)
+            .unwrap_or_else(|| panic!("missing {path} for {pattern}: {result}"));
+        let evidence = hit["evidence"].as_array().unwrap();
+        assert_eq!(evidence.len(), occurrences.len(), "{hit}");
+        for (item, &(line, matched)) in evidence.iter().zip(occurrences) {
+            let prefix: String = page.split_inclusive('\n').take(line - 1).collect();
+            let start = prefix.len() + page.lines().nth(line - 1).unwrap().find(matched).unwrap();
+            assert_eq!(item["method"], "regex");
+            assert_eq!(item["keyword"], pattern);
+            assert_eq!(
+                item["locator"],
+                json!({"type":"original_lines", "start_line":line,
+                "end_line":line,"start_byte":start.to_string(),"end_byte":(start+matched.len()).to_string()})
+            );
+            if line == 2 {
+                assert_eq!(item["kind"], "metadata_observation", "{item}");
+                assert_eq!(item["snippet"], "");
+            } else {
+                assert_eq!(item["kind"], "verified_match");
+                assert_eq!(
+                    item["snippet"],
+                    matched.chars().take(500).collect::<String>()
+                );
+            }
+        }
+    };
+    check("item[0-9]+", &[(4, "item42"), (5, "item7")]);
+    check("Z{700}", &[(6, &long)]);
+    check("^title:.*", &[(2, title)]);
+}
+
 /// Extract path data while checking every group/file remains labelled with its actual library.
 fn paths(search: &Value, id: &str) -> BTreeSet<String> {
     let group = search["groups"]

@@ -611,6 +611,87 @@ fn governed_cli_and_stdio_use_the_same_accepted_snapshot() {
     );
 }
 
+/// Distinguish located header evidence from real regex passages on both governed inputs.
+/// The included original has a different header length and a non-`.md` Markdown suffix.
+#[test]
+fn governed_grep_preserves_page_and_original_locations() {
+    let f = Fixture::new();
+    let path = "pages/passage.md";
+    let raw = "raw/note.markdown";
+    let long = "Z".repeat(700);
+    let body = format!("前置 item42!\nitem7 end\n{long}");
+    let page = f.page(&body, json!({"title":"PassageHeaderOnly"}));
+    let original = format!("---\ntitle: OriginalOnly\n---\n{body}\n");
+    f.publish(&[(SCHEMA_PATH, SCHEMA), (path, &page)]);
+    fs::write(f.home.join(raw), &original).unwrap();
+
+    let check = |pattern: &str, matches: &[&str]| {
+        let output = f
+            .command("history")
+            .args([
+                "search",
+                pattern,
+                "--mode",
+                "grep",
+                "--canonical",
+                "--json",
+                "--include-sources",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        expect(&result, &[path], &[raw]);
+        let group = &result["groups"][0];
+        for hit in group["files"].as_array().unwrap() {
+            let source = if hit["source"]["path"] == path {
+                assert!(group["generation_id"].is_string());
+                assert_eq!(hit["notebook_revision"], group["generation_id"]);
+                assert_eq!(hit["content_digest"], sha(page.as_bytes()));
+                &page
+            } else {
+                &original
+            };
+            let evidence = hit["evidence"].as_array().unwrap();
+            assert_eq!(evidence.len(), matches.len(), "{hit}");
+            for (item, &needle) in evidence.iter().zip(matches) {
+                // Locate the authored fixture tokens independently of the returned snippet.
+                let matched = if needle == "title:" {
+                    source
+                        .lines()
+                        .find(|line| line.starts_with(needle))
+                        .unwrap()
+                } else {
+                    needle
+                };
+                let start = source.find(matched).unwrap();
+                let line = source[..start].matches('\n').count() + 1;
+                assert_eq!(
+                    item["locator"],
+                    json!({"type":"original_lines", "start_line":line,
+                    "end_line":line,"start_byte":start.to_string(),"end_byte":(start+matched.len()).to_string()})
+                );
+                assert_eq!(item["source_digest"], sha(source.as_bytes()));
+                assert_eq!(item["method"], "regex");
+                assert_eq!(item["keyword"], pattern);
+                if needle == "title:" {
+                    assert_eq!(item["kind"], "metadata_observation", "{item}");
+                    assert_eq!(item["snippet"], "");
+                } else {
+                    assert_eq!(item["kind"], "verified_match");
+                    assert_eq!(
+                        item["snippet"],
+                        matched.chars().take(500).collect::<String>()
+                    );
+                }
+            }
+        }
+    };
+    check("item[0-9]+", &["item42", "item7"]);
+    check("Z{700}", &[&long]);
+    check("^title:.*", &["title:"]);
+}
+
 /// Prove the governed hit contract carries exact page evidence without widening source access.
 #[test]
 fn governed_hits_carry_page_evidence() {
