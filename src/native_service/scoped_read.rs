@@ -3,7 +3,7 @@
 //! Browse, verify, and read go through `NativeLibraryService`. This module does not
 //! walk directories or read file bytes itself.
 
-use std::path::Path;
+use std::{fs::File, path::Path};
 
 use base64::Engine;
 use omni_service::{
@@ -76,6 +76,39 @@ pub fn browse_outside(
     Ok(found)
 }
 
+/// Native version and policy pins for a working read or direct listing.
+pub struct WorkingAccess {
+    delivery: wire::runtime::Delivery,
+    library: String,
+    directories: Vec<String>,
+}
+
+impl WorkingAccess {
+    /// Recheck the pins and each disclosed directory under the selected home.
+    /// A new marker inside a child does not change its parent's directory version.
+    pub fn check(&self, root: &File, library: &str) -> Result<(), Error> {
+        if self.library != library {
+            return Err(Error::Invalid);
+        }
+        self.delivery.check().map_err(|_| Error::NotFound)?;
+        for path in &self.directories {
+            let directory =
+                super::LibraryHost::open_root(root, path).map_err(|_| Error::NotFound)?;
+            if !matches!(
+                rustix::fs::statat(
+                    &directory,
+                    crate::CONFIG_FILE,
+                    rustix::fs::AtFlags::SYMLINK_NOFOLLOW
+                ),
+                Err(rustix::io::Errno::NOENT)
+            ) {
+                return Err(Error::NotFound);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// List only the direct children of `path` through the same native browse owner.
 pub fn browse_direct(
     root: &Path,
@@ -83,6 +116,16 @@ pub fn browse_direct(
     cursor: Option<&str>,
     limit: u32,
 ) -> Result<Vec<Entry>, Error> {
+    checked_browse(root, path, cursor, limit).map(|(entries, _)| entries)
+}
+
+/// List direct children and keep the exact native delivery for a later permission check.
+pub fn checked_browse(
+    root: &Path,
+    path: &str,
+    cursor: Option<&str>,
+    limit: u32,
+) -> Result<(Vec<Entry>, WorkingAccess), Error> {
     if cursor.is_some() {
         return Err(Error::UnsupportedCursor);
     }
@@ -90,7 +133,7 @@ pub fn browse_direct(
         return Err(Error::Invalid);
     }
     let opened = open(root)?;
-    let page = call(
+    let (page, delivery) = call(
         &opened.service,
         &opened.session,
         serde_json::json!({
@@ -118,11 +161,34 @@ pub fn browse_direct(
         });
     }
     found.sort_by(|left, right| left.path.cmp(&right.path));
-    Ok(found)
+    let directories = found
+        .iter()
+        .filter(|entry| entry.directory)
+        .map(|entry| entry.path.clone())
+        .chain((!path.is_empty()).then(|| path.to_owned()))
+        .collect();
+    Ok((
+        found,
+        WorkingAccess {
+            delivery,
+            library: opened.service.library_id().as_str().to_owned(),
+            directories,
+        },
+    ))
 }
 
 /// Read one range of a file the owner lists. Governed paths are refused by the caller first.
 pub fn read_range(root: &Path, path: &str, offset: u64, length: u64) -> Result<Range, Error> {
+    checked_read(root, path, offset, length).map(|(range, _)| range)
+}
+
+/// Keep the exact source verification behind the requested range, without caching its body.
+pub fn checked_read(
+    root: &Path,
+    path: &str,
+    offset: u64,
+    length: u64,
+) -> Result<(Range, WorkingAccess), Error> {
     if length == 0 || path.is_empty() {
         return Err(Error::Invalid);
     }
@@ -135,7 +201,7 @@ pub fn read_range(root: &Path, path: &str, offset: u64, length: u64) -> Result<R
         .ok_or(Error::Invalid)?;
     let size = json_u64(source.get("size_bytes")).ok_or(Error::Invalid)?;
     let source_ref = serde_json::json!({"library_id": library_id, "source_id": source_id});
-    let verified = call(
+    let (verified, delivery) = call(
         &opened.service,
         &opened.session,
         serde_json::json!({
@@ -154,7 +220,7 @@ pub fn read_range(root: &Path, path: &str, offset: u64, length: u64) -> Result<R
         .and_then(|item| item.get("version"))
         .cloned()
         .ok_or(Error::Invalid)?;
-    let content = call(
+    let (content, _) = call(
         &opened.service,
         &opened.session,
         serde_json::json!({
@@ -176,7 +242,14 @@ pub fn read_range(root: &Path, path: &str, offset: u64, length: u64) -> Result<R
         .get("truncated")
         .and_then(|item| item.as_bool())
         .unwrap_or(false);
-    Ok(Range { bytes, truncated })
+    Ok((
+        Range { bytes, truncated },
+        WorkingAccess {
+            delivery,
+            library: library_id.to_owned(),
+            directories: Vec::new(),
+        },
+    ))
 }
 
 struct Opened {
@@ -188,6 +261,9 @@ struct Opened {
 
 fn open(root: &Path) -> Result<Opened, Error> {
     let library = crate::KnowledgeBase::open(root).map_err(|_| Error::NotFound)?;
+    if library.root != root.canonicalize().map_err(|_| Error::NotFound)? {
+        return Err(Error::NotFound);
+    }
     let mut policy = LocalPolicy {
         mode: wire::ExposureMode::ReadOnly,
         sensitive: false,
@@ -219,7 +295,7 @@ fn collect(
     skip: Option<&str>,
     found: &mut Vec<Entry>,
 ) -> Result<(), Error> {
-    let page = call(
+    let (page, _) = call(
         service,
         session,
         serde_json::json!({
@@ -274,7 +350,7 @@ fn listed_file(
         return Err(Error::Invalid);
     }
     for (index, part) in parts.iter().enumerate() {
-        let page = call(
+        let (page, _) = call(
             service,
             session,
             serde_json::json!({
@@ -313,11 +389,12 @@ fn listed_file(
     Err(Error::NotFound)
 }
 
+/// Decode the native response and return its live checks with the result.
 fn call(
     service: &NativeLibraryService,
     session: &Session,
     command: serde_json::Value,
-) -> Result<serde_json::Value, Error> {
+) -> Result<(serde_json::Value, wire::runtime::Delivery), Error> {
     let frame = serde_json::to_vec(&serde_json::json!({
         "wire_version": 1,
         "request_id": "scoped-read",
@@ -344,7 +421,7 @@ fn call(
             },
         );
     }
-    Ok(result)
+    Ok((result, delivery))
 }
 
 fn json_u64(value: Option<&serde_json::Value>) -> Option<u64> {
