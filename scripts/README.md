@@ -6,6 +6,7 @@ Read [the root guide](../README.md) and [toolchain](../docs/toolchain.md) first.
 ## Deterministic CI Gate
 
 All modes reject retired file-tracking projection, journal and checkpoint paths before running commands.
+They also reject the retired `PollFd` wait in `src/mcp_capture.rs` so capture and History share the bounded terminal wait.
 
 `python3 scripts/gate.py self-test` admits command success, deliberate failure, timeout, and test-accounting refusals with stable stand-ins.
 It does not prove product behavior.

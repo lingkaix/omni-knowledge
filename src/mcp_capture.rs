@@ -24,6 +24,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{IsTerminal, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const MAX_SUMMARY_BYTES: usize = 16 * 1024;
@@ -98,7 +99,7 @@ pub(crate) fn register(
         root.try_clone().map_err(|_| ErrorCode::NotExposed)
     })?;
     let text_root = selected_layout(&root, &request.library_id)?;
-    confirm(&kb.root, &relative, &request).map_err(|_| ErrorCode::ConfirmationRequired)?;
+    confirm(&kb.root, &relative, &request, &permit).map_err(|_| ErrorCode::ConfirmationRequired)?;
     let delivery = permit.clone();
     let operation_id = Id::new(stage_id.clone()).map_err(|_| ErrorCode::Internal)?;
     let receipt = ApprovedCapture {
@@ -155,8 +156,14 @@ fn selected_layout(root: &File, library: &Id) -> Result<&'static str, ErrorCode>
 }
 
 /// Displays one complete intent to the foreground owner of the controlling terminal.
-/// Pending terminal input and protocol stdin are never accepted as this response.
-fn confirm(root: &Path, path: &RelativePath, request: &Capture) -> std::io::Result<()> {
+/// Refuse a lost permit or foreground, a timeout, or any response except the fresh
+/// challenge on that terminal. Never accept pending input or protocol stdin.
+fn confirm(
+    root: &Path,
+    path: &RelativePath,
+    request: &Capture,
+    permit: &Permit,
+) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind};
 
     let refusal = || {
@@ -193,6 +200,18 @@ fn confirm(root: &Path, path: &RelativePath, request: &Capture) -> std::io::Resu
     tcflush(&tty, QueueSelector::IFlush)?;
     write!(tty, "Type {answer} to register: ")?;
     tty.flush()?;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut response = [0; 32];
+    let count = crate::publication::terminal_io(
+        || {
+            if permit.check().is_err() || tcgetpgrp(&tty)? != getpgrp() {
+                return Err(refusal().into());
+            }
+            Ok(deadline)
+        },
+        || (&tty).read(&mut response),
+    )
+    .map_err(|_| refusal())?;
     if &response[..count] == format!("{answer}\n").as_bytes() && tcgetpgrp(&tty)? == getpgrp() {
         Ok(())
     } else {
