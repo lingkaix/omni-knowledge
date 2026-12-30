@@ -839,16 +839,22 @@ fn approve(
     show(&mut display)?;
     let response = format!("approve {operation}");
     writeln!(display, "Type {response:?} to confirm.")?;
+    let check = || {
+        if let Some(stop) = scope.claim.stop_requested(scope.key)? {
+            return Err(Error::Stopped(stop).into());
+        }
+        Ok(scope.claim.deadline())
+    };
     let mut pending = display.as_slice();
     while !pending.is_empty() {
-        let written = terminal_io(scope, || tty.write(pending))?;
+        let written = terminal_io(check, || tty.write(pending))?;
         ensure!(written > 0, "owner terminal closed");
         pending = &pending[written..];
     }
     let mut line = [0; 512];
     let mut length = 0;
     while length < line.len() {
-        let read = terminal_io(scope, || tty.read(&mut line[length..]))?;
+        let read = terminal_io(check, || tty.read(&mut line[length..]))?;
         ensure!(read > 0, "owner terminal closed");
         length += read;
         if let Some(end) = line[..length].iter().position(|byte| *byte == b'\n') {
@@ -861,16 +867,14 @@ fn approve(
     bail!("owner confirmation refused")
 }
 
-/// Bound foreground terminal I/O to the current command's cancellation and deadline.
-fn terminal_io<T>(scope: &Scope<'_>, mut attempt: impl FnMut() -> io::Result<T>) -> Result<T> {
+/// Recheck the caller's authority or cancellation and absolute deadline before each
+/// nonblocking terminal attempt. Only WouldBlock can wait. All other errors end the prompt.
+pub(crate) fn terminal_io<T>(
+    check: impl Fn() -> Result<Instant>,
+    mut attempt: impl FnMut() -> io::Result<T>,
+) -> Result<T> {
     loop {
-        if let Some(stop) = scope.claim.stop_requested(scope.key)? {
-            return Err(Error::Stopped(stop).into());
-        }
-        let remaining = scope
-            .claim
-            .deadline()
-            .saturating_duration_since(Instant::now());
+        let remaining = check()?.saturating_duration_since(Instant::now());
         ensure!(!remaining.is_zero(), "owner confirmation deadline expired");
         match attempt() {
             Ok(value) => return Ok(value),

@@ -339,6 +339,13 @@ def check_storage_owners():
                 raise GateError(f"tracking state outside Storage: {path.relative_to(root)}")
 
 
+def check_capture_terminal():
+    """Reject the retired readiness poll on the capture terminal."""
+    capture = Path(__file__).resolve().parents[1] / "src/mcp_capture.rs"
+    if re.search(r"\bPollFd\b", capture.read_text(encoding="utf-8")):
+        raise GateError("capture must use the shared bounded terminal wait")
+
+
 def main():
     """Dispatch one documented gate mode and return nonzero on any failed observation."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -348,6 +355,7 @@ def main():
     parser.add_argument("--timeout-seconds", type=float, default=1800)
     arguments = parser.parse_args()
     check_storage_owners()
+    check_capture_terminal()
     if arguments.timeout_seconds <= 0:
         parser.error("timeout must be positive")
     evidence = arguments.evidence_dir.resolve()
