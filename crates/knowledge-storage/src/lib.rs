@@ -1431,17 +1431,26 @@ impl<P: WritePolicy> Store<P> {
         if !self.matches(&intent, work)? || history.head(scope.claim)? != prepared.candidate {
             return Err(Error::Indeterminate);
         }
-        self.admit_intent(&intent, c, work)?;
-        let proof = journal.append_checked(
-            operation,
-            &intent.fingerprint,
-            prepared.candidate.as_ref().map(|o| o.as_str()),
-            "saved_local",
-            || {
+        // A verified receipt already proves the save; a present receipt that fails verification
+        // returns Recovery and stays in place for inspection.
+        if !self.saved_proof(lane, &dir, &intent, &prepared, work)? {
+            self.admit_intent(&intent, c, work)?;
+            let proof = journal.append_checked(
+                operation,
+                &intent.fingerprint,
+                prepared.candidate.as_ref().map(|o| o.as_str()),
+                "saved_local",
+                || {
+                    self.live(c)?;
+                    work.check()
+                },
+            )?;
+            self.admit_intent(&intent, c, work)?;
+            native::control_atomic_checked(&dir, "saved.json", &proof, || {
                 self.live(c)?;
                 work.check()
-            },
-        )?;
+            })?;
+        }
         Ok(Inspection {
             newly_prepared: false,
             phase: Phase::SavedLocal,

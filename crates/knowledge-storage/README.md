@@ -41,6 +41,8 @@ Exclusive text-save `new-N` files contain exact staged candidate bytes independe
 Only the selected operation's candidate is copied to an independent install inode, then installed by no-replace rename; simultaneous copy costs are pre-admitted, and partial copies remain visible for inspection.
 Unknown recovery files and contradictory facts require inspection, never deletion or adoption.
 A successful save requires actual matching home bytes, actual Git publication and a synchronized visible final journal record; Git Published alone is not saved_local.
+The completion receipts `saved.json` and `initialized.json` are written as a synchronized private attempt, then renamed without replacement, so a stop never leaves a partial receipt at the final name.
+A present receipt counts only after it verifies against its journal record; then no second terminal record is appended. A receipt that fails verification returns `Recovery` and stays unchanged for inspection.
 
 Prepare records visible intent before effects, stages exact candidates exclusively and prepares the immutable Git operation.
 Install checks expected full SHA-256 plus native identity/stat, rechecks live claim and current policy immediately before displacement, moves the selected old entry into a no-clobber recovery name, rechecks the displaced bytes and installs the candidate exclusively.

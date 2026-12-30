@@ -299,15 +299,8 @@ impl<P: WritePolicy> Store<P> {
         }
         self.live(&c)?;
         if confirmed.len() == intent.files.len()
-            && native::regular(&dir, "initialized.json")?.is_some()
+            && self.initialized_proof(&lane.journal, &dir, operation, &fp, &b)?
         {
-            let proof: journal::Proof = native::control(&dir, "initialized.json", b.control())?;
-            journal::Journal::read(&lane.journal, &proof.writer, b.control())?.verify(
-                &proof,
-                operation,
-                &fp,
-                "initialized",
-            )?;
             return Ok(InitOutcome::Initialized {
                 manifest: native::observe(&self.root, "omni-knowledge.json", b.bytes, b.deadline)?
                     .ok_or(Error::Recovery)?,
@@ -405,7 +398,30 @@ impl<P: WritePolicy> Store<P> {
         )?;
         self.initial_marker(text.as_bytes(), &c, &bounds)?;
         let mut journal = journal::Journal::open(&lane.journal, &self.writer, bounds.control())?;
-        self.finish_init(&intent, &dir, &mut journal, &c, &bounds)
+        self.finish_init(&intent, &dir, &lane.journal, &mut journal, &c, &bounds)
+    }
+    /// Verify a present `initialized.json` against its synchronized journal record.
+    /// Returns false when the receipt is absent. A present receipt that does not verify returns
+    /// `Recovery` and stays in place for inspection; existence alone never proves initialization.
+    fn initialized_proof(
+        &self,
+        records: &File,
+        dir: &File,
+        operation: &str,
+        fingerprint: &str,
+        b: &Bounds,
+    ) -> Result<bool, Error> {
+        if native::regular(dir, "initialized.json")?.is_none() {
+            return Ok(false);
+        }
+        let proof: journal::Proof = native::control(dir, "initialized.json", b.control())?;
+        journal::Journal::read(records, &proof.writer, b.control())?.verify(
+            &proof,
+            operation,
+            fingerprint,
+            "initialized",
+        )?;
+        Ok(true)
     }
     /// Validate supported raw manifest bytes without ever serializing the lossy metadata projection.
     fn initial_marker(&self, bytes: &[u8], c: &WriteContext, b: &Bounds) -> Result<(), Error> {
@@ -453,10 +469,13 @@ impl<P: WritePolicy> Store<P> {
         Ok(())
     }
     /// Install proven stages idempotently by native inode AND digest; the marker is always last.
+    /// `records` is the visible journal directory used to verify a present receipt; `journal`
+    /// appends this writer's `initialized` record only when no verified receipt exists.
     fn finish_init(
         &self,
         intent: &Payload,
         dir: &File,
+        records: &File,
         journal: &mut journal::Journal,
         c: &WriteContext,
         b: &Bounds,
@@ -492,7 +511,13 @@ impl<P: WritePolicy> Store<P> {
                 installed.push(item.path.clone());
             }
             self.live(c)?;
-            let proof = journal.append(&intent.operation_id, &fp, None, "initialized")?;
+            if !self.initialized_proof(records, dir, &intent.operation_id, &fp, b)? {
+                let proof = journal.append(&intent.operation_id, &fp, None, "initialized")?;
+                native::control_atomic_checked(dir, "initialized.json", &proof, || {
+                    b.check()?;
+                    self.live(c)
+                })?;
+            }
             native::observe(&self.root, "omni-knowledge.json", b.bytes, b.deadline)?
                 .ok_or(Error::Indeterminate)
         })();

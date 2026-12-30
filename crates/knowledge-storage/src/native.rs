@@ -211,6 +211,20 @@ pub(crate) fn create_atomic_checked(
     check()?;
     displace(parent, &attempt, parent, name)
 }
+/// Publish one terminal control record so its final name holds the complete record or nothing.
+/// The bytes equal `control_new` output: compact JSON followed by one LF.
+/// `check` runs before each write, the sync and the rename. A stop, failed or short write keeps the private attempt.
+/// Returns `Conflict` if the final name already exists, `Io` or `Indeterminate` on native failure.
+pub(crate) fn control_atomic_checked<T: serde::Serialize>(
+    parent: &File,
+    name: &str,
+    value: &T,
+    check: impl Fn() -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut bytes = serde_json::to_vec(value).map_err(|_| Error::Io)?;
+    bytes.push(b'\n');
+    create_atomic_checked(parent, name, &bytes, check)
+}
 /// Create a no-clobber private regular file; never truncate an existing name.
 pub(crate) fn create_file(parent: &File, name: &str) -> Result<File, Error> {
     openat(

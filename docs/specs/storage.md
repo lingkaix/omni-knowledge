@@ -367,6 +367,8 @@ Raw originals are read-only by default.
 Unresolved recovery files are visible conflict material, not hidden authored cache.
 Record intent and affected digests before multi-file effects; do not claim atomic visibility across files, Git refs, cloud upload, or NAS.
 After interruption, inspect actual files, journal, and refs; complete the same operation only when provable, otherwise expose recovery.
+Publish a completion receipt complete or not at all: synchronize a private attempt, then rename it without replacement. A stop leaves no partial receipt at the final name.
+A present completion receipt is not proof by existence. Verify it against its journal record before you report completion. Refuse a receipt that fails verification as a recovery conflict and keep its bytes for operator inspection.
 Do not blindly replay uncertain writes or create duplicate commits.
 
 For confirmed proposals, derive the file delta from the immutable Git trees of the approved base and candidate.
