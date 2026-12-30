@@ -8,6 +8,7 @@ Read [the root guide](../README.md) and [toolchain](../docs/toolchain.md) first.
 All modes reject retired file-tracking projection, journal and checkpoint paths before running commands.
 They also reject the retired Rust symbol `attribute_page` because a text-only result loses the automatic corrections for a save.
 They also reject the retired `PollFd` wait in `src/mcp_capture.rs` so capture and History share the bounded terminal wait.
+They also reject a Storage write of `saved.json` or `initialized.json` through `control_new` or `control_new_checked`, because a stop during that in-place write can leave a partial completion receipt at its final name.
 
 `python3 scripts/gate.py self-test` admits command success, deliberate failure, timeout, and test-accounting refusals with stable stand-ins.
 It does not prove product behavior.

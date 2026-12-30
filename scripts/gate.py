@@ -322,7 +322,7 @@ def self_test(evidence):
 
 
 def check_storage_owners():
-    """Refuse retired tracking paths and the attribution API that loses save corrections."""
+    """Refuse retired tracking paths, the attribution API that loses save corrections, and in-place completion receipts."""
     root = Path(__file__).resolve().parents[1]
     storage = root / "crates/knowledge-storage/src"
     if (storage / "inventory.rs").exists():
@@ -337,6 +337,11 @@ def check_storage_owners():
                 raise GateError(f"retired tracking path: {path.relative_to(root)}")
             if "src" in path.relative_to(root).parts and path != storage / "tracking.rs" and '"tracking.json"' in text:
                 raise GateError(f"tracking state outside Storage: {path.relative_to(root)}")
+    # A receipt written in place can be left partial at its final name by a stop.
+    in_place_receipt = re.compile(r'\bcontrol_new(?:_checked)?\(\s*[^,]+,\s*"(?:saved|initialized)\.json"')
+    for path in storage.rglob("*.rs"):
+        if in_place_receipt.search(path.read_text(encoding="utf-8")):
+            raise GateError(f"completion receipt written in place: {path.relative_to(root)}")
 
 
 def read_mcp_source(name):
