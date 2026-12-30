@@ -113,6 +113,12 @@ impl Fixture {
     /// Install an accepted delta through real History and its synchronized Storage journal.
     /// Empty input creates a configured History with no accepted revision.
     fn publish(&self, edits: &[(&str, &str)]) {
+        self.publish_at(&self.dir.path().join("history"), edits, false);
+    }
+
+    /// Use an isolated History root and optionally stop after the real Git publication,
+    /// before Storage can record its saved proof. Normal fixture callers always settle.
+    fn publish_at(&self, history_root: &std::path::Path, edits: &[(&str, &str)], interrupt: bool) {
         let _serial = PUBLISH.lock().unwrap_or_else(|error| error.into_inner());
         let cache = CACHE.get_or_init(|| {
             let cache = tempfile::tempdir().unwrap();
@@ -174,7 +180,7 @@ impl Fixture {
             key,
             scratch_bytes: 16 * MIB,
         };
-        let repo = self.dir.path().join("history").join(&id);
+        let repo = history_root.join(&id);
         let owner = OwnerContext {
             name: "Fixture".into(),
             email: "fixture@example.invalid".into(),
@@ -211,8 +217,15 @@ impl Fixture {
                     version: store.observe(path, &scope).unwrap(),
                 })
                 .collect();
-            let saved = store.apply(&history, &request, &expected, &scope).unwrap();
-            assert_eq!(saved.phase, Phase::SavedLocal);
+            if interrupt {
+                let prepared = store.prepare(&history, &request, &expected, &scope).unwrap();
+                store.install(&history, &operation, &scope).unwrap();
+                history.publish(&operation, &claim).unwrap();
+                assert_eq!(history.head(&claim).unwrap(), prepared.prepared.unwrap().candidate);
+            } else {
+                let saved = store.apply(&history, &request, &expected, &scope).unwrap();
+                assert_eq!(saved.phase, Phase::SavedLocal);
+            }
         }
         account
             .queue()
@@ -259,14 +272,6 @@ impl Fixture {
 
     /// Negotiate canonical stdio and return the typed result for one Query.
     fn mcp(&self, history: &str, term: &str, limit: usize, inactive: bool, sources: bool) -> Value {
-        let mut child = self
-            .command(history)
-            .args(["serve", "--stdio"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
         let mut frames = [
             json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}),
             json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"query","arguments":{"query":{
@@ -284,6 +289,19 @@ impl Fixture {
         if sources {
             query.insert("include_sources".into(), json!(true));
         }
+        self.tool_result(history, frames)
+    }
+
+    /// Complete one fresh canonical handshake and read the typed result for the supplied call.
+    fn tool_result(&self, history: &str, frames: [Value; 2]) -> Value {
+        let mut child = self
+            .command(history)
+            .args(["serve", "--stdio"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
         let mut input = child.stdin.take().unwrap();
         for frame in frames {
             writeln!(input, "{frame}").unwrap();
@@ -302,6 +320,86 @@ impl Fixture {
         assert_ne!(result, &Value::Null, "{replies:?}");
         result.clone()
     }
+}
+
+/// A real publication between preparation and first output invalidates a current query.
+/// Keep paths, the marker and the credential unchanged to isolate the accepted head.
+#[test]
+fn moved_publication_refuses_before_first_output() {
+    const CHILD: &str = "OMNI_MOVED_PUBLICATION_CASE";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir().unwrap();
+        for name in ["history", "cache"] {
+            let path = root.path().join(name);
+            fs::create_dir(&path).unwrap();
+            fs::set_permissions(&path, Permissions::from_mode(0o700)).unwrap();
+        }
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "moved_publication_refuses_before_first_output", "--nocapture"])
+            .env(CHILD, "1")
+            .env("OMNI_HISTORY_ROOT", root.path().join("history"))
+            .env("OMNI_CACHE_DIR", root.path().join("cache"))
+            .env("HOME", root.path())
+            .output().unwrap();
+        assert!(child.status.success(), "{child:?}");
+        assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+        return;
+    }
+    use omni_knowledge::mcp_native::{NativeQueryHost, notebook_error_code};
+    let history = PathBuf::from(std::env::var_os("OMNI_HISTORY_ROOT").unwrap());
+    // The callback holds a query and a publisher at once, unlike the CLI-only fixtures.
+    Account::start(
+        File::open(std::env::var_os("OMNI_CACHE_DIR").unwrap()).unwrap(),
+        Configuration { memory_bytes: Some(2048 * MIB), storage_bytes: None },
+        Scheduling { max_pending: 8, max_records: 32, max_descriptor_bytes: 64 * 1024, per_mount: 8 },
+    ).unwrap();
+    let f = Fixture::new();
+    let term = "movedheadquartz";
+    let path = "pages/current.md";
+    let text = f.page(term, json!({}));
+    f.publish_at(&history, &[(SCHEMA_PATH, SCHEMA), (path, &text)], false);
+    let host = NativeQueryHost::open(vec![omni_knowledge::KnowledgeBase::open(&f.home).unwrap()], true).unwrap();
+    let request = omni_service::decode_request(&serde_json::to_vec(&json!({
+        "wire_version":1, "request_id":"selected-head", "command":{"op":"query","query":{
+            "library_ids":[f.id.to_string()],"keywords":[term],"methods":["literal"],
+            "required_tags":[],"case_sensitive":false,"limit":1,"image_query":null,
+            "budget":{"max_files":128,"max_bytes":"8388608","max_millis":60000,"max_memory_bytes":"536870912"}
+        }}
+    })).unwrap()).unwrap();
+    let mut bytes = Vec::new();
+    host.with_query(&request, |reply| {
+        assert!(!reply.is_error(), "{:?}", reply.error_cause());
+        reply.write_search(&mut bytes)
+    }).unwrap();
+    expect(&serde_json::from_slice(&bytes).unwrap(), &[path], &[]);
+    bytes.clear();
+    let mut prepared = false;
+    let result = host.with_query(&request, |reply| {
+        assert!(!reply.is_error());
+        let restricted = f.page(term, json!({"sensitivity":"restricted"}));
+        f.publish_at(&history, &[(path, &restricted)], false);
+        prepared = true;
+        reply.write_search(&mut bytes)
+    });
+    assert!(prepared);
+    assert_eq!(notebook_error_code(&result.unwrap_err()), omni_service::ErrorCode::Changed);
+    assert!(bytes.is_empty());
+}
+
+/// Missing Storage settlement is read uncertainty, not evidence of a possible capture.
+#[test]
+fn unproved_notebook_read_never_advises_capture_recovery() {
+    let f = Fixture::new();
+    let page = f.page("unfinishedquartz", json!({}));
+    f.publish_at(&f.dir.path().join("history"), &[(SCHEMA_PATH, SCHEMA), ("pages/one.md", &page)], true);
+    let result = f.tool_result("history", [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"knowledge_notebook-read","arguments":{"library_id":f.id.to_string(),"page_id":"one"}}}),
+    ]);
+    assert_eq!(result["error"]["code"], "indeterminate", "{result}");
+    let message = result["error"]["message"].as_str().unwrap().to_ascii_lowercase();
+    assert!(!message.contains("capture") && !message.contains("may have been saved"), "{message}");
+    assert!(!result.to_string().contains("unfinishedquartz"));
 }
 
 /// Return the exact SHA-256 expected from the known fixture bytes.
