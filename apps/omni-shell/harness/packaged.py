@@ -167,6 +167,112 @@ def conflict(args, home, repo, base, published):
     capture(args, "conflict")
 
 
+def pick(args, title, path=None, stage=None):
+    """Cancel or choose a private path using the actual native chooser in this Xvfb session."""
+    def windows():
+        """Find the mapped native dialog by title. Missing picker support must time out."""
+        result = subprocess.run(["xdotool", "search", "--onlyvisible", "--name", f"^{title}$"],
+                                stdout=subprocess.PIPE, timeout=5)
+        assert result.returncode in (0, 1)
+        return result.stdout.splitlines()
+
+    dialog, = wait(title, windows)
+    run("xdotool", "windowfocus", "--sync", dialog)
+    if stage:
+        capture(args, stage)
+    if path is None:
+        key("Escape")
+    else:
+        assert args.root in path.resolve(strict=True).parents
+        key("ctrl+l")
+        key("ctrl+a")
+        run("xdotool", "type", "--clearmodifiers", str(path))
+        key("Return")
+    wait(f"dismissed {title}", lambda: not windows())
+    # There is no window manager to restore native focus when the chooser closes.
+    run("xdotool", "windowfocus", "--sync", args.main_window)
+
+
+def import_original(args, home):
+    """Import through the native chooser and refuse another file with the same leaf name."""
+    source = args.root / "journey.md"
+    other = args.root / "collision" / source.name
+    other.parent.mkdir()
+    target = home / "raw" / source.name
+    original = "Chosen original 你好\r\n".encode()
+    source.write_bytes(original)
+    other.write_bytes(b"Different original\n")
+    assert not target.exists()
+    click("Import file")
+    pick(args, "Import into raw/", source, "import-picker")
+    wait("import receipt", lambda: visible(f"Imported raw/{source.name} · {len(original)} bytes"))
+    assert target.read_bytes() == source.read_bytes() == original
+    capture(args, "imported")
+    click("Import file")
+    pick(args, "Import into raw/", other)
+    wait("name collision refusal", lambda: visible("A file with that name already exists"))
+    assert target.read_bytes() == source.read_bytes() == original
+    assert other.read_bytes() == b"Different original\n"
+    capture(args, "collision")
+
+
+def navigate(args, home, repo, draft=None):
+    """Switch libraries, inspect a historical revision, then restore only the original draft."""
+    neighbor = args.root / "neighbor"
+    identity = uuid.UUID(run(args.harness, "--init-neighbor", args.root).decode().strip())
+    history = repo.parent / str(identity)
+    assert history != repo
+    current = accepted(history)
+    earlier = accepted(history, current + "^1")
+    before = (neighbor / "pages/one.md").read_bytes()
+    assert b"Current neighbor" in before
+    assert b"Earlier neighbor" in run("git", "--git-dir", history, "show", f"{earlier}:pages/one.md")
+    engine("xkb:us::eng")
+    args.main_window = run("xdotool", "getwindowfocus").strip()
+    click("Switch library")
+    pick(args, "Open Omni library", stage="picker")
+    wait("cancel retains original library", lambda: visible(str(home)))
+    if draft:
+        assert text(named("Page body")) == draft
+    key("ctrl+o")
+    pick(args, "Open Omni library", neighbor)
+    wait("selected neighbor", lambda: visible(str(neighbor)))
+    click("pages")
+    click("one.md")
+    wait("neighbor page", lambda: visible("Current neighbor") and visible(current))
+    assert not named("Page body") and not visible("Last line你好")
+    if draft:
+        key("ctrl+s")
+    capture(args, "switched")
+    def reveal(label):
+        """Scroll the actual WebView ancestor before resolving screen coordinates for a pointer click."""
+        return any(n.scroll_to(Atspi.ScrollType.ANYWHERE) for n in nodes() if n.get_name() == label)
+    wait("History in view", lambda: reveal("History"))
+    click("History", button=False)
+    wait("both accepted entries", lambda: reveal(earlier) and named(current, button=True) and named(earlier, button=True))
+    click(earlier)
+    wait("historical content", lambda: visible("Historical") and visible("Earlier neighbor")
+         and visible(earlier) and not visible("Current neighbor"))
+    assert not named("Edit", button=True)
+    capture(args, "historical")
+    click("Return to current")
+    wait("current content", lambda: visible("Current neighbor") and not visible("Earlier neighbor"))
+    if draft:
+        import_original(args, neighbor)
+    assert accepted(history) == current and (neighbor / "pages/one.md").read_bytes() == before
+    click("Switch library")
+    pick(args, "Open Omni library", home)
+    wait("returned to original library", lambda: visible(str(home)))
+    click("pages")
+    click("one.md")
+    if draft:
+        wait("restored local draft", lambda: text(named("Page body")) == draft and visible("Unsaved"))
+        capture(args, "restored")
+    else:
+        wait("original page", lambda: visible("Last line") and visible(accepted(repo)))
+        assert not named("Edit", button=True)
+
+
 def journey(args, home, repo):
     """Verify reading, keyboard access, edition restrictions and a settled native save."""
     page = home / "pages/one.md"
@@ -178,6 +284,8 @@ def journey(args, home, repo):
     mode = args.scheme.title()
     click(mode, button=False)
     wait(mode, lambda: named(mode) and named(mode).get_state_set().contains(Atspi.StateType.CHECKED))
+    wait("settings library", lambda: visible(str(home)))
+    capture(args, "settings")
     click("Back to app")
     key("ctrl+k")
     wait("focused search", lambda: named("Search") and
@@ -197,6 +305,8 @@ def journey(args, home, repo):
         key("ctrl+k")
         wait("reader remains responsive", lambda: named("Search") and
              named("Search").get_state_set().contains(Atspi.StateType.FOCUSED))
+        assert page.read_bytes() == original and accepted(repo) == base
+        navigate(args, home, repo)
         assert page.read_bytes() == original and accepted(repo) == base
         return
 
@@ -224,6 +334,8 @@ def journey(args, home, repo):
     wait("new committed draft", lambda: text(named("Page body")) == normalized + "你好" and visible("Unsaved"))
     assert accepted(repo) == base and page.read_bytes() == original
     capture(args, "unsaved")
+    navigate(args, home, repo, normalized + "你好")
+    assert accepted(repo) == base and page.read_bytes() == original
     key("ctrl+s")
     expected = original + "你好".encode()
     wait("home and published head", lambda: page.read_bytes() == expected and accepted(repo) != base)

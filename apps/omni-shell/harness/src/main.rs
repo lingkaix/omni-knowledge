@@ -15,6 +15,10 @@ use std::time::{Duration, Instant};
 fn main() {
     let mut args = env::args().skip(1);
     match args.next().as_deref() {
+        Some("--init-neighbor") => {
+            init_neighbor(Path::new(&args.next().expect("private fixture")));
+            return;
+        }
         Some("--publish-intervening") => {
             publish_intervening(Path::new(&args.next().expect("private fixture")));
             return;
@@ -1583,6 +1587,45 @@ fn show_page_meta() {
     }
     println!("chromium harness showed page facts at 1100 and 600");
     let _ = fs::remove_dir_all(&work);
+}
+
+/// Seed a second private library with the same page path and two distinct accepted bodies.
+/// Print its ID so the desktop runner can resolve both revisions from the separate repository.
+fn init_neighbor(root: &Path) {
+    let home = root.join("neighbor");
+    assert!(!home.exists());
+    let kb = omni_knowledge::KnowledgeBase::init(&home, "Neighbor").unwrap();
+    let id = kb.config.library_id.unwrap();
+    let repo = PathBuf::from(env::var_os("OMNI_HISTORY_ROOT").unwrap()).join(&id);
+    let old = fixture_text(&id).replace("second line", "Earlier neighbor");
+    let current = old.replace("Earlier neighbor", "Current neighbor");
+    let account = edit_account();
+    publish_changes(
+        account,
+        &home,
+        &repo,
+        &id,
+        "neighbor-first",
+        true,
+        &[
+            ("pages/one.md", &old),
+            (
+                "pages/index.md",
+                "---\nokf_version: \"0.2\"\n---\n# Neighbor\n",
+            ),
+            ("pages/log.md", "# Fixture update log\n"),
+        ],
+    );
+    publish_changes(
+        account,
+        &home,
+        &repo,
+        &id,
+        "neighbor-next",
+        false,
+        &[("pages/one.md", &current)],
+    );
+    println!("{id}");
 }
 
 /// Build the known mixed-ending page for the two packaged publications.
