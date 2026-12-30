@@ -33,6 +33,8 @@ pub enum CuratorSaveOutcome {
         content_digest: String,
         /// Whether this save made an accepted integration.
         changed: bool,
+        /// Actual substitutions for this submission, even if the result equals the base.
+        automatic_marks: Vec<okf::AutomaticMark>,
     },
     /// Competing bytes were preserved. The caller still owns the submitted draft.
     Conflict {
@@ -50,6 +52,8 @@ pub enum CuratorSaveError {
     NotAPage,
     /// Malformed request or invalid candidate content.
     Invalid,
+    /// The submitted layout does not support a proven automatic substitution.
+    AttributionUnsafe,
     /// The selected publication is missing or unavailable.
     Unavailable,
     /// The bounded operation cannot fit its allowance.
@@ -69,6 +73,7 @@ impl CuratorSaveError {
             Self::OwnerRequired => "owner_required",
             Self::NotAPage => "not_a_page",
             Self::Invalid => "invalid",
+            Self::AttributionUnsafe => okf::UNSAFE_ATTRIBUTION.code,
             Self::Unavailable => "unavailable",
             Self::BudgetExhausted => "budget_exhausted",
             Self::Busy => "busy",
@@ -87,6 +92,36 @@ impl std::fmt::Display for CuratorSaveError {
 impl std::error::Error for CuratorSaveError {}
 
 impl CuratorSave {
+    /// Check the native owner and page ID for a current editor selection without granting approval.
+    /// The caller must also have a complete eligible page from the current governed read.
+    pub fn can_bind(root: &Path, library_id: &str, page_id: &str) -> bool {
+        editable_path(page_id).is_ok() && Self::selection(root, library_id).is_ok()
+    }
+
+    /// Open the selected owner for a readiness check or a native Save action.
+    /// Reject a missing root marker even if library discovery finds an ancestor.
+    fn selection(
+        root: &Path,
+        library_id: &str,
+    ) -> std::result::Result<(KnowledgeBase, LocalHistoryPolicy), CuratorSaveError> {
+        let kb = KnowledgeBase::open(root).map_err(|_| CuratorSaveError::Unavailable)?;
+        if kb.root
+            != root
+                .canonicalize()
+                .map_err(|_| CuratorSaveError::Unavailable)?
+        {
+            return Err(CuratorSaveError::OwnerRequired);
+        }
+        let policy = select_policy(&kb).map_err(|_| CuratorSaveError::OwnerRequired)?;
+        if policy.context.library_id != library_id || !policy.context.writable {
+            return Err(CuratorSaveError::OwnerRequired);
+        }
+        if policy.context.text_root != "pages" {
+            return Err(CuratorSaveError::NotAPage);
+        }
+        Ok((kb, policy))
+    }
+
     /// Bind exact save data after the native shell receives the human's Save action.
     /// Only trusted in-process callers can issue this capability. Binding performs no Git or home writes.
     pub fn bind(
@@ -101,14 +136,7 @@ impl CuratorSave {
         }
         let path = editable_path(page_id)?;
         let expected = Oid::parse(expected_version).map_err(|_| CuratorSaveError::Invalid)?;
-        let kb = KnowledgeBase::open(root).map_err(|_| CuratorSaveError::Unavailable)?;
-        let policy = select_policy(&kb).map_err(|_| CuratorSaveError::OwnerRequired)?;
-        if policy.context.library_id != library_id || !policy.context.writable {
-            return Err(CuratorSaveError::OwnerRequired);
-        }
-        if policy.context.text_root != "pages" {
-            return Err(CuratorSaveError::NotAPage);
-        }
+        let (kb, policy) = Self::selection(root, library_id)?;
         Ok(Self {
             kb,
             policy,
@@ -195,12 +223,16 @@ impl CuratorSave {
                 version: base.clone(),
                 content_digest: base_digest,
                 changed: false,
+                automatic_marks: Vec::new(),
             });
         }
         if okf::authored_header(&base_body).is_none() {
             return Err(CuratorSaveError::NotAPage.into());
         }
-        let body = local.attribute_candidate(
+        let okf::AttributedPage {
+            text: body,
+            automatic_marks,
+        } = local.attribute_candidate(
             path,
             self.body,
             base,
@@ -217,6 +249,7 @@ impl CuratorSave {
                 version: base.clone(),
                 content_digest: base_digest,
                 changed: false,
+                automatic_marks,
             });
         }
 
@@ -278,6 +311,7 @@ impl CuratorSave {
                         version,
                         content_digest: digest,
                         changed: true,
+                        automatic_marks,
                     })
                 }
                 Phase::Conflict => Err(Error::Conflict.into()),

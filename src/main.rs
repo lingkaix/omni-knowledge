@@ -566,12 +566,12 @@ fn run(arguments: &Arguments) -> Result<()> {
                 if let Some(cause) = reply.error_cause() {
                     bail!("native query refused: {cause:#}");
                 }
+                let mut stderr = std::io::stderr().lock();
                 if let Some(notice) = notice {
-                    let mut stderr = std::io::stderr().lock();
                     writeln!(stderr, "{notice}")?;
                     stderr.flush()?;
                 }
-                Ok(())
+                reply.write_index_notice(&mut stderr)
             })
         }
         Operation::List { pages: false } => {

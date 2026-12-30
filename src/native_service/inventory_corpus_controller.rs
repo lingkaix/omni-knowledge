@@ -31,7 +31,100 @@ struct Candidate {
     hit: Hit,
     charged: u64,
 }
+
+/// Maximum additional source and page loans retained for a whole search answer.
+const NOTICE_FILES: usize = 4;
+
+/// True only for an original shortened by the selected direct-text policy.
+/// A parser's decoded length and an unsupported source are not prefix evidence.
+fn capped(part: &SourcePart, reader: &NativeTupleRead) -> bool {
+    let Some(path) = part.document.locator.as_deref() else {
+        return false;
+    };
+    let path = Path::new(path);
+    if reader.notice_restrictions.hides(path) {
+        return false;
+    }
+    reader.text_limit.prefix(path).is_some_and(|limit| {
+        part.document.size > limit as u64
+            && knowledge_processing::extract::uses_direct_text(&part.format)
+            && (part.status == "partial" || (limit == 0 && part.status == "metadata-only"))
+    })
+}
+
+/// One bounded set of live source dependencies, separate from ranking and enumeration.
+#[derive(Default)]
+struct IndexNotice {
+    collecting: bool,
+    /// Library slot, source ID and unindexed original bytes, updated across consecutive parts.
+    examples: Vec<(usize, String, u64)>,
+    more: bool,
+}
+impl IndexNotice {
+    /// The first lexical run in each library observes only currently eligible parts.
+    fn observe(&mut self, library: usize, query: &NativeTupleQuery, part: &SourcePart) {
+        if !self.collecting || !capped(part, &query.cause.libraries[library].reader) {
+            return;
+        }
+        let id = &part.document.key.id;
+        let missing = part.document.size - (part.representation_start + part.tape_length);
+        if let Some((slot, prior, bytes)) = self.examples.last_mut()
+            && *slot == library
+            && prior == id
+        {
+            *bytes = missing;
+        } else if self.examples.len() < NOTICE_FILES {
+            self.examples.push((library, id.clone(), missing));
+        } else {
+            self.more = true;
+        }
+    }
+
+    /// Keep the source loan even if no keyword matched or the rank window evicted it.
+    fn keeps(&self, library: usize, id: &str) -> bool {
+        self.examples
+            .iter()
+            .any(|(slot, source, _)| *slot == library && source == id)
+    }
+
+    /// Render only whole escaped examples from the retained guards, including space for overflow.
+    fn render(&self, sources: &[NativeQuerySource]) -> Result<String> {
+        const MORE: &str = "... Additional files have unindexed bytes.\n";
+        const LIMIT: usize = 4096 - MORE.len();
+        let mut notice = String::new();
+        let mut more = self.more;
+        for (library, id, missing) in &self.examples {
+            let source = sources
+                .iter()
+                .find(|source| source.library == *library && source.part.document.key.id == *id)
+                .context("missing retained prefix source")?;
+            source.source().check()?;
+            let library = &source.part.document.key.namespace;
+            let path = source.annotations().path.as_str();
+            if library.len() + path.len() > LIMIT {
+                more = true;
+                continue;
+            }
+            let entry = format!(
+                "Library {}, {}: {missing} bytes not indexed.\n",
+                serde_json::to_string(library)?,
+                serde_json::to_string(path)?
+            );
+            if notice.len() + entry.len() <= LIMIT {
+                notice.push_str(&entry);
+            } else {
+                more = true;
+            }
+        }
+        if more {
+            notice.push_str(MORE);
+        }
+        Ok(notice)
+    }
+}
+
 struct Data {
+    notice: IndexNotice,
     window: FileRankWindow,
     rows: BTreeMap<String, Candidate>,
     sources: BTreeMap<String, NativeQuerySource>,
@@ -77,6 +170,15 @@ impl NativeTupleQuery {
     /// Complete conservative BM25 working peak for one library/keyword. Metadata already has its
     /// actual prepaid owner. This quote is DATA: it does not submit, allocate, open originals or grant.
     pub fn bm25_requirement(&self, library: usize) -> Result<Reservation> {
+        self.lexical_requirement(library, &mut [0; NOTICE_FILES])
+    }
+    /// Quote the normal lexical pass and update the largest possible extra notice loans
+    /// across all selected libraries without another walk of the source table.
+    fn lexical_requirement(
+        &self,
+        library: usize,
+        loans: &mut [u64; NOTICE_FILES],
+    ) -> Result<Reservation> {
         self.cause.check()?;
         let lib = self
             .cause
@@ -100,6 +202,11 @@ impl NativeTupleQuery {
         let mut at = 0;
         let mut max_scope = 0;
         let mut max_row = 0;
+        let lexical = !query.keywords.is_empty()
+            && query.methods.iter().any(|method| {
+                use wire::SearchMethod::{Bm25, Literal, Regex};
+                matches!(method, Bm25 | Literal | Regex)
+            });
         while at < file.metadata()?.len() {
             lib.reader.check()?;
             // Frame bytes are a real catalog read. One object per frame is not: the query
@@ -117,6 +224,10 @@ impl NativeTupleQuery {
                 .and_then(|n| n.checked_add((path.len() as u64).checked_mul(32)?))
                 .and_then(|n| n.checked_add(1024 * 1024))
                 .context("source scope quote overflow")?;
+            if lexical && part.representation_start == 0 && capped(&part, &lib.reader) {
+                let smallest = loans.iter_mut().min().expect("notice slots");
+                *smallest = (*smallest).max(quote + PAGE_MEMORY + 128 * 1024);
+            }
             max_scope = max_scope.max(quote);
             max_row = max_row.max(bytes);
             at = next;
@@ -229,6 +340,7 @@ impl NativeTupleQuery {
             keyword,
             base: Some(base),
             data: Some(Box::new(Data {
+                notice: IndexNotice::default(),
                 window: FileRankWindow::new(limit),
                 rows: BTreeMap::new(),
                 sources: BTreeMap::new(),
@@ -564,6 +676,7 @@ impl NativeBm25Run {
             })
             .map_err(refused_error)
     }
+    /// Bind ranked hits and named prefix omissions to this admitted page before it closes.
     fn bind_published_winners(
         &mut self,
         library_id: &wire::Id,
@@ -571,9 +684,13 @@ impl NativeBm25Run {
     ) -> Result<()> {
         let wanted: Vec<String> = {
             let data = self.data.as_ref().expect("actual owner");
-            data.rows
-                .keys()
-                .filter(|id| data.window.contains(id) && !data.sources.contains_key(*id))
+            parts
+                .iter()
+                .map(|part| &part.data.document.key.id)
+                .filter(|id| {
+                    (data.window.contains(id) || data.notice.keeps(self.library, id))
+                        && !data.sources.contains_key(*id)
+                })
                 .cloned()
                 .collect()
         };
@@ -685,6 +802,7 @@ impl NativeBm25Run {
                 let source_id = expected.document.key.id.clone();
                 let status = expected.status.clone();
                 let data = self.data.as_mut().expect("actual owner");
+                data.notice.observe(self.library, &self.query, expected);
                 if data.coverage.begin(&source_id, &status) {
                     data.coverage.verified += 1;
                 }
@@ -986,7 +1104,7 @@ impl NativeBm25Run {
         let evicted: Vec<_> = data
             .sources
             .keys()
-            .filter(|id| !data.window.contains(id))
+            .filter(|id| !data.window.contains(id) && !data.notice.keeps(self.library, id))
             .cloned()
             .collect();
         let mut closing = Vec::new();
@@ -994,8 +1112,11 @@ impl NativeBm25Run {
             closing.push(data.sources.remove(&id).expect("actual evicted source"));
         }
         for source in loans.sources {
+            data.notice.observe(self.library, &self.query, &source.part);
             let id = source.part.document.key.id.clone();
-            if data.window.contains(&id) && !data.sources.contains_key(&id) {
+            if (data.window.contains(&id) || data.notice.keeps(self.library, &id))
+                && !data.sources.contains_key(&id)
+            {
                 data.sources.insert(id, source);
             } else {
                 closing.push(source)
@@ -2342,6 +2463,7 @@ struct AdmittedScan {
     annotations: NativeQueryAnnotations,
 }
 struct ScanData {
+    notice: IndexNotice,
     window: FileRankWindow,
     files: BTreeMap<String, ScanFile>,
     sources: BTreeMap<String, NativeQuerySource>,
@@ -2443,6 +2565,7 @@ impl NativeTupleQuery {
             absence,
             base: Some(base),
             data: Some(Box::new(ScanData {
+                notice: IndexNotice::default(),
                 window: FileRankWindow::new(query.limit.get() as usize),
                 files: BTreeMap::new(),
                 sources: BTreeMap::new(),
@@ -2978,7 +3101,7 @@ impl NativeScanRun {
         let evicted: Vec<_> = data
             .sources
             .keys()
-            .filter(|id| !data.window.contains(id))
+            .filter(|id| !data.window.contains(id) && !data.notice.keeps(self.library, id))
             .cloned()
             .collect();
         let mut closing = Vec::new();
@@ -2986,8 +3109,11 @@ impl NativeScanRun {
             closing.push(data.sources.remove(&id).expect("actual evicted source"));
         }
         for source in loans.sources {
+            data.notice.observe(self.library, &self.query, &source.part);
             let id = source.part.document.key.id.clone();
-            if data.window.contains(&id) && !data.sources.contains_key(&id) {
+            if (data.window.contains(&id) || data.notice.keeps(self.library, &id))
+                && !data.sources.contains_key(&id)
+            {
                 data.sources.insert(id, source);
             } else {
                 closing.push(source);
@@ -3131,6 +3257,8 @@ impl std::fmt::Display for FailedMethod {
 }
 impl std::error::Error for FailedMethod {}
 struct ControllerData {
+    notice: IndexNotice,
+    diagnostic: String,
     metadata_path: Option<wire::RelativePath>,
     sources: Vec<NativeQuerySource>,
     permits: Vec<(usize, String, Permit)>,
@@ -3254,6 +3382,7 @@ impl NativeTupleQuery {
         self.cause.check()?;
         let mut memory = Self::metadata_requirement().memory_bytes;
         let mut execution_peak = 0u64;
+        let mut loans = [0; NOTICE_FILES];
         for (index, lib) in self.cause.libraries.iter().enumerate() {
             let wire::Command::Query { query } = lib
                 .reader
@@ -3263,7 +3392,8 @@ impl NativeTupleQuery {
             else {
                 bail!("actual Query required");
             };
-            execution_peak = execution_peak.max(self.bm25_requirement(index)?.memory_bytes);
+            execution_peak =
+                execution_peak.max(self.lexical_requirement(index, &mut loans)?.memory_bytes);
             if query.methods.contains(&wire::SearchMethod::Semantic) {
                 // Missing actual native model selection is a provider refusal, not a lexical fallback.
                 if lib.model.is_none() {
@@ -3291,6 +3421,7 @@ impl NativeTupleQuery {
         Ok(Reservation {
             memory_bytes: memory
                 .checked_add(execution_peak)
+                .and_then(|peak| peak.checked_add(loans.iter().sum()))
                 .context("controller peak overflow")?,
             temporary_bytes: 0,
         })
@@ -3334,6 +3465,8 @@ impl NativeTupleQuery {
             claim,
             result: None,
             data: Some(Box::new(ControllerData {
+                notice: IndexNotice::default(),
+                diagnostic: String::new(),
                 metadata_path,
                 sources: Vec::new(),
                 permits: Vec::new(),
@@ -3369,6 +3502,11 @@ impl NativeQueryController {
     pub fn search_result(&self) -> Result<&wire::SearchResult> {
         self.recheck()?;
         self.result.as_ref().context("actual search result absent")
+    }
+    /// Borrow the prefix notice only while every named source remains current and authorized.
+    pub(crate) fn index_notice(&self) -> Result<&str> {
+        self.recheck()?;
+        Ok(&self.data.as_ref().expect("actual owner").diagnostic)
     }
     /// Order the retained BM25 result by displayed score before encoding and delivery.
     pub(crate) fn order_bm25_delivery(&mut self) {
@@ -3564,6 +3702,8 @@ impl NativeQueryController {
                 .clone();
             groups.push(self.execute_library(&library_id, library)?);
         }
+        let data = self.data.as_mut().expect("actual owner");
+        data.diagnostic = data.notice.render(&data.sources)?;
         self.result = Some(wire::SearchResult { applied, groups });
         Ok(())
     }
@@ -3589,7 +3729,14 @@ impl NativeQueryController {
         let library_id = lib.reader.physical.library.clone();
         let generation_id = wire::Id::new(lib.reader.physical.data.scan.clone()).ok();
         let partitioning_id = wire::Id::new(lib.reader.physical.data.descriptor.clone()).ok();
-        self.data.as_mut().expect("actual owner").coverage = None;
+        let data = self.data.as_mut().expect("actual owner");
+        data.coverage = None;
+        data.notice.collecting = !lib
+            .reader
+            .permit
+            .visible_exposure(&library_id)
+            .map_err(refused_error)?
+            .sensitive;
         let jobs = method_jobs(&query);
         let mut lists: Vec<Vec<String>> = Vec::new();
         let mut files: BTreeMap<String, DeliveryFile> = BTreeMap::new();
@@ -3686,9 +3833,9 @@ impl NativeQueryController {
         let mut kept = Vec::new();
         let mut sources = sources.into_iter();
         while let Some(source) = sources.next() {
-            if source.library != library
-                || winners.contains(source.annotations().source_id.as_str())
-            {
+            let id = source.annotations().source_id.as_str();
+            let notice = &self.data.as_ref().expect("actual owner").notice;
+            if source.library != library || winners.contains(id) || notice.keeps(library, id) {
                 kept.push(source);
             } else if let Err(error) = self.close_source(source) {
                 self.data
@@ -3777,6 +3924,10 @@ impl NativeQueryController {
         let mut run = self
             .query
             .start_bm25(self.claim.clone(), library, keyword)?;
+        let notice = &mut self.data.as_mut().expect("actual owner").notice;
+        if notice.collecting {
+            run.data.as_mut().expect("actual owner").notice = std::mem::take(notice);
+        }
         loop {
             let step = run.step_library(library_id);
             if step.is_failed() {
@@ -3789,6 +3940,7 @@ impl NativeQueryController {
         }
         self.data.as_mut().expect("actual owner").unavailable += run.unavailable_parts();
         self.keep_indexed_coverage(run.data.as_ref().expect("actual owner").coverage.wire());
+        self.finish_notice(&mut run.data.as_mut().expect("actual owner").notice);
         let list = capture_bm25(&run, &query.keywords[keyword])?;
         let sources = run.take_sources();
         let pages = run.take_retained_pages();
@@ -3810,6 +3962,10 @@ impl NativeQueryController {
         let mut run = self
             .query
             .start_scan(self.claim.clone(), library, method, keyword)?;
+        let notice = &mut self.data.as_mut().expect("actual owner").notice;
+        if notice.collecting {
+            run.data.as_mut().expect("actual owner").notice = std::mem::take(notice);
+        }
         loop {
             let step = run.step_library(library_id);
             if step.is_failed() {
@@ -3822,6 +3978,7 @@ impl NativeQueryController {
         }
         self.data.as_mut().expect("actual owner").unavailable += run.unavailable_parts();
         self.keep_indexed_coverage(run.data.as_ref().expect("actual owner").coverage.wire());
+        self.finish_notice(&mut run.data.as_mut().expect("actual owner").notice);
         let list = capture_scan(&run, method, &query.keywords[keyword])?;
         let sources = run.take_sources();
         let pages = run.take_retained_pages();
@@ -3831,6 +3988,13 @@ impl NativeQueryController {
         data.sources.extend(sources.into_values());
         data.pages.extend(pages);
         Ok(list)
+    }
+    /// Take back one library's observations; later keywords and methods must not repeat them.
+    fn finish_notice(&mut self, notice: &mut IndexNotice) {
+        if notice.collecting {
+            notice.collecting = false;
+            self.data.as_mut().expect("actual owner").notice = std::mem::take(notice);
+        }
     }
     fn run_metadata(
         &mut self,

@@ -321,8 +321,8 @@ def self_test(evidence):
     print("PASS harness admission: success, deliberate exit 7, timeout, empty/ignored/lost/failed cases, cache isolation")
 
 
-def check_tracking_owner():
-    """Refuse the retired projection, tracking stream and direct checkpoint consumers."""
+def check_storage_owners():
+    """Refuse retired tracking paths and the attribution API that loses save corrections."""
     root = Path(__file__).resolve().parents[1]
     storage = root / "crates/knowledge-storage/src"
     if (storage / "inventory.rs").exists():
@@ -331,6 +331,8 @@ def check_tracking_owner():
     for directory in (root / "crates", root / "src"):
         for path in directory.rglob("*.rs"):
             text = path.read_text(encoding="utf-8")
+            if re.search(r"\battribute_page\b", text):
+                raise GateError(f"retired attribution path: {path.relative_to(root)}")
             if retired.search(text):
                 raise GateError(f"retired tracking path: {path.relative_to(root)}")
             if "src" in path.relative_to(root).parts and path != storage / "tracking.rs" and '"tracking.json"' in text:
@@ -353,7 +355,7 @@ def main():
     parser.add_argument("--evidence-dir", type=Path, default=Path("temp/ci-evidence"))
     parser.add_argument("--timeout-seconds", type=float, default=1800)
     arguments = parser.parse_args()
-    check_tracking_owner()
+    check_storage_owners()
     if arguments.timeout_seconds <= 0:
         parser.error("timeout must be positive")
     check_direct_reads()

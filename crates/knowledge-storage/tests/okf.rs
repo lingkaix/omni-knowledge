@@ -1413,8 +1413,8 @@ fn okf_0_3_custom_playbook_and_reader_local_expansion_limits() {
 #[test]
 fn okf_03_attribution_stamping_guards_and_preservation() {
     use knowledge_storage::okf::{
-        Actor, Convention, ReviewState, TrustTier, attribute_page,
-        inspect_published_page_with_convention, validate_with_convention,
+        Actor, Convention, ReviewState, TrustTier, inspect_published_page_with_convention,
+        prepare_page_attribution, validate_with_convention,
     };
 
     let t1 = time::OffsetDateTime::parse(
@@ -1464,7 +1464,7 @@ fn okf_03_attribution_stamping_guards_and_preservation() {
     .join("\n");
 
     // Non-human actor claiming `human:` scheme is refused even on unchanged bytes.
-    let human_spoof = attribute_page(
+    let human_spoof = prepare_page_attribution(
         Convention::V0_3,
         "rules/calibration.md",
         &base_v2,
@@ -1476,7 +1476,7 @@ fn okf_03_attribution_stamping_guards_and_preservation() {
     .unwrap_err();
     assert_eq!(human_spoof.code, "generated.human_actor_forbidden");
 
-    let upper_spoof = attribute_page(
+    let upper_spoof = prepare_page_attribution(
         Convention::V0_3,
         "rules/calibration.md",
         &base_v2,
@@ -1490,7 +1490,7 @@ fn okf_03_attribution_stamping_guards_and_preservation() {
 
     // Reserved conversion actor `process:omni` is refused on ordinary non-human edits.
     for reserved in ["process:omni", "PROCESS:OMNI"] {
-        let err = attribute_page(
+        let err = prepare_page_attribution(
             Convention::V0_3,
             "rules/calibration.md",
             &base_v2.replace("Use the ten-gram weight.", "Use the fifteen-gram weight."),
@@ -1514,7 +1514,7 @@ fn okf_03_attribution_stamping_guards_and_preservation() {
             &format!("  - by: \"human:alice\"\n    at: \"{verified_at}\""),
         );
         let edited = base_with_ts.replace("Use the ten-gram weight.", "Use the edited weight.");
-        let err = attribute_page(
+        let err = prepare_page_attribution(
             Convention::V0_3,
             "rules/calibration.md",
             &edited,
@@ -1526,7 +1526,7 @@ fn okf_03_attribution_stamping_guards_and_preservation() {
         .unwrap_err();
         assert_eq!(err.code, "verified.human_trust_ambiguous", "{label}");
         // Human curator save may resolve the ambiguous edit explicitly.
-        let curator_ok = attribute_page(
+        let curator_ok = prepare_page_attribution(
             Convention::V0_3,
             "rules/calibration.md",
             &edited,
@@ -1540,7 +1540,7 @@ fn okf_03_attribution_stamping_guards_and_preservation() {
             Convention::V0_3,
             LIBRARY,
             "rules/calibration.md",
-            &curator_ok,
+            &curator_ok.text,
             Some(SCHEMA_V2),
             |_| false,
         )
@@ -1549,7 +1549,7 @@ fn okf_03_attribution_stamping_guards_and_preservation() {
     }
 
     // Unchanged bytes and edits differing only in Core-owned attribution return exact base bytes.
-    let unchanged = attribute_page(
+    let unchanged = prepare_page_attribution(
         Convention::V0_3,
         "rules/calibration.md",
         &base_v2,
@@ -1559,7 +1559,8 @@ fn okf_03_attribution_stamping_guards_and_preservation() {
         t2,
     )
     .unwrap();
-    assert_eq!(unchanged, base_v2);
+    assert_eq!(unchanged.text, base_v2);
+    assert!(unchanged.automatic_marks.is_empty());
 
     let core_only = base_v2
         .replace("human:alice", "agent:fake")
@@ -1572,7 +1573,7 @@ fn okf_03_attribution_stamping_guards_and_preservation() {
             "  - by: \"agent:fake\"\n    at: \"2026-06-01T00:00:00Z\"",
             "  - by: \"human:alice\"\n    at: \"2026-01-02T12:00:00Z\"",
         );
-    let preserved = attribute_page(
+    let preserved = prepare_page_attribution(
         Convention::V0_3,
         "rules/calibration.md",
         &core_only,
@@ -1582,7 +1583,56 @@ fn okf_03_attribution_stamping_guards_and_preservation() {
         t2,
     )
     .unwrap();
-    assert_eq!(preserved, base_v2);
+    assert_eq!(preserved.text, base_v2);
+
+    // A human body edit must not re-emit YAML or change a matching verified event.
+    let mixed = base_v2
+        .replace(
+            "# Calibration\n\nUse the ten-gram weight.[^weight]\n",
+            "# Cafe\u{301}\r\n\rUse the ten-gram weight.[^weight]\nby: human:alice",
+        )
+        .replace("title: Calibration", "title:  'Calibration'  # human:alice");
+    let draft = mixed.replace("ten-gram", "twenty-gram");
+    let prepare = |submission: &str| {
+        prepare_page_attribution(
+            Convention::V0_3,
+            "rules/calibration.md",
+            submission,
+            &Actor::Human("curator".into()),
+            ReviewState::UserAuthored,
+            Some(&mixed),
+            t2,
+        )
+    };
+    let attributed = prepare(&draft).unwrap();
+    assert_eq!(
+        attributed.text,
+        draft.replace(
+            "generated: {by: \"human:alice\", at: \"2026-01-02T12:00:00Z\"",
+            "generated: {by: \"human:curator\", at: \"2026-12-27T06:00:00.123Z\"",
+        )
+    );
+    assert_eq!(attributed.automatic_marks.len(), 2);
+    let comment = mixed.replace("# human:alice", "# fixed comment");
+    let retained = prepare(&comment).unwrap();
+    assert_eq!(retained.text, comment);
+    assert!(retained.automatic_marks.is_empty());
+    let facts = inspect_published_page_with_convention(
+        Convention::V0_3,
+        LIBRARY,
+        "rules/calibration.md",
+        &retained.text,
+        Some(SCHEMA_V2),
+        |_| false,
+    )
+    .unwrap();
+    assert_eq!(facts.trust_tier, TrustTier::HumanReviewed);
+
+    // Replacing this shared value would also rewrite the verified actor.
+    let shared = draft
+        .replacen("by: \"human:alice\"", "by: &author \"human:alice\"", 1)
+        .replace("- by: \"human:alice\"", "- by: *author");
+    assert_eq!(prepare(&shared).unwrap_err().code, "attribution_unsafe");
 
     // Non-human edit adding or modifying a `human:` verified entry is refused.
     let added_human = base_v2
@@ -1591,7 +1641,7 @@ fn okf_03_attribution_stamping_guards_and_preservation() {
             "    at: \"2026-01-02T12:00:00Z\"\n",
             "    at: \"2026-01-02T12:00:00Z\"\n  - by: \"human:bob\"\n    at: \"2026-12-27T06:00:00Z\"\n",
         );
-    let err = attribute_page(
+    let err = prepare_page_attribution(
         Convention::V0_3,
         "rules/calibration.md",
         &added_human,
@@ -1609,7 +1659,7 @@ fn okf_03_attribution_stamping_guards_and_preservation() {
             "  - by: \"human:alice\"\n    at: \"2026-01-02T12:00:00Z\"",
             "  - by: \"human:alice\"\n    at: \"2026-12-27T06:00:00Z\"",
         );
-    let err = attribute_page(
+    let err = prepare_page_attribution(
         Convention::V0_3,
         "rules/calibration.md",
         &altered_human,
@@ -1624,7 +1674,7 @@ fn okf_03_attribution_stamping_guards_and_preservation() {
     // Meaningful agent edit overwrites spoofed frontmatter human authorship, preserves unknown
     // nested extensions, keeps older human verified in history, and drops trust tier to Unverified.
     let agent_draft = base_v2.replace("Use the ten-gram weight.", "Use the twenty-gram weight.");
-    let stamped_agent = attribute_page(
+    let stamped_agent = prepare_page_attribution(
         Convention::V0_3,
         "rules/calibration.md",
         &agent_draft,
@@ -1633,7 +1683,8 @@ fn okf_03_attribution_stamping_guards_and_preservation() {
         Some(&base_v2),
         t2,
     )
-    .unwrap();
+    .unwrap()
+    .text;
     assert_eq!(
         validate_with_convention(
             Convention::V0_3,
@@ -1668,7 +1719,7 @@ fn okf_03_attribution_stamping_guards_and_preservation() {
 
     // Explicit non-human scheme (process:ci) stays non-human without double prefixing.
     let process_draft = stamped_agent.replace("twenty-gram", "thirty-gram");
-    let stamped_process = attribute_page(
+    let stamped_process = prepare_page_attribution(
         Convention::V0_3,
         "rules/calibration.md",
         &process_draft,
@@ -1677,7 +1728,8 @@ fn okf_03_attribution_stamping_guards_and_preservation() {
         Some(&stamped_agent),
         t3,
     )
-    .unwrap();
+    .unwrap()
+    .text;
     let process_facts = inspect_published_page_with_convention(
         Convention::V0_3,
         LIBRARY,
@@ -1695,7 +1747,7 @@ fn okf_03_attribution_stamping_guards_and_preservation() {
         "verified:\n",
         "verified:\n- by: \"human:curator\"\n  at: \"2026-12-27T07:00:00.456Z\"\n",
     );
-    let stamped_human = attribute_page(
+    let stamped_human = prepare_page_attribution(
         Convention::V0_3,
         "rules/calibration.md",
         &human_verified_draft,
@@ -1709,7 +1761,7 @@ fn okf_03_attribution_stamping_guards_and_preservation() {
         Convention::V0_3,
         LIBRARY,
         "rules/calibration.md",
-        &stamped_human,
+        &stamped_human.text,
         Some(SCHEMA_V2),
         |_| false,
     )
@@ -1721,7 +1773,7 @@ fn okf_03_attribution_stamping_guards_and_preservation() {
     // Convention::V0_2 and reserved index/log pages remain untouched.
     let v1_page = page("Rule", "applies_to: [x]\n", "# V1\n");
     assert_eq!(
-        attribute_page(
+        prepare_page_attribution(
             Convention::V0_2,
             "rules/v1.md",
             &v1_page,
@@ -1730,12 +1782,13 @@ fn okf_03_attribution_stamping_guards_and_preservation() {
             None,
             t1,
         )
-        .unwrap(),
+        .unwrap()
+        .text,
         v1_page
     );
     let root_index = "---\nokf_version: \"0.3\"\n---\n# Index\n";
     assert_eq!(
-        attribute_page(
+        prepare_page_attribution(
             Convention::V0_3,
             "index.md",
             root_index,
@@ -1744,7 +1797,8 @@ fn okf_03_attribution_stamping_guards_and_preservation() {
             None,
             t2,
         )
-        .unwrap(),
+        .unwrap()
+        .text,
         root_index
     );
 }
