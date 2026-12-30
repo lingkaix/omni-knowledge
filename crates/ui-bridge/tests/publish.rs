@@ -1620,3 +1620,262 @@ fn bm25_search_is_not_rejected_by_the_raw_grep_fallback() {
         },
     );
 }
+
+/// Select the exact native home and check its identity before the first request.
+fn select(home: &Path, id: &str, text_root: &str) -> ui_bridge::Library {
+    let library = ui_bridge::open(home).unwrap();
+    ui_bridge::check_selection(&library).unwrap();
+    assert_eq!(ui_bridge::root(&library), home);
+    assert_eq!(ui_bridge::library_id(&library), id);
+    assert_eq!(library.text_root, text_root);
+    library
+}
+
+/// Require a synchronous post with the selected identity and a currently usable receipt.
+fn posted(library: &ui_bridge::Library, request: &Value) -> (Value, ui_bridge::Access) {
+    let delivery = ui_bridge::prepare(library, &request.to_string()).unwrap();
+    let mut message = None;
+    let access = ui_bridge::deliver(library, delivery, |value| message = Some(value)).unwrap();
+    let reply = message.expect("successful delivery must post the reply");
+    assert_eq!(reply["op"], request["op"], "{reply}");
+    assert_eq!(reply["root"], ui_bridge::root(library).to_str().unwrap());
+    assert_eq!(reply["library_id"], ui_bridge::library_id(library));
+    assert_eq!(reply["text_root"], library.text_root);
+    ui_bridge::check_access(library, &access).unwrap();
+    (reply, access)
+}
+
+/// Keep the displayed receipt and its clone alongside an equivalent worker reply awaiting post.
+struct PendingReply {
+    delivery: ui_bridge::Delivery,
+    displayed: ui_bridge::Access,
+    retained: ui_bridge::Access,
+}
+
+impl PendingReply {
+    /// Post one real result and prepare a second under the same permission.
+    fn prepare(library: &ui_bridge::Library, request: &Value) -> (Value, Self) {
+        let (reply, displayed) = posted(library, request);
+        let retained = displayed.clone();
+        ui_bridge::check_access(library, &retained).unwrap();
+        let delivery = ui_bridge::prepare(library, &request.to_string()).unwrap();
+        (
+            reply,
+            Self {
+                delivery,
+                displayed,
+                retained,
+            },
+        )
+    }
+
+    /// Refuse both retained views and the pending handoff without invoking the post callback.
+    fn refused(self, library: &ui_bridge::Library) {
+        assert!(ui_bridge::check_access(library, &self.displayed).is_err());
+        assert!(ui_bridge::check_access(library, &self.retained).is_err());
+        let mut called = false;
+        let result = ui_bridge::deliver(library, self.delivery, |_| called = true);
+        assert!(!called, "withdrawn reply posted");
+        assert!(result.is_err());
+    }
+}
+
+/// Move the disposable home's entries intact so the directory identity can change independently.
+fn move_entries(from: &Path, to: &Path) {
+    let entries: Vec<_> = fs::read_dir(from).unwrap().map(Result::unwrap).collect();
+    for entry in entries {
+        fs::rename(entry.path(), to.join(entry.file_name())).unwrap();
+    }
+}
+
+/// A shared relative name cannot authorize a different selection or a replacement directory.
+#[test]
+fn delivery_requires_the_selected_directory() {
+    isolated("delivery_requires_the_selected_directory", |f| {
+        let other = f.home.with_file_name("other");
+        let kb = omni_knowledge::KnowledgeBase::init(&other, "Other").unwrap();
+        let id = kb.config.library_id.unwrap();
+        let path = "raw/shared.txt";
+        fs::write(f.home.join(path), "first").unwrap();
+        fs::write(other.join(path), "second").unwrap();
+        let a = select(&f.home, &f.library, "pages");
+        let b = select(&other, &id, "pages");
+        let read = json!({"op":"read","path":path});
+        let (first, wrong_pick) = PendingReply::prepare(&a, &read);
+        let (second, replaced) = PendingReply::prepare(&b, &read);
+        assert_eq!(first["text"], "first");
+        assert_eq!(second["text"], "second");
+        wrong_pick.refused(&b);
+        assert_eq!(posted(&a, &read).0["text"], "first");
+        ui_bridge::check_access(&b, &replaced.displayed).unwrap();
+
+        let original = other.with_file_name("original");
+        fs::rename(&other, &original).unwrap();
+        fs::create_dir(&other).unwrap();
+        move_entries(&original, &other);
+        assert!(ui_bridge::check_selection(&b).is_err());
+        assert!(ui_bridge::prepare(&b, &read.to_string()).is_err());
+        replaced.refused(&b);
+        let fresh = select(&other, &id, "pages");
+        assert_eq!(posted(&fresh, &read).0["text"], "second");
+    });
+}
+
+/// Removing a child marker must neither select the parent nor admit a new lineage at the same inode.
+#[test]
+fn delivery_requires_the_selected_library_id() {
+    isolated("delivery_requires_the_selected_library_id", |f| {
+        let child = f.home.join("raw/child");
+        let kb = omni_knowledge::KnowledgeBase::init(&child, "Child").unwrap();
+        let id = kb.config.library_id.unwrap();
+        let path = "raw/shared.txt";
+        fs::write(f.home.join(path), "parent").unwrap();
+        fs::write(child.join(path), "child").unwrap();
+        let pick = select(&child, &id, "pages");
+        let read = json!({"op":"read","path":path});
+        let (reply, missing) = PendingReply::prepare(&pick, &read);
+        assert_eq!(reply["text"], "child");
+        // This selection never observes the missing marker between the two valid identities.
+        let original = select(&child, &id, "pages");
+        let (_, changed) = PendingReply::prepare(&original, &read);
+        let saved = f.home.with_file_name("saved-child");
+        fs::create_dir(&saved).unwrap();
+        let marker = "omni-knowledge.json";
+        fs::rename(child.join(marker), saved.join(marker)).unwrap();
+        assert_eq!(
+            omni_knowledge::KnowledgeBase::open(&child).unwrap().root,
+            f.home
+        );
+        assert!(ui_bridge::open(&child).is_err());
+        assert!(ui_bridge::check_selection(&pick).is_err());
+        assert!(ui_bridge::prepare(&pick, &read.to_string()).is_err());
+        missing.refused(&pick);
+
+        move_entries(&child, &saved);
+        let new = omni_knowledge::KnowledgeBase::init(&child, "Replacement").unwrap();
+        let new_id = new.config.library_id.unwrap();
+        assert_ne!(new_id, id);
+        fs::rename(saved.join(path), child.join(path)).unwrap();
+        assert!(ui_bridge::check_selection(&original).is_err());
+        assert!(ui_bridge::prepare(&original, &read.to_string()).is_err());
+        changed.refused(&original);
+        let fresh = select(&child, &new_id, "pages");
+        assert_eq!(posted(&fresh, &read).0["text"], "child");
+    });
+}
+
+/// A Storage publication changing only the declared text root withdraws even an unchanged raw read.
+#[test]
+fn delivery_requires_the_selected_text_root() {
+    isolated("delivery_requires_the_selected_text_root", |f| {
+        let path = "raw/note.txt";
+        fs::write(f.home.join(path), "original").unwrap();
+        let read = json!({"op":"read","path":path});
+        let pick = select(&f.home, &f.library, "pages");
+        let (reply, pending) = PendingReply::prepare(&pick, &read);
+        assert_eq!(reply["text"], "original");
+        let marker = "omni-knowledge.json";
+        let mut manifest: Value =
+            serde_json::from_slice(&fs::read(f.home.join(marker)).unwrap()).unwrap();
+        manifest["text_root"] = json!("wiki");
+        f.publish("switch-text-root", &[(marker, &manifest.to_string())]);
+        assert!(ui_bridge::check_selection(&pick).is_err());
+        assert!(ui_bridge::prepare(&pick, &read.to_string()).is_err());
+        pending.refused(&pick);
+        let fresh = select(&f.home, &f.library, "wiki");
+        assert_eq!(posted(&fresh, &read).0["text"], "original");
+    });
+}
+
+/// Raw reads depend on their source version and listings depend on the children they disclose.
+#[test]
+fn working_delivery_rechecks_the_source_and_returned_children() {
+    isolated(
+        "working_delivery_rechecks_the_source_and_returned_children",
+        |f| {
+            let path = "raw/note.txt";
+            let folder = "raw/collection";
+            fs::write(f.home.join(path), "before").unwrap();
+            fs::create_dir(f.home.join(folder)).unwrap();
+            let library = select(&f.home, &f.library, "pages");
+            let read = json!({"op":"read","path":path});
+            let (original, pending) = PendingReply::prepare(&library, &read);
+            assert_eq!(original["label"], "ungoverned_source");
+            assert_eq!(original["text"], "before");
+            fs::write(f.home.join(path), "second").unwrap();
+            pending.refused(&library);
+            let (fresh, retained) = posted(&library, &read);
+            assert_eq!(fresh["text"], "second");
+
+            let browse = json!({"op":"browse","path":"raw"});
+            let (listing, pending) = PendingReply::prepare(&library, &browse);
+            assert!(
+                listing["entries"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| entry["path"] == folder && entry["kind"] == "directory")
+            );
+            omni_knowledge::KnowledgeBase::init(&f.home.join(folder), "Child").unwrap();
+            pending.refused(&library);
+            let fresh = posted(&library, &browse).0;
+            let entries = fresh["entries"].as_array().unwrap();
+            assert!(entries.iter().all(|entry| entry["path"] != folder));
+            assert!(entries.iter().any(|entry| entry["path"] == path));
+            ui_bridge::check_access(&library, &retained).unwrap();
+        },
+    );
+}
+
+/// A new publication withdraws the current reply. A child taking a referrer withdraws its pinned edge.
+#[test]
+fn accepted_delivery_rechecks_the_head_and_pinned_backlinks() {
+    isolated(
+        "accepted_delivery_rechecks_the_head_and_pinned_backlinks",
+        |f| {
+            let marker = "omni-knowledge.json";
+            let manifest = fs::read_to_string(f.home.join(marker)).unwrap();
+            let title = "Earlier referring note";
+            let source = format!(
+                "{}\n[Target](../research/sources/cited.md)",
+                f.base_text.replace("Bound note", title)
+            );
+            let earlier = f.publish("link-target", &[(marker, &manifest), (PAGE_PATH, &source)]);
+            fs::write(f.home.join(NESTED_PAGE_PATH), "Unpublished working bytes").unwrap();
+            let library = select(&f.home, &f.library, "pages");
+            let read = json!({"op":"read","path":NESTED_PAGE_PATH});
+            let (current, pending) = PendingReply::prepare(&library, &read);
+            assert_eq!(current["label"], "accepted");
+            assert_eq!(current["page_id"], NESTED_PAGE);
+            assert_eq!(current["version"], earlier.as_str());
+            assert_eq!(current["text"], f.base_text);
+            assert_eq!(current["truncated"], false);
+            assert_eq!(current["editable"], true);
+
+            let latest = f.publish("remove-link", &[(PAGE_PATH, &f.base_text)]);
+            assert_ne!(latest, earlier);
+            pending.refused(&library);
+            let fresh = posted(&library, &read).0;
+            assert_eq!(fresh["version"], latest.as_str());
+            assert_eq!(fresh["facts"]["linked_from"], json!([]));
+
+            let pinned = json!({"op":"read","path":NESTED_PAGE_PATH,"revision":earlier.as_str()});
+            let (old, pending) = PendingReply::prepare(&library, &pinned);
+            assert_eq!(old["version"], earlier.as_str());
+            assert_eq!(old["text"], f.base_text);
+            assert_eq!(old["editable"], false);
+            assert_eq!(
+                old["facts"]["linked_from"],
+                json!([{"page_id":PAGE,"title":title,"eligible":true}])
+            );
+            omni_knowledge::KnowledgeBase::init(&f.home.join("pages/notebook"), "Child").unwrap();
+            pending.refused(&library);
+            let redacted = posted(&library, &pinned).0;
+            assert_eq!(redacted["version"], earlier.as_str());
+            assert_eq!(redacted["text"], f.base_text);
+            assert_eq!(redacted["facts"]["linked_from"], json!([]));
+            assert!(!redacted.to_string().contains(title));
+            assert_eq!(posted(&library, &read).0["version"], latest.as_str());
+        },
+    );
+}
