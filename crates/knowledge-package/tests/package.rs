@@ -32,6 +32,8 @@ impl Drop for Session {
     }
 }
 
+/// Return an exclusive session under Core's native storage policy.
+/// Panics if account setup fails or the initial reservation cannot proceed.
 fn open_account() -> Session {
     static START: Once = Once::new();
     static GATE: Mutex<()> = Mutex::new(());
@@ -48,6 +50,7 @@ fn open_account() -> Session {
             directory,
             Configuration {
                 memory_bytes: Some(16 * 1024 * 1024),
+                storage_bytes: None,
             },
             Scheduling {
                 max_pending: 8,
@@ -71,7 +74,7 @@ fn open_account() -> Session {
         .expect("reserve")
     {
         Decision::Ready(holding) => holding,
-        Decision::Waiting(_) => panic!("account waiting before the call"),
+        Decision::Waiting(reason) => panic!("account waiting before the call: {reason:?}"),
     };
     Session {
         _guard: guard,
