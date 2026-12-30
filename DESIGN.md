@@ -258,7 +258,7 @@ Expose persistence only through supported host preferences.
 One shell theme layer maps §4.1 onto the front matter properties for the picker page, reader and editor.
 Check both schemes against this table. Do not maintain a second palette in a component.
 The seven existing host inputs are `text-primary`, `text-default`, `text-secondary`, `surface-page`, `surface-card`, `separator` and `border`.
-Load the theme after the shared knowledge stylesheet.
+Load the theme after the reader stylesheet.
 Set the colour scheme metadata and root `color-scheme: light dark`, pin the resolved scheme on override and include native fields and scrollbars.
 Set body margin to zero, page background, default text and the base sans font. Make form controls inherit the font.
 Apply §§5–7 and §12 to the existing fixed control heights, radii, type, gaps and grids.
@@ -421,25 +421,29 @@ The downloaded reader build hides Edit and Import everywhere. Offer Import only 
 
 Use one multiline editor for the complete authored text, including the header.
 Keep the original bytes, library, logical page, path and base revision with the draft.
-Replace only the ranges the person edited. Preserve unknown YAML, comments, quoting, order, whitespace, Unicode sequences, mixed terminators and the presence or absence of a final newline.
-Keep the required line feed (LF) header framing. Preserve LF, carriage return plus LF (CRLF) and any lone carriage return in untouched body spans across selection replacement, paste, composition, undo and redo.
-Choose a new break from the preceding retained style, then the following style, then LF.
-A normalized text control value alone cannot reconstruct these bytes.
-If an edit or its history cannot be mapped exactly, keep the draft available to copy and block Save with the reason (D-003).
+Save a document that uses carriage return plus line feed (CRLF) throughout with CRLF.
+Use line feed (LF) for all other documents, including mixed endings and lone carriage returns.
+Opening a page, switching pages, cancelling input or restoring a draft never writes the file.
+Preserve the presence or absence of a final newline unless the person edits it.
+Outside the person's edits, this newline policy and the writer's required marks, preserve every byte, including unknown YAML, comments, quoting, order, whitespace and Unicode sequences (D-003).
 
 Show Unsaved, Saving, Saved or the specific failure. Returning to the accepted bytes clears Unsaved.
 For an ordinary human edit, **Save** publishes in one step through the trusted native `CuratorSave` operation.
 Offer **Review changes** beside Save as an optional comparison.
-Compare first if the person asks, the base moved or the candidate includes meaningful changes beyond the person's edits.
-Show those differences before proceeding. A moved base requires conflict resolution.
+Compare first if the person asks, the candidate contains meaningful changes beyond the edit or the page or its governance changed.
+Keep the exact revision the person saw. The [History owner](docs/specs/history.md#minimal-proposal-branches) can integrate on the current accepted head after changes to other pages alone.
+A change to the page, accepted library marker or accepted scope schema at any intervening first-parent step requires conflict resolution, even if later restored.
 Required automatic OKF 0.3 attribution alone does not add a confirmation step.
-Preserve every unrelated byte. Block Save if preparing or installing the candidate rewrites other spans.
+Block Save if preparation or installation would change any other bytes.
 Unchanged content and exact historical restores retain the owner's original attribution under the [History rules](docs/specs/history.md).
-Bind the native action to the exact library, page, base and submitted text. Never reuse approval after a change.
+Before notification, the native host records the operation ID, selected library, page, seen base, draft revision and exact submitted text at the trusted gesture.
+Until the outcome is settled and seen, keep it available by ID across page changes, missed notifications and WebView reloads.
+While a Save is running or its outcome is unknown, block another Save on that page. Never resend a write to recover its status.
 Proposal approval always requires the complete comparison in §9.9.
 One changed Save produces one accepted integration commit. An unchanged Save produces none.
 After Save, report publication, revision and any automatic marks in one line. Put the details in Facts, including changes to `generated.by`, `generated.at` and `x-openkit-review-state`.
-If rereading fails, distinguish a confirmed save from an unavailable preview.
+Use the exact saved text, revision and corrections from the same publication result. A second read cannot establish what this operation saved.
+Show publication, refusal, conflict or unknown outcome even if the person has moved to another page. Respect current access before showing any details.
 On conflict retain the losing draft and original base, show the current revision and offer **Compare** and **Copy draft**.
 Show the winning text only after a permitted read. Allow explicit reconciliation against a freshly read base and a new confirmation.
 Never overwrite the winner, silently change the base or discard the draft on failure.
@@ -540,7 +544,7 @@ The disconnected column supplements the global banner and write block in §9.12.
 
 ### 9.14 Reference-backed surface composition
 
-Compose these surfaces from the OpenKit interaction patterns and the Omni extensions in §§9.1–9.11.
+Compose these surfaces from the Omni interaction patterns and controls in §§9.1–9.11.
 Use the same fields, rows, alerts and decisions for the same task at every width.
 A specimen demonstrates presentation. Only the owning operation can establish authority or success.
 
@@ -560,19 +564,27 @@ A specimen demonstrates presentation. Only the owning operation can establish au
 
 A root change invalidates previous requests and clears results, tree, selection, facts, alerts and approval context before displaying new data.
 Keep interrupted drafts only in window memory under their original root, library and page with their exact base, selection, undo history and unresolved state.
+Keep undo and redo through navigation and library switches until the draft is discarded, closed after a confirmed save with no newer edits, or the window ends.
+Avoid reloading the WebView. After a reload, recover the text and base already held by the host. Undo history stays in the original window model.
 Restore only after rechecking access and identity. A matching path in another library is insufficient.
+Check for withdrawal within seconds without waiting for input and check again immediately before delivery.
+A newer access number removes withdrawn content and dependent entries from every surface. Reject older replies.
+Hide withdrawn drafts, retain them in memory and say “Unsaved text is kept while this window is open.” Reveal them only after fresh authorization.
+A disconnected host allows continued typing. Identify actions that require reconnection. A missing page or damaged History is a local failure.
 Guard closing the window or discarding changes with an explicit warning about unsaved drafts. Cancel returns to editing.
 
 Within one root, accept a response only for the latest matching request and still-current intent, even after A → B → A.
 Apply this to errors, pagination, previews, comparisons, status and focus as well as successful reads.
 Bind pages of results to the same query, revision and cursor.
 A late save, import or reread may settle its own operation but must never replace newer typing, clear a newer draft or navigate away from a later choice.
-Keep edits made during Save unsaved. Reconcile them against the confirmed result before a further save.
+Keep edits made during Save unsaved and advance their base to the confirmed revision.
+Apply automatic corrections under newer edits without adding an undo step. Where lines overlap, keep the person's text and show the difference.
+Require a new native gesture for the next Save.
 
 ### 10.2 Keyboard and Chinese input
 
 Use Command on macOS and Control on Linux for Mod.
-Preserve native text selection, word movement, clipboard, undo and redo.
+Preserve native text selection, word movement and clipboard behavior. Bind editor undo and redo to the draft across view changes.
 
 | Key | Action outside composition |
 |---|---|
@@ -602,7 +614,7 @@ Keep every unsupported route and control unpublished. A temporarily unavailable 
 
 For acceptance, exercise each journey in packaged Linux and macOS windows with keyboard and Chinese input.
 Capture both schemes at desktop width and check 1100px and 600×600.
-Include two roots with the same page name, a changed working copy, out-of-order replies, a one-character mixed-ending edit, an intervening publication, import collision, link removal and incomplete Rules.
+Include two roots with the same page name, a changed working copy, out-of-order replies, one-character edits in uniform CRLF and mixed files, an intervening publication on the same page and on a sibling, import collision, link removal and incomplete Rules.
 Inspect actual reopened bytes and the accepted revision after Save. Browser samples cannot establish packaged behavior.
 
 ---
@@ -661,7 +673,9 @@ Never present a local publication as a remote push.
 ## 16. Implementation stack
 
 The NSH 0.8.1 shell hosts a pinned React and TypeScript reader in a WebView on Linux and macOS.
-Use one in-process selected-library bridge and the shell's pinned KnowledgeBrowser and KnowledgeClient boundary.
+Use one in-process selected-library bridge. The native session owns selection, access and Save outcomes.
+One window store owns admitted items, request state and drafts. Attach a CodeMirror 6 view to the draft's editor state.
+Share style values with OpenKit Web. Keep window state, editing and publication specific to each host.
 The native owners supply Browse, verification, range reads, Query, facts, history, rules, reverse links, import, refresh and confirmed publication as each capability becomes available.
 Keep presentation in the shell. Never add a directory scan, second index, direct file write or alternate approval path to the view.
 
@@ -676,13 +690,13 @@ Keep presentation in the shell. Never add a directory scan, second index, direct
 - [Text History and confirmed integration](docs/specs/history.md)
 - [Current NSH implementation and packaging](apps/omni-shell/README.md)
 - [Reader component pin](apps/omni-shell/reader/PIN)
-- OpenKit Web UI Design Guide, shared presentation vocabulary and component behavior
+- OpenKit Web UI Design Guide, shared style values
 
 ---
 
 ## 18. Decision record
 
-**D-003 · Why keep the authored text separate from formatted reading?** A rendered paragraph loses header syntax, exact line endings and spacing. Only edits against the original can preserve the rest of the page.
+**D-003 · Why keep the authored text separate from formatted reading?** A rendered paragraph loses header syntax and spacing. Editing the source preserves unrelated bytes under the newline and attribution rules in §9.6.
 
 **D-002 · Why one reading measure and line height?** A single paragraph can mix Chinese and English. The same scalable column and baseline keep both legible without guessing the language.
 
