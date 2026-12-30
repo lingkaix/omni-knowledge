@@ -9,9 +9,9 @@
 
 use std::collections::HashMap;
 use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use std::path::{Path, PathBuf};
 
 use nsh_core::desktop::WindowAttributes;
 use nsh_core::element::desktop::{self, MenuItem, window as app_window};
@@ -51,7 +51,9 @@ pub fn Shell() -> impl IntoElement {
     let initial = initial_library();
     let state = match &initial {
         Ok(Some(library)) => LibraryState::Ready(ui_bridge::root(library).to_owned()),
-        _ => LibraryState::Choose { problem: initial.as_ref().err().cloned() },
+        _ => LibraryState::Choose {
+            problem: initial.as_ref().err().cloned(),
+        },
     };
     let session = Session {
         library: signal(state),
@@ -189,9 +191,11 @@ impl Session {
 
     /// Compare both the handle and its access number. A path can be selected more than once.
     fn current(self, library: &Arc<ui_bridge::Library>, access: u64) -> bool {
-        self.access.get() == access && self.selected.with(|live| {
-            live.as_ref().is_some_and(|value| Arc::ptr_eq(value, library))
-        })
+        self.access.get() == access
+            && self.selected.with(|live| {
+                live.as_ref()
+                    .is_some_and(|value| Arc::ptr_eq(value, library))
+            })
     }
 
     /// Invalidate all pending and displayed deliveries before notifying the mounted document.
@@ -208,19 +212,29 @@ impl Session {
         spawn(async move {
             loop {
                 timer(Duration::from_secs(2)).await;
-                let Some(library) = self.selected.get() else { continue };
+                let Some(library) = self.selected.get() else {
+                    continue;
+                };
                 let access = self.access.get();
                 let receipts = self.deliveries.with(|items| {
-                    items.iter().filter_map(|(id, entry)| Some((id.clone(), entry.clone()?))).collect::<Vec<_>>()
+                    items
+                        .iter()
+                        .filter_map(|(id, entry)| Some((id.clone(), entry.clone()?)))
+                        .collect::<Vec<_>>()
                 });
                 let selected = library.clone();
                 let result = blocking(move || {
                     ui_bridge::check_selection(&selected)?;
                     Ok::<_, ui_bridge::Error>(receipts.into_iter().find_map(|(id, receipt)| {
-                        ui_bridge::check_access(&selected, &receipt).err().map(|_| id)
+                        ui_bridge::check_access(&selected, &receipt)
+                            .err()
+                            .map(|_| id)
                     }))
-                }).await;
-                if !self.current(&library, access) { continue; }
+                })
+                .await;
+                if !self.current(&library, access) {
+                    continue;
+                }
                 match result {
                     Ok(Ok(None)) => {}
                     Ok(Ok(Some(id))) if !self.deliveries.with(|items| items.contains_key(&id)) => {}
@@ -249,7 +263,9 @@ impl Session {
             self.send(json!({"op":"withdraw","access":access}));
             return;
         }
-        if self.deliveries.with(|items| items.contains_key(&id)) { return; }
+        if self.deliveries.with(|items| items.contains_key(&id)) {
+            return;
+        }
         self.deliveries.with(|items| items.insert(id.clone(), None));
         let selected = library.clone();
         if let Some(object) = message.as_object_mut() {
@@ -257,8 +273,11 @@ impl Session {
             object.remove("access");
         }
         spawn(async move {
-            let prepared = blocking(move || ui_bridge::prepare(&selected, &message.to_string())).await;
-            if !self.current(&library, access) || !self.deliveries.with(|items| items.contains_key(&id)) {
+            let prepared =
+                blocking(move || ui_bridge::prepare(&selected, &message.to_string())).await;
+            if !self.current(&library, access)
+                || !self.deliveries.with(|items| items.contains_key(&id))
+            {
                 return;
             }
             let Ok(Ok(delivery)) = prepared else {
@@ -275,7 +294,8 @@ impl Session {
                 self.send(value);
             }) {
                 Ok(receipt) => {
-                    self.deliveries.with(|items| items.insert(id, Some(receipt)));
+                    self.deliveries
+                        .with(|items| items.insert(id, Some(receipt)));
                 }
                 Err(_) => self.advance("withdraw"),
             }
@@ -302,13 +322,18 @@ impl Session {
         if std::env::var_os("OMNI_BRIDGE_DISCONNECT").is_some() {
             return;
         }
-        let request_id = message["id"].as_str().filter(|id| !id.is_empty() && id.len() <= 80);
+        let request_id = message["id"]
+            .as_str()
+            .filter(|id| !id.is_empty() && id.len() <= 80);
         match op {
             "browse" | "read" if let Some(id) = request_id => {
                 let id = id.to_owned();
                 self.request(message, id);
             }
-            "release" if let Some(id) = request_id && message["access"] == self.access.get() => {
+            "release"
+                if let Some(id) = request_id
+                    && message["access"] == self.access.get() =>
+            {
                 self.deliveries.with(|items| items.remove(id));
             }
             "seen"
@@ -340,7 +365,6 @@ impl Session {
             _ => {}
         }
     }
-
 }
 
 /// Render the state as a document. Ready roots deliberately share one document: a switch is
@@ -372,10 +396,7 @@ fn problem_text(problem: &LibraryProblem) -> String {
 
 /// Ask for a library folder once, validate it, remember a valid choice, and show failures.
 fn request_library_pick(session: Session) {
-    if session.composing.get()
-        || session.closing.get_untracked()
-        || session.picking.replace(true)
-    {
+    if session.composing.get() || session.closing.get_untracked() || session.picking.replace(true) {
         return;
     }
     let picked = pick_paths(
@@ -397,17 +418,25 @@ fn request_library_pick(session: Session) {
             Err(error) => Err(LibraryProblem::picker(error)),
         };
         session.picking.replace(false);
-        let mounted = session.library.with_untracked(|state| matches!(state, LibraryState::Ready(_)));
+        let mounted = session
+            .library
+            .with_untracked(|state| matches!(state, LibraryState::Ready(_)));
         match next {
             Ok(library) => {
                 if !mounted {
-                    session.library.set(LibraryState::Ready(ui_bridge::root(&library).to_owned()));
+                    session
+                        .library
+                        .set(LibraryState::Ready(ui_bridge::root(&library).to_owned()));
                 }
                 session.selected.replace(Some(library));
                 session.advance("library");
             }
-            Err(problem) if mounted => session.send(json!({"op":"picker","problem":problem_text(&problem)})),
-            Err(problem) => session.library.set(LibraryState::Choose { problem: Some(problem) }),
+            Err(problem) if mounted => {
+                session.send(json!({"op":"picker","problem":problem_text(&problem)}))
+            }
+            Err(problem) => session.library.set(LibraryState::Choose {
+                problem: Some(problem),
+            }),
         }
     });
 }
@@ -416,17 +445,22 @@ fn request_library_pick(session: Session) {
 fn initial_library() -> Result<Option<Arc<ui_bridge::Library>>, LibraryProblem> {
     match library_root() {
         Some(path) => select_library(&path).map(Some),
-        None => remembered_library()?.as_deref().map(select_library).transpose(),
+        None => remembered_library()?
+            .as_deref()
+            .map(select_library)
+            .transpose(),
     }
 }
 
 /// Open exactly one handle and verify its native identity before accepting the selection.
 fn select_library(path: &Path) -> Result<Arc<ui_bridge::Library>, LibraryProblem> {
     let root = validate_library(path)?;
-    ui_bridge::open(&root).and_then(|library| {
-        ui_bridge::check_selection(&library)?;
-        Ok(Arc::new(library))
-    }).map_err(|_| LibraryProblem::at(path, "not an Omni library"))
+    ui_bridge::open(&root)
+        .and_then(|library| {
+            ui_bridge::check_selection(&library)?;
+            Ok(Arc::new(library))
+        })
+        .map_err(|_| LibraryProblem::at(path, "not an Omni library"))
 }
 
 /// Resolve picker diagnostics for a missing folder or unreadable library marker.
