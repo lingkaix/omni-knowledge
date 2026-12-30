@@ -218,10 +218,15 @@ impl Fixture {
                 })
                 .collect();
             if interrupt {
-                let prepared = store.prepare(&history, &request, &expected, &scope).unwrap();
+                let prepared = store
+                    .prepare(&history, &request, &expected, &scope)
+                    .unwrap();
                 store.install(&history, &operation, &scope).unwrap();
                 history.publish(&operation, &claim).unwrap();
-                assert_eq!(history.head(&claim).unwrap(), prepared.prepared.unwrap().candidate);
+                assert_eq!(
+                    history.head(&claim).unwrap(),
+                    prepared.prepared.unwrap().candidate
+                );
             } else {
                 let saved = store.apply(&history, &request, &expected, &scope).unwrap();
                 assert_eq!(saved.phase, Phase::SavedLocal);
@@ -335,12 +340,17 @@ fn moved_publication_refuses_before_first_output() {
             fs::set_permissions(&path, Permissions::from_mode(0o700)).unwrap();
         }
         let child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "moved_publication_refuses_before_first_output", "--nocapture"])
+            .args([
+                "--exact",
+                "moved_publication_refuses_before_first_output",
+                "--nocapture",
+            ])
             .env(CHILD, "1")
             .env("OMNI_HISTORY_ROOT", root.path().join("history"))
             .env("OMNI_CACHE_DIR", root.path().join("cache"))
             .env("HOME", root.path())
-            .output().unwrap();
+            .output()
+            .unwrap();
         assert!(child.status.success(), "{child:?}");
         assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
         return;
@@ -350,15 +360,28 @@ fn moved_publication_refuses_before_first_output() {
     // The callback holds a query and a publisher at once, unlike the CLI-only fixtures.
     Account::start(
         File::open(std::env::var_os("OMNI_CACHE_DIR").unwrap()).unwrap(),
-        Configuration { memory_bytes: Some(2048 * MIB), storage_bytes: None },
-        Scheduling { max_pending: 8, max_records: 32, max_descriptor_bytes: 64 * 1024, per_mount: 8 },
-    ).unwrap();
+        Configuration {
+            memory_bytes: Some(2048 * MIB),
+            storage_bytes: None,
+        },
+        Scheduling {
+            max_pending: 8,
+            max_records: 32,
+            max_descriptor_bytes: 64 * 1024,
+            per_mount: 8,
+        },
+    )
+    .unwrap();
     let f = Fixture::new();
     let term = "movedheadquartz";
     let path = "pages/current.md";
     let text = f.page(term, json!({}));
     f.publish_at(&history, &[(SCHEMA_PATH, SCHEMA), (path, &text)], false);
-    let host = NativeQueryHost::open(vec![omni_knowledge::KnowledgeBase::open(&f.home).unwrap()], true).unwrap();
+    let host = NativeQueryHost::open(
+        vec![omni_knowledge::KnowledgeBase::open(&f.home).unwrap()],
+        true,
+    )
+    .unwrap();
     let request = omni_service::decode_request(&serde_json::to_vec(&json!({
         "wire_version":1, "request_id":"selected-head", "command":{"op":"query","query":{
             "library_ids":[f.id.to_string()],"keywords":[term],"methods":["literal"],
@@ -370,7 +393,8 @@ fn moved_publication_refuses_before_first_output() {
     host.with_query(&request, |reply| {
         assert!(!reply.is_error(), "{:?}", reply.error_cause());
         reply.write_search(&mut bytes)
-    }).unwrap();
+    })
+    .unwrap();
     expect(&serde_json::from_slice(&bytes).unwrap(), &[path], &[]);
     bytes.clear();
     let mut prepared = false;
@@ -382,7 +406,10 @@ fn moved_publication_refuses_before_first_output() {
         reply.write_search(&mut bytes)
     });
     assert!(prepared);
-    assert_eq!(notebook_error_code(&result.unwrap_err()), omni_service::ErrorCode::Changed);
+    assert_eq!(
+        notebook_error_code(&result.unwrap_err()),
+        omni_service::ErrorCode::Changed
+    );
     assert!(bytes.is_empty());
 }
 
@@ -391,14 +418,24 @@ fn moved_publication_refuses_before_first_output() {
 fn unproved_notebook_read_never_advises_capture_recovery() {
     let f = Fixture::new();
     let page = f.page("unfinishedquartz", json!({}));
-    f.publish_at(&f.dir.path().join("history"), &[(SCHEMA_PATH, SCHEMA), ("pages/one.md", &page)], true);
+    f.publish_at(
+        &f.dir.path().join("history"),
+        &[(SCHEMA_PATH, SCHEMA), ("pages/one.md", &page)],
+        true,
+    );
     let result = f.tool_result("history", [
         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}),
         json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"knowledge_notebook-read","arguments":{"library_id":f.id.to_string(),"page_id":"one"}}}),
     ]);
     assert_eq!(result["error"]["code"], "indeterminate", "{result}");
-    let message = result["error"]["message"].as_str().unwrap().to_ascii_lowercase();
-    assert!(!message.contains("capture") && !message.contains("may have been saved"), "{message}");
+    let message = result["error"]["message"]
+        .as_str()
+        .unwrap()
+        .to_ascii_lowercase();
+    assert!(
+        !message.contains("capture") && !message.contains("may have been saved"),
+        "{message}"
+    );
     assert!(!result.to_string().contains("unfinishedquartz"));
 }
 
