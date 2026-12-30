@@ -20,8 +20,8 @@ pub use crate::native_service::{
     NativeTupleQuery, NativeVideoPlan,
 };
 
-pub use crate::native_service::governed_query::NotebookCommand;
 pub use crate::native_service::governed_query::rules::GovernedOperation;
+pub use crate::native_service::governed_query::{NotebookAccess, NotebookCommand};
 
 use crate::{
     KnowledgeBase, admitted,
@@ -144,6 +144,17 @@ impl NativeQueryHost {
         json: bool,
         output: &mut impl Write,
     ) -> Result<()> {
+        Self::write_notebook_checked(kb, command, json, output).map(drop)
+    }
+
+    /// Write through the notebook owner and retain its checks for delayed native delivery.
+    /// Discard the output on error or when the returned access later fails.
+    pub fn write_notebook_checked(
+        kb: KnowledgeBase,
+        command: NotebookCommand<'_>,
+        json: bool,
+        output: &mut impl Write,
+    ) -> Result<NotebookAccess> {
         Self::with_notebook_scope(kb, |kb, permit, library| {
             governed_query::write_notebook(kb, permit, library, command, json, output)
         })

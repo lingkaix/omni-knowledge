@@ -1045,6 +1045,70 @@ struct NotebookOutput {
     bytes: Vec<u8>,
     paths: Vec<String>,
     reference_paths: BTreeSet<String>,
+    /// First future instant at which a displayed fact needs a fresh projection.
+    expires: Option<time::OffsetDateTime>,
+}
+
+/// Opaque permission and dependencies of one delivered notebook projection.
+/// Keep the native reference pins, without keeping a running job or the page text.
+pub struct NotebookAccess {
+    permit: Permit,
+    library: wire::Id,
+    history: Arc<LocalHistory>,
+    revision: Oid,
+    paths: Vec<String>,
+    reference_paths: BTreeSet<String>,
+    expires: Option<time::OffsetDateTime>,
+}
+
+impl NotebookAccess {
+    /// Check the original permission, accepted revision, evidence and endpoint visibility.
+    /// A failure withholds the entire projection until a new read succeeds.
+    pub fn check(&self) -> Result<()> {
+        let mut job = PublishedJob::submit(
+            &self.library,
+            b"notebook-access",
+            Budget {
+                max_files: 2 * MAX_OBJECTS,
+                max_bytes: MAX_INPUT,
+                max_millis: 2_000,
+                max_memory_bytes: 64 * MIB,
+            },
+            0,
+        )?;
+        self.check_in(&job.scope())?;
+        job.completed = true;
+        Ok(())
+    }
+
+    /// Apply the same checks during streaming, at native post and while displayed.
+    fn check_in(&self, scope: &Scope<'_>) -> Result<()> {
+        self.history.check_published_path(okf::SCHEMA_PATH, scope)?;
+        for path in &self.paths {
+            self.history.check_published_path(path, scope)?;
+            self.permit
+                .check_path(
+                    &self.library,
+                    &wire::RelativePath::new(path.as_str())
+                        .map_err(|_| refused_error(wire::ErrorCode::InvalidRequest))?,
+                )
+                .map_err(refused_error)?;
+        }
+        for path in &self.reference_paths {
+            self.history.check_published_path(path, scope)?;
+        }
+        if !self.history.check_accepted_head(scope, &self.revision)? {
+            return Err(refused_error(wire::ErrorCode::Changed));
+        }
+        self.permit.check().map_err(refused_error)?;
+        if self
+            .expires
+            .is_some_and(|end| time::OffsetDateTime::now_utc() >= end)
+        {
+            return Err(refused_error(wire::ErrorCode::Changed));
+        }
+        Ok(())
+    }
 }
 
 /// Encode the current eligible notebook listing in path order.
@@ -1090,6 +1154,7 @@ fn notebook_listing(
     Ok(NotebookOutput {
         bytes,
         paths,
+        expires: None,
         reference_paths: view.reference_paths,
     })
 }
@@ -1131,6 +1196,9 @@ fn page_facts(
         .flatten()
         .cloned()
         .collect();
+    for &index in view.superseded_by.get(path).into_iter().flatten() {
+        paths.push(view.pages[index].0.clone());
+    }
     let mut linked_from = Vec::new();
     for &index in view.linked_from.get(path).into_iter().flatten() {
         let (source_path, source) = &view.pages[index];
@@ -1262,7 +1330,17 @@ fn notebook_read(
         row.content.clone().into_bytes()
     };
     paths.push(path);
+    // A stale backlink can change its displayed eligibility without a new commit.
+    let expires = view
+        .pages
+        .iter()
+        .filter(|(name, _)| paths.contains(name))
+        .filter_map(|(_, page)| page.facts.stale_after_time())
+        .chain(row.facts.review_by)
+        .filter(|end| *end > now)
+        .min();
     Ok(NotebookOutput {
+        expires,
         bytes,
         paths,
         reference_paths: view.reference_paths,
@@ -1277,7 +1355,7 @@ pub(crate) fn write_notebook(
     command: NotebookCommand<'_>,
     json: bool,
     output: &mut impl Write,
-) -> Result<()> {
+) -> Result<NotebookAccess> {
     let mut job = PublishedJob::submit(
         library,
         &serde_json::to_vec(&command)?,
@@ -1291,10 +1369,12 @@ pub(crate) fn write_notebook(
     )?;
     let result = (|| {
         let scope = job.scope();
-        let history = LocalHistory::open(kb, &job.claim)
-            .inspect_err(collect_history_error)
-            .map_err(|_| refused_error(wire::ErrorCode::Offline))?
-            .ok_or_else(|| refused_error(wire::ErrorCode::NotFound))?;
+        let history = Arc::new(
+            LocalHistory::open(kb, &job.claim)
+                .inspect_err(collect_history_error)
+                .map_err(|_| refused_error(wire::ErrorCode::Offline))?
+                .ok_or_else(|| refused_error(wire::ErrorCode::NotFound))?,
+        );
         let current = history
             .accepted_snapshot(&scope)?
             .ok_or_else(|| refused_error(wire::ErrorCode::NotFound))?;
@@ -1385,33 +1465,25 @@ pub(crate) fn write_notebook(
                 }
             }
         };
-        let check = |snapshot: &AcceptedSnapshot<'_, LocalHistoryPolicy>| {
+        let access = NotebookAccess {
+            permit: permit.clone(),
+            library: library.clone(),
+            history: history.clone(),
+            revision: current_revision,
+            paths: response.paths,
+            reference_paths: response.reference_paths,
+            expires: response.expires,
+        };
+        let check = || {
             job.check()?;
             permit.check().map_err(refused_error)?;
-            snapshot.check()?;
-            history.check_published_path(okf::SCHEMA_PATH, &scope)?;
-            for path in &response.paths {
-                history.check_published_path(path, &scope)?;
-                permit
-                    .check_path(
-                        library,
-                        &wire::RelativePath::new(path.as_str())
-                            .map_err(|_| refused_error(wire::ErrorCode::InvalidRequest))?,
-                    )
-                    .map_err(refused_error)?;
-            }
-            for path in &response.reference_paths {
-                history.check_published_path(path, &scope)?;
-            }
-            if !history.check_accepted_head(&scope, &current_revision)? {
-                return Err(refused_error(wire::ErrorCode::Changed));
-            }
-            Ok(())
+            current.check()?;
+            access.check_in(&scope)
         };
         // A short write can change the admitted namespace before the next attempt.
         for mut chunk in response.bytes.chunks(64 * 1024) {
             while !chunk.is_empty() {
-                check(&current)?;
+                check()?;
                 match output.write(chunk) {
                     Ok(0) => return Err(std::io::Error::from(ErrorKind::WriteZero).into()),
                     Ok(written) => chunk = &chunk[written..],
@@ -1420,9 +1492,9 @@ pub(crate) fn write_notebook(
                 }
             }
         }
-        check(&current)?;
+        check()?;
         output.flush()?;
-        Ok(())
+        Ok(access)
     })();
     if let Err(error) = &result {
         collect_history_error(error);
