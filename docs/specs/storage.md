@@ -344,6 +344,8 @@ The actual previous complete generation survives failed publication; retirement 
 ## Safe Writes And Recovery
 
 `apply_text_change(expected,candidate,operation_id)` returns saved, conflict, or indeterminate domain outcomes, mapped by service DTOs.
+For an indeterminate error from `Store::apply`, retain the failing phase and original typed cause, including any unsettled History owner.
+Report only the phase and error categories in diagnostics. Inspect the operation before retrying.
 Expected state includes verified digest and stat/file identity, not mtime alone; compare current bytes before changing existing files.
 Serialize omni writers for one home; acquire a fresh admitted owner/generation context for each operation.
 Create new files exclusively with no-clobber; import copies and never deletes its source.
