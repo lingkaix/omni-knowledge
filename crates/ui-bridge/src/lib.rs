@@ -909,10 +909,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(handwritten.join("raw/hello.md"), "bridge raw hello\n").unwrap();
-        let opened = open(&handwritten).unwrap();
-        let refused = answer(&opened, r#"{"op":"read","path":"raw/hello.md"}"#).unwrap();
-        assert!(refused.contains("not_found"), "{refused}");
-        assert!(!refused.contains("bridge raw hello"), "{refused}");
+        assert!(matches!(open(&handwritten), Err(Error::Invalid)));
 
         let dir = tempfile_dir();
         omni_knowledge::KnowledgeBase::init(&dir, "Bridge").unwrap();
