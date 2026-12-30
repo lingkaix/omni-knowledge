@@ -534,6 +534,15 @@ impl Mcp {
     fn tool(&mut self, name: &str, arguments: Value) -> Value {
         self.request("tools/call", json!({"name":name,"arguments":arguments}))
     }
+    /// Require identical native notebook JSON in both successful direct result representations.
+    fn notebook(&mut self, name: &str, arguments: Value) -> Value {
+        let reply = self.tool(name, arguments);
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        let text: Value =
+            serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(reply["result"]["structuredContent"], text);
+        text
+    }
     /// Require typed canonical structured content and its exact text mirror, including errors.
     fn canonical(&mut self, name: &str, arguments: Value) -> Value {
         let reply = self.tool(name, arguments);
@@ -1024,6 +1033,8 @@ fn canonical_mcp_catalog_selection_and_readonly_are_real() {
         .chain([
             "knowledge_retrieval",
             "knowledge_notebook-list",
+            "knowledge_notebook-read",
+            "knowledge_rules",
             "knowledge_proposal-draft",
             "catalog_skill-list",
             "catalog_skill-content-read",
@@ -1039,28 +1050,73 @@ fn canonical_mcp_catalog_selection_and_readonly_are_real() {
     assert!(!actual.contains("exposure_set"));
     assert!(!actual.contains("library_open"));
     assert!(!actual.contains("confirm_merge"));
-    assert!(!actual.contains("knowledge_notebook-read"));
-    let proposed = session.tool("knowledge_notebook-read", json!({}));
-    assert_eq!(proposed["error"]["code"], -32602);
 
     let instructions = session.instructions.as_deref().unwrap();
     assert!(instructions.len() <= 1536);
     assert!(instructions.contains("ENG-CAPTURE-1204"));
     assert!(instructions.contains("applies_to"));
     assert!(instructions.contains("catalog_skill-content-read"));
-    for name in [
-        "knowledge_retrieval",
-        "knowledge_notebook-list",
-        "knowledge_proposal-draft",
+    let tool = |name: &str| {
+        catalog["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == name)
+            .unwrap()
+    };
+    let draft = tool("knowledge_proposal-draft")["description"]
+        .as_str()
+        .unwrap();
+    assert!(draft.contains("omni propose"), "{draft}");
+    assert!(
+        draft.contains("unavailable") || draft.contains("cannot"),
+        "{draft}"
+    );
+    for (name, fields) in [
+        ("knowledge_retrieval", &["query"][..]),
+        ("knowledge_notebook-list", &["library_id"]),
+        ("knowledge_notebook-read", &["library_id", "page_id"]),
+        (
+            "knowledge_rules",
+            &["library_id", "paths", "role", "type", "phase"],
+        ),
     ] {
-        let unavailable = session.canonical(name, json!({}));
+        let schema = &tool(name)["inputSchema"];
+        for field in fields {
+            assert!(
+                schema["properties"].get(*field).is_some(),
+                "{name}: {field}"
+            );
+            assert!(
+                schema["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(field)),
+                "{name}: {field}"
+            );
+        }
+    }
+    for (name, args) in [
+        (
+            "knowledge_retrieval",
+            query(&fixture.id, &["facealpha"], &["literal"], &[], false),
+        ),
+        ("knowledge_notebook-list", json!({"library_id":fixture.id})),
+        (
+            "knowledge_notebook-read",
+            json!({"library_id":fixture.id,"page_id":"face-alpha"}),
+        ),
+        ("knowledge_rules", scoped_rules(&fixture.id)),
+        ("knowledge_proposal-draft", json!({})),
+    ] {
+        let unavailable = session.canonical(name, args);
         assert_eq!(unavailable["error"]["code"], "unsupported", "{name}");
     }
     // Independently pinned digests for the reviewed bundled KM Skill (not derived from include_bytes!).
     const EXPECTED_KM_SKILL_DIGEST: &str =
-        "sha256:7b1d4c2deb4b039436c90087d3b1a19df6091f268701731576f430b8ce629a94";
+        "sha256:9934d9ad31b36ce906683703e9bf8a85026887d78bb8ebd63464b55b2fb4fc67";
     const EXPECTED_KM_SKILL_SHA256: &str =
-        "d9a73846f41d44c07973ad852eae56aa941f5837381d3d389b5757dc04f03f57";
+        "74bfeff635c1dffcf0c0952839a2379fdd62d61976526730c5bffeff093ec385";
     let skill_list = session.tool("catalog_skill-list", json!({}));
     assert_eq!(skill_list["result"]["isError"], false, "{skill_list}");
     let skills = skill_list["result"]["structuredContent"]["skills"]
@@ -1219,6 +1275,154 @@ allowed_freshness: [evergreen, time-bound, stale, expired, unknown, current]\n",
         json!({"library_id":fixture.id,"mode":"read_write"}),
     );
     assert!(owner.get("error").is_some());
+    session.finish();
+}
+
+/// Request a pointer to guidance for a new descendant, without a content budget.
+fn scoped_rules(library: &str) -> Value {
+    json!({"library_id":library,"paths":["src/a/new.rs"],"role":"builder","type":"repair","phase":"derive","budget_bytes":0})
+}
+
+/// Direct stdio follows an accepted 0.3 pointer across publication but not a revoked path.
+/// The Linux curator fixture performs the actual CLI bind and human publication outside MCP.
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_stdio_reads_the_cited_revision_under_current_access() {
+    const CASE: &str = "direct_stdio_reads_the_cited_revision_under_current_access";
+    let Some(root) = std::env::var_os("OMNI_RULES_HOME") else {
+        let directory = tempfile::tempdir().unwrap();
+        home::initialize(directory.path(), &[]);
+        let result = Command::new("python3")
+            .args([
+                "-B",
+                "tests/product_acceptance/governed_rules.py",
+                "--direct",
+                env!("CARGO_BIN_EXE_omni"),
+            ])
+            .arg(directory.path())
+            .arg(std::env::current_exe().unwrap())
+            .arg(CASE)
+            .status()
+            .unwrap();
+        assert!(result.success(), "direct rules journey: {result}");
+        return;
+    };
+    let root = PathBuf::from(root);
+    let initial = std::env::var("OMNI_RULES_INITIAL").unwrap();
+    let current = std::env::var("OMNI_RULES_CURRENT").unwrap();
+    let id = home::LIBRARY;
+    let page = "rules/calibration";
+    let mut command = Command::new(env!("CARGO_BIN_EXE_omni"));
+    command.arg("--root").arg(&root).args(["serve", "--stdio"]);
+    let mut session = Mcp::connect(command, false);
+    let pin = json!({"library_id":id,"page_id":page,"revision":initial});
+    let view = session.notebook("knowledge_rules", scoped_rules(id));
+    assert_eq!(view["notebook_revision"], current);
+    if std::env::var("OMNI_RULES_DENIED").unwrap() == "1" {
+        assert_eq!(view["items"], json!([]));
+        assert_eq!(view["complete"], true);
+        let denied = session.canonical("knowledge_notebook-read", pin);
+        assert_eq!(denied["error"]["code"], "not_exposed");
+        assert!(!denied.to_string().contains("reference weight"));
+        session.finish();
+        return;
+    }
+    let original = include_str!("fixtures/okf-shared/pages/rules/calibration.md")
+        .replace("\"task:calibrate\"", "\"task:calibrate\", \"path:src/a\"");
+    let installed = fs::read_to_string(root.join("pages/rules/calibration.md")).unwrap();
+    assert_eq!(installed.contains("each revised batch"), current != initial);
+    let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(installed.as_bytes()));
+    assert_eq!(
+        view,
+        json!({"library_id":id,"notebook_revision":current,"complete":false,
+        "items":[{"page_id":page,"kind":"rule","matched":["path:src/a"],"content_digest":digest}]})
+    );
+    let cli = Command::new(env!("CARGO_BIN_EXE_omni"))
+        .arg("--root")
+        .arg(&root)
+        .args([
+            "--json",
+            "rules",
+            "view",
+            "--path",
+            "src/a/new.rs",
+            "--role",
+            "builder",
+            "--type",
+            "repair",
+            "--phase",
+            "derive",
+            "--budget-bytes",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cli.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    assert_eq!(serde_json::from_slice::<Value>(&cli.stdout).unwrap(), view);
+    let listing = session.notebook("knowledge_notebook-list", json!({"library_id":id}));
+    assert_eq!(listing["notebook_revision"], current);
+    assert!(
+        listing["pages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["page_id"] == page)
+    );
+    assert!(!listing.to_string().contains("restricted"));
+    let read = session.notebook(
+        "knowledge_notebook-read",
+        json!({"library_id":id,"page_id":page}),
+    );
+    assert_eq!(read["notebook_revision"], current);
+    assert_eq!(read["content"], installed);
+    let pinned = session.notebook("knowledge_notebook-read", pin);
+    assert_eq!(pinned["notebook_revision"], initial);
+    assert_eq!(pinned["page_id"], page);
+    assert_eq!(pinned["content"], original);
+    assert_eq!(
+        pinned["content_digest"],
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(original.as_bytes()))
+    );
+    let retrieval = query(id, &["before each"], &["literal"], &[], false);
+    for flag in ["include_sources", "include_inactive"] {
+        let mut forbidden = retrieval.clone();
+        forbidden["query"][flag] = json!(true);
+        let refusal = session.canonical("knowledge_retrieval", forbidden);
+        assert_eq!(refusal["type"], "error", "{flag}");
+        assert!(!refusal.to_string().contains("syntheticrawonly"));
+    }
+    let search = session.canonical("knowledge_retrieval", retrieval);
+    assert_eq!(
+        paths(&search["search"], id),
+        expected(&["pages/rules/calibration.md"])
+    );
+    assert!(!search.to_string().contains("syntheticrawonly"));
+    let foreign = session.canonical(
+        "knowledge_rules",
+        scoped_rules("018fd2fb-90e5-7000-8000-000000000002"),
+    );
+    assert_eq!(foreign["error"]["code"], "not_exposed");
+    let draft = session.canonical(
+        "knowledge_proposal-draft",
+        json!({"library_id":id,"approve":true}),
+    );
+    assert_eq!(draft["error"]["code"], "unsupported");
+    assert!(
+        draft["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("omni propose")
+    );
+    let over = session.canonical(
+        "knowledge_notebook-read",
+        json!({"library_id":id,"page_id":"large"}),
+    );
+    assert_eq!(over["error"]["code"], "budget_exhausted");
+    assert_eq!(session.notebook("knowledge_rules", scoped_rules(id)), view);
     session.finish();
 }
 

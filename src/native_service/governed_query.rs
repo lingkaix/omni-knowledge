@@ -19,7 +19,7 @@ use knowledge_retrieval::{
 use knowledge_storage::{AcceptedSnapshot, Scope, okf};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{ErrorKind, Read, Write},
+    io::{Read, Write},
     sync::Arc,
     time::Instant,
 };
@@ -75,6 +75,7 @@ fn run_before_raw_open_hook(path: &wire::RelativePath) {
 /// Actual current access, results and execution credit held through their last delivery.
 pub(crate) struct PublishedDelivery {
     pub(crate) result: wire::SearchResult,
+    revision: Oid,
     library: wire::Id,
     raw: Vec<RawWitness>,
     permit: Permit,
@@ -133,6 +134,22 @@ impl PublishedDelivery {
             }
         }
         Ok(&self.result)
+    }
+
+    /// Recheck access on every attempt. Until a write succeeds, also require the ranked head.
+    /// A later publication can coexist with delivery of the already stated revision.
+    pub(crate) fn check_write(&self, started: bool) -> Result<()> {
+        self.checked()?;
+        if !started
+            && !self
+                .history
+                .check_accepted_head(&self.job.scope(), &self.revision)
+                .inspect_err(collect_history_error)?
+        {
+            return Err(refused_error(wire::ErrorCode::Changed))
+                .context("The published notebook changed meanwhile. Ask again.");
+        }
+        Ok(())
     }
 
     /// Record complete delivery only after the caller's final output succeeds.
@@ -427,7 +444,7 @@ pub(crate) fn execute(
         &permit,
         request,
         library,
-        Some(projection.revision),
+        Some(wire::Id::new(projection.revision.as_str())?),
         projection.candidates,
         projection.source_partial,
         &job,
@@ -438,6 +455,7 @@ pub(crate) fn execute(
     };
     Ok(PublishedDelivery {
         result,
+        revision: projection.revision,
         library: library.clone(),
         raw: projection.raw,
         permit,
@@ -464,7 +482,7 @@ fn collect_history_error(error: &anyhow::Error) {
 
 /// Selected revision and candidates, plus dependencies held until the result is delivered.
 struct Projection {
-    revision: wire::Id,
+    revision: Oid,
     candidates: Vec<Candidate>,
     raw: Vec<RawWitness>,
     reference_paths: BTreeSet<String>,
@@ -650,7 +668,7 @@ fn refresh_pages(
         .collect();
     for (index, (path, row)) in view.pages.iter_mut().enumerate() {
         let facts = &mut row.facts;
-        if facts.is_rule && facts.eligible(now, false) {
+        if (facts.is_rule || facts.kind == "Lesson") && facts.eligible(now, false) {
             for subject in std::mem::take(&mut facts.applies_to) {
                 view.applies_to.entry(subject).or_default().insert(index);
             }
@@ -713,7 +731,7 @@ fn project(
     let snapshot = history
         .accepted_snapshot(&scope)?
         .ok_or_else(|| refused_error(wire::ErrorCode::Offline))?;
-    let revision = wire::Id::new(snapshot.revision().as_str())?;
+    let revision = snapshot.revision().clone();
     let now = time::OffsetDateTime::now_utc();
     let view = refresh_pages(
         &snapshot,
@@ -1047,6 +1065,48 @@ struct NotebookOutput {
     reference_paths: BTreeSet<String>,
 }
 
+/// Receive encoded bytes and check the owner before each attempt and flush.
+/// The check takes true only after a positive write to the actual destination.
+pub(crate) type Deliver<'a> = dyn FnMut(&[u8], &dyn Fn(bool) -> Result<()>) -> Result<()> + 'a;
+
+impl NotebookOutput {
+    /// Keep the job, selection, page dependencies and current head live through delivery.
+    fn deliver(
+        &self,
+        job: &PublishedJob,
+        history: &LocalHistory,
+        current: &AcceptedSnapshot<'_, LocalHistoryPolicy>,
+        permit: &Permit,
+        library: &wire::Id,
+        deliver: &mut Deliver<'_>,
+    ) -> Result<()> {
+        let scope = job.scope();
+        deliver(&self.bytes, &|_| {
+            job.check()?;
+            permit.check().map_err(refused_error)?;
+            current.check()?;
+            history.check_published_path(okf::SCHEMA_PATH, &scope)?;
+            for path in &self.paths {
+                history.check_published_path(path, &scope)?;
+                permit
+                    .check_path(
+                        library,
+                        &wire::RelativePath::new(path.as_str())
+                            .map_err(|_| refused_error(wire::ErrorCode::InvalidRequest))?,
+                    )
+                    .map_err(refused_error)?;
+            }
+            for path in &self.reference_paths {
+                history.check_published_path(path, &scope)?;
+            }
+            if !history.check_accepted_head(&scope, current.revision())? {
+                return Err(refused_error(wire::ErrorCode::Changed));
+            }
+            Ok(())
+        })
+    }
+}
+
 /// Encode the current eligible notebook listing in path order.
 fn notebook_listing(
     view: PublishedProjection,
@@ -1276,7 +1336,7 @@ pub(crate) fn write_notebook(
     library: &wire::Id,
     command: NotebookCommand<'_>,
     json: bool,
-    output: &mut impl Write,
+    deliver: &mut Deliver<'_>,
 ) -> Result<()> {
     let mut job = PublishedJob::submit(
         library,
@@ -1298,7 +1358,6 @@ pub(crate) fn write_notebook(
         let current = history
             .accepted_snapshot(&scope)?
             .ok_or_else(|| refused_error(wire::ErrorCode::NotFound))?;
-        let current_revision = current.revision().clone();
         let now = time::OffsetDateTime::now_utc();
         let mut spend = InputSpend::default();
         let inspect_inactive = match &command {
@@ -1385,44 +1444,7 @@ pub(crate) fn write_notebook(
                 }
             }
         };
-        let check = |snapshot: &AcceptedSnapshot<'_, LocalHistoryPolicy>| {
-            job.check()?;
-            permit.check().map_err(refused_error)?;
-            snapshot.check()?;
-            history.check_published_path(okf::SCHEMA_PATH, &scope)?;
-            for path in &response.paths {
-                history.check_published_path(path, &scope)?;
-                permit
-                    .check_path(
-                        library,
-                        &wire::RelativePath::new(path.as_str())
-                            .map_err(|_| refused_error(wire::ErrorCode::InvalidRequest))?,
-                    )
-                    .map_err(refused_error)?;
-            }
-            for path in &response.reference_paths {
-                history.check_published_path(path, &scope)?;
-            }
-            if !history.check_accepted_head(&scope, &current_revision)? {
-                return Err(refused_error(wire::ErrorCode::Changed));
-            }
-            Ok(())
-        };
-        // A short write can change the admitted namespace before the next attempt.
-        for mut chunk in response.bytes.chunks(64 * 1024) {
-            while !chunk.is_empty() {
-                check(&current)?;
-                match output.write(chunk) {
-                    Ok(0) => return Err(std::io::Error::from(ErrorKind::WriteZero).into()),
-                    Ok(written) => chunk = &chunk[written..],
-                    Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                    Err(error) => return Err(error.into()),
-                }
-            }
-        }
-        check(&current)?;
-        output.flush()?;
-        Ok(())
+        response.deliver(&job, &history, &current, permit, library, deliver)
     })();
     if let Err(error) = &result {
         collect_history_error(error);
@@ -2293,7 +2315,7 @@ fn metadata_matches(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::process::Command;
 
@@ -2313,7 +2335,7 @@ mod tests {
     }
 
     /// Publish one active governed page through the real History and Storage apply path.
-    fn seed_published_library(
+    pub(crate) fn seed_published_library(
         root: &std::path::Path,
         history_root: &std::path::Path,
     ) -> KnowledgeBase {

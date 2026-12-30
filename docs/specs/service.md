@@ -463,14 +463,22 @@ The direct initialize result includes up to 1.5 KiB of instructions for governed
 | --- | --- |
 | `knowledge_retrieval` | Governed retrieval from eligible accepted pages |
 | `knowledge_notebook-list` | List pages from the published notebook |
-| `knowledge_proposal-draft` | Submit a candidate through the proposal owner |
+| `knowledge_notebook-read` | Read one eligible page at the current or a proven accepted revision |
+| `knowledge_rules` | Select applicable guidance from one accepted notebook revision |
+| `knowledge_proposal-draft` | Always `unsupported` here. Use the authorized `omni propose` CLI instead. |
 | `catalog_skill-list` | List installed Skills admitted by the selected library |
 | `catalog_skill-content-read` | Read exact Skill file bytes by catalog identity, tree digest, and path |
 | `knowledge_source-register` | Present an exact raw summary registration intention to the local owner |
 
-The first three operations return `unsupported` when their governed owners are absent.
-The proposed `knowledge_notebook-read` has no catalog entry or dispatch route.
+Each governed read requires one selected library and its native owner. An absent owner returns `unsupported`. A foreign library does not grant access.
+`knowledge_retrieval` takes the frozen `query` argument with one `library_ids` entry and no source or inactive opt-in. It returns the canonical search response without live-file fallback.
 The frozen `query` tool remains available for its ordinary source search behavior.
+`knowledge_notebook-list` takes `library_id` and returns `NotebookPages`. `knowledge_notebook-read` adds `page_id` and optional `revision` and returns `NotebookPageRead`. Both use active visibility and the same publication and current-access checks as the notebook CLI.
+`knowledge_rules` takes `library_id`, a nonempty `paths` array, `role`, `type`, `phase` and optional integer `budget_bytes`. It uses the same scoped selection and result as `omni rules view`.
+A direct read returns the same JSON in text and structured content. If the full encoded response exceeds the control frame, return `budget_exhausted` before any result bytes and keep the session available. Recheck authority through delivery. After partial delivery, stop on failure instead of appending a second response.
+A write interrupted before transferring bytes does not start delivery. Report a pre-output refusal as a typed error, including `changed` if the ranked publication moved before the first byte. Ask the caller to query again. A transport failure ends the session even before the first byte.
+An indeterminate read does not imply a capture. Only `knowledge_source-register` can advise checking for a saved capture.
+The fixed draft tool name grants no mutation or approval. Capture cannot submit a page proposal.
 
 Skill discovery returns each `skillId`, `digest`, and `digestFormat` in `skills`.
 The catalog bundles `km`.

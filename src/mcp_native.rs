@@ -21,7 +21,7 @@ pub use crate::native_service::{
 };
 
 pub use crate::native_service::governed_query::NotebookCommand;
-pub use crate::native_service::governed_query::rules::GovernedOperation;
+pub use crate::native_service::governed_query::rules::{GovernedOperation, RuleScope};
 
 use crate::{
     KnowledgeBase, admitted,
@@ -97,7 +97,8 @@ impl std::fmt::Display for FaceRefusal {
     }
 }
 impl std::error::Error for FaceRefusal {}
-fn refusal(code: wire::ErrorCode) -> anyhow::Error {
+/// Retain a native refusal code until the caller projects its own error envelope.
+pub(crate) fn refusal(code: wire::ErrorCode) -> anyhow::Error {
     FaceRefusal(code, None).into()
 }
 pub(crate) fn holding(need: Reservation) -> Result<Holding> {
@@ -145,7 +146,14 @@ impl NativeQueryHost {
         output: &mut impl Write,
     ) -> Result<()> {
         Self::with_notebook_scope(kb, |kb, permit, library| {
-            governed_query::write_notebook(kb, permit, library, command, json, output)
+            governed_query::write_notebook(
+                kb,
+                permit,
+                library,
+                command,
+                json,
+                &mut |bytes, check| write_admitted(output, bytes, check),
+            )
         })
     }
 
@@ -171,6 +179,17 @@ impl NativeQueryHost {
         if !crate::publication::LocalHistory::governs(&kb)? {
             return Err(refusal(wire::ErrorCode::NotFound));
         }
+        let host = Self::open(vec![kb], true)?;
+        host.with_selected_notebook(0, run)
+    }
+
+    /// Run a Browse operation on a selected governed library without reopening its root.
+    fn with_selected_notebook<T>(
+        &self,
+        index: usize,
+        run: impl FnOnce(&KnowledgeBase, &wire::authority::Permit, &wire::Id) -> Result<T>,
+    ) -> Result<T> {
+        let kb = &self.libraries[index];
         let text_root = match kb
             .config
             .text_root
@@ -179,11 +198,10 @@ impl NativeQueryHost {
             knowledge_core::manifest::TextRoot::Pages => "pages",
             knowledge_core::manifest::TextRoot::Wiki => "wiki",
         };
-        let host = Self::open(vec![kb], true)?;
         let _serial = FOREGROUND
             .lock()
             .map_err(|_| refusal(wire::ErrorCode::Internal))?;
-        let service = &host.services[0];
+        let service = &self.services[index];
         let library = service.library_id();
         let browse = wire::Command::Browse {
             library_id: library.clone(),
@@ -193,9 +211,9 @@ impl NativeQueryHost {
             limit: wire::UnsignedInteger::new(1000)?,
         };
         let permit = service
-            .native_scope(&host.session, &browse, None)
+            .native_scope(&self.session, &browse, None)
             .map_err(refusal)?;
-        run(&host.libraries[0], &permit, library)
+        run(kb, &permit, library)
     }
 
     /// Select the actual local homes and their already published native corpora under agent policy.
@@ -240,6 +258,97 @@ impl NativeQueryHost {
             .map(|s| s.library_id().clone())
             .collect()
     }
+    /// Preserve the absent-owner refusal even when the client is probing tool availability.
+    pub(crate) fn has_notebook(&self) -> bool {
+        self.governed.contains(&true)
+    }
+
+    /// Resolve a direct read only within this session, never to an ordinary file corpus.
+    fn governed_index(&self, library: &wire::Id) -> Result<usize> {
+        let index = self
+            .services
+            .iter()
+            .position(|service| service.library_id() == library)
+            .ok_or_else(|| refusal(wire::ErrorCode::NotExposed))?;
+        if !self.governed[index] {
+            return Err(refusal(wire::ErrorCode::Unsupported));
+        }
+        Ok(index)
+    }
+
+    /// Deliver active notebook JSON under the selected Browse permit and snapshot.
+    pub(crate) fn notebook(
+        &self,
+        library: &wire::Id,
+        command: NotebookCommand<'_>,
+        deliver: &mut governed_query::Deliver<'_>,
+    ) -> Result<()> {
+        self.with_selected_notebook(self.governed_index(library)?, |kb, permit, library| {
+            governed_query::write_notebook(kb, permit, library, command, true, deliver)
+        })
+    }
+
+    /// Restrict canonical Query to a single accepted notebook and active page evidence.
+    pub(crate) fn retrieval(
+        &self,
+        request: &wire::Request,
+        deliver: &mut governed_query::Deliver<'_>,
+    ) -> Result<()> {
+        let wire::Command::Query { query } = &request.command else {
+            return Err(refusal(wire::ErrorCode::InvalidRequest));
+        };
+        let [library] = query.library_ids.as_slice() else {
+            return Err(refusal(wire::ErrorCode::InvalidRequest));
+        };
+        self.governed_index(library)?;
+        if query.include_sources || query.include_inactive || query.image_query.is_some() {
+            return Err(refusal(wire::ErrorCode::InvalidRequest));
+        }
+        self.with_query(request, |reply| match &reply.content {
+            ReplyContent::Search {
+                controller,
+                encoded,
+            } => deliver(encoded, &|started| controller.check_write(started)),
+            ReplyContent::Error { code, .. } => Err(refusal(*code)),
+        })
+    }
+
+    /// Run a published operation under the selected library's Query scope and foreground lock.
+    pub(crate) fn governed_operation(
+        &self,
+        library: &wire::Id,
+        operation: GovernedOperation<'_>,
+        deliver: &mut governed_query::Deliver<'_>,
+    ) -> Result<()> {
+        let index = self.governed_index(library)?;
+        let _foreground = FOREGROUND
+            .lock()
+            .map_err(|_| refusal(wire::ErrorCode::Internal))?;
+        let request = foreground_query(
+            std::slice::from_ref(library),
+            "",
+            "files",
+            &[],
+            1,
+            false,
+            false,
+        )?;
+        let wire::Command::Query { query } = &request.command else {
+            unreachable!("foreground request is a query");
+        };
+        let permit = self.services[index]
+            .native_scope(&self.session, &request.command, None)
+            .map_err(refusal)?;
+        governed_query::rules::execute(
+            &self.libraries[index],
+            permit,
+            query,
+            library,
+            operation,
+            deliver,
+        )
+    }
+
     /// Resolve a local stdio operation against the actual selected library and a read-only permit.
     /// An omitted ID means the primary owner-selected root, never a discovered path.
     pub(crate) fn stdio_scope(
@@ -1025,6 +1134,12 @@ fn run_refresh(
 trait SearchDelivery {
     /// Return the response only while its live scope and retained evidence remain current.
     fn search_result(&self) -> Result<&wire::SearchResult>;
+
+    /// Check output authority. Ordinary file queries have no publication boundary.
+    fn check_write(&self, _started: bool) -> Result<()> {
+        self.search_result().map(|_| ())
+    }
+
     /// Borrow a checked prefix notice. Governed publications do not use local text limits.
     fn index_notice(&self) -> Result<&str> {
         Ok("")
@@ -1061,6 +1176,11 @@ impl SearchDelivery for NativeQueryController {
 impl SearchDelivery for governed_query::PublishedDelivery {
     fn search_result(&self) -> Result<&wire::SearchResult> {
         self.checked()
+    }
+
+    /// Delegate the first-byte decision to the owner of the ranked revision.
+    fn check_write(&self, started: bool) -> Result<()> {
+        self.check_write(started)
     }
 }
 
@@ -1179,10 +1299,8 @@ impl<'a> NativeQueryReply<'a> {
                 if error.is::<crate::admitted::UnsettledProcessing>() {
                     return Err(error);
                 }
-                let mut checked = Checked {
-                    output,
-                    controller: *controller,
-                };
+                let check = |started| controller.check_write(started);
+                let mut checked = Checked::new(output, &check);
                 serde_json::to_writer(
                     &mut checked,
                     &serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":format!("{error:#}")}],"isError":true}}),
@@ -1205,10 +1323,8 @@ impl<'a> NativeQueryReply<'a> {
         }
         let delivered: Result<()> = (|| {
             native.check().context("preview source after extraction")?;
-            let mut checked = Checked {
-                output,
-                controller: *controller,
-            };
+            let check = |started| controller.check_write(started);
+            let mut checked = Checked::new(output, &check);
             checked.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":")?;
             serde_json::to_writer(&mut checked, id)?;
             checked.write_all(b",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"")?;
@@ -1249,12 +1365,7 @@ impl<'a> NativeQueryReply<'a> {
                 controller,
                 encoded,
             } => {
-                let mut checked = Checked {
-                    output,
-                    controller: *controller,
-                };
-                checked.write_all(encoded)?;
-                checked.flush()?;
+                write_admitted(output, encoded, &|started| controller.check_write(started))?;
             }
             ReplyContent::Error {
                 cause,
@@ -1275,12 +1386,12 @@ impl<'a> NativeQueryReply<'a> {
         id: &serde_json::Value,
         legacy: bool,
     ) -> Result<()> {
-        match &mut self.content {
+        let response = match &mut self.content {
             ReplyContent::Search {
                 controller,
                 encoded,
             } => {
-                write_checked(output, *controller, |checked| {
+                let delivery = write_checked(output, *controller, |checked| {
                     checked.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":")?;
                     serde_json::to_writer(&mut *checked, id)?;
                     checked.write_all(b",\"result\":{\"content\":[{\"type\":\"text\",\"text\":")?;
@@ -1310,22 +1421,27 @@ impl<'a> NativeQueryReply<'a> {
                     }
                     checked.write_all(b",\"isError\":false}}\n")?;
                     Ok(())
-                })?;
+                });
+                match delivery {
+                    Ok(()) => return Ok(()),
+                    Err(error) if error.is::<DeliveryFailed>() => return Err(error),
+                    Err(error) => {
+                        query_error_response(self.request_id.clone(), code(&error), None, &error)
+                    }
+                }
             }
             ReplyContent::Error {
                 cause,
                 code,
                 method,
-            } => {
-                let response = query_error_response(self.request_id.clone(), *code, *method, cause);
-                serde_json::to_writer(
-                    &mut *output,
-                    &serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":serde_json::to_string(&response)?}],"structuredContent":response,"isError":true}}),
-                )?;
-                output.write_all(b"\n")?;
-                output.flush()?;
-            }
-        }
+            } => query_error_response(self.request_id.clone(), *code, *method, cause),
+        };
+        serde_json::to_writer(
+            &mut *output,
+            &serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":serde_json::to_string(&response)?}],"structuredContent":response,"isError":true}}),
+        )?;
+        output.write_all(b"\n")?;
+        output.flush()?;
         Ok(())
     }
     /// Write complete labelled SearchResult data for an explicitly canonical CLI request.
@@ -1492,21 +1608,29 @@ pub fn run_governed(
         if matches!(operation, GovernedOperation::Refresh) {
             return Ok(());
         }
+        if matches!(operation, GovernedOperation::View(_)) {
+            return Err(refusal(wire::ErrorCode::Unsupported));
+        }
         bail!("no accepted governed publication");
     }
     let host = NativeQueryHost::open(vec![kb.clone()], true)?;
-    let _foreground = FOREGROUND
-        .lock()
-        .map_err(|_| refusal(wire::ErrorCode::Internal))?;
-    let request = legacy_request(&host, "", "files", &[], 1, false, false)?;
-    let wire::Command::Query { query } = &request.command else {
-        unreachable!("legacy request is a query");
-    };
-    let service = &host.services[0];
-    let permit = service
-        .native_scope(&host.session, &request.command, None)
-        .map_err(refusal)?;
-    governed_query::rules::execute(kb, permit, query, service.library_id(), operation, output)
+    host.governed_operation(
+        host.services[0].library_id(),
+        operation,
+        &mut |bytes, check| write_admitted(output, bytes, check),
+    )
+}
+
+/// Check authorization before each actual write, including short or interrupted retries, and flush.
+/// Stop on revocation, zero progress or any other output failure.
+pub(crate) fn write_admitted(
+    output: &mut impl Write,
+    bytes: &[u8],
+    check: &dyn Fn(bool) -> Result<()>,
+) -> Result<()> {
+    let mut checked = Checked::new(output, check);
+    let result = checked.write_all(bytes).and_then(|()| checked.flush());
+    checked.finish(result.map_err(Into::into))
 }
 
 /// Projects a fixed data-budget reason into either local Query response.
@@ -1537,10 +1661,10 @@ pub fn error_response(
         result: wire::Result::Error {
             error: wire::ServiceError {
                 code,
-                message: if code == wire::ErrorCode::Busy {
-                    "Native query is waiting for resources"
-                } else {
-                    "Native query refused"
+                message: match code {
+                    wire::ErrorCode::Busy => "Native query is waiting for resources",
+                    wire::ErrorCode::Changed => "The query input changed meanwhile. Ask again.",
+                    _ => "Native query refused",
                 }
                 .into(),
                 retryable: code == wire::ErrorCode::Busy,
@@ -1560,25 +1684,69 @@ fn write_checked<W: Write>(
     controller: &dyn SearchDelivery,
     encode: impl FnOnce(&mut io::BufWriter<Checked<'_, W>>) -> Result<()>,
 ) -> Result<()> {
-    let mut staged = io::BufWriter::with_capacity(16 * 1024, Checked { output, controller });
+    let check = |started| controller.check_write(started);
+    let mut staged = io::BufWriter::with_capacity(16 * 1024, Checked::new(output, &check));
     let result = encode(&mut staged).and_then(|()| staged.flush().map_err(Into::into));
     // Drop any undelivered bytes after an error without an implicit second delivery attempt.
-    let _ = staged.into_parts();
-    result
+    let (checked, _) = staged.into_parts();
+    checked.finish(result)
 }
 
-/// Checks current source ownership and versions before each output chunk.
+/// A transport error or an incomplete frame cannot be followed by a refusal frame.
+#[derive(Debug)]
+pub(crate) struct DeliveryFailed;
+impl std::fmt::Display for DeliveryFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("native output delivery failed")
+    }
+}
+
+/// Check the current owner at the real destination, not at a serializer's staging buffer.
 struct Checked<'a, W> {
     output: &'a mut W,
-    controller: &'a dyn SearchDelivery,
+    check: &'a dyn Fn(bool) -> Result<()>,
+    started: bool,
+    refusal: Option<anyhow::Error>,
+}
+impl<'a, W> Checked<'a, W> {
+    /// Start with no bytes delivered. The owner checks each actual attempt and flush.
+    fn new(output: &'a mut W, check: &'a dyn Fn(bool) -> Result<()>) -> Self {
+        Self {
+            output,
+            check,
+            started: false,
+            refusal: None,
+        }
+    }
+
+    /// Retain a typed pre-output refusal across IO and serializer error conversions.
+    fn admit(&mut self) -> io::Result<()> {
+        (self.check)(self.started).map_err(|error| {
+            if self.started {
+                return io::Error::other(error);
+            }
+            self.refusal = Some(error);
+            io::Error::other("native output refused before delivery")
+        })
+    }
+
+    /// Only an actual owner refusal before any progress can replace the intended frame.
+    fn finish(self, result: Result<()>) -> Result<()> {
+        match self.refusal {
+            Some(error) => Err(error),
+            None => result.context(DeliveryFailed),
+        }
+    }
 }
 impl<W: Write> Write for Checked<'_, W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.controller.search_result().map_err(io::Error::other)?;
-        self.output.write(&bytes[..bytes.len().min(16 * 1024)])
+        self.admit()?;
+        let written = self.output.write(&bytes[..bytes.len().min(16 * 1024)])?;
+        self.started |= written > 0;
+        Ok(written)
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.controller.search_result().map_err(io::Error::other)?;
+        self.admit()?;
         self.output.flush()
     }
 }

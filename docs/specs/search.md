@@ -106,6 +106,8 @@ When optional source inclusion exhausts the governed 1,000-object, 8 MiB input, 
 Canonical CLI and MCP mark that group `enumeration: partial` with `stopped_reason: "budget_exhausted"` (even when zero hits match), reserving `"bounded_search"` for requested or planned limits and keeping `limit_reached` and `result_extent` distinct from scan completeness.
 Non-canonical CLI `search --include-sources --json` preserves the legacy JSON result array on stdout and writes an explicit incomplete notice to stderr.
 Missing or damaged accepted snapshots, access loss, revocation, drift, cancellation, and non-budget search failures still stop delivery without falling back to a wider live tree.
+Immediately before the first output byte, the governed search owner checks that the accepted head is the revision it ranked. If it moved, return `changed` and ask the caller to query again. Do not replay the caller or emit a notice for an undelivered result.
+After a positive write, a later publication does not invalidate the stated revision. Continue to check access and evidence through delivery. This rule does not change historical notebook reads.
 
 Every query pins an immutable complete generation tuple and current admitted library/source mappings.
 Process-local caches recheck library ownership, configuration/exposure, selected generation, and manifest identity under a fresh reader lease.
@@ -192,6 +194,22 @@ A missing accepted publication or a corpus read failure returns an error.
 `broken_links` counts distinct eligible source-page and missing local page-target pairs, including missing supersession targets.
 Excluded targets do not contribute to the count.
 The governed corpus refresh derives subject, reverse supersession, and links from published bytes each time, including when running `omni index`.
+
+## Scoped Guidance
+
+`omni --root LIBRARY rules view --path src/a/new.rs --role builder --type repair --phase derive --json` and direct `knowledge_rules` use one accepted notebook revision and the same subject index as exact Rule push.
+Require at least one normalized relative target, a nonblank role and work type, and an explicit `derive` or `apply` phase. Repeat `--path` for multiple targets, including both ends of a move.
+A target need not exist. It selects labels only and grants no access to the cited repository.
+
+Take the case-sensitive union of `global`, `role:builder`, `type:repair` and `path:` labels for the requested values and targets. A path matches itself or a descendant starting at a component boundary. `path:src/a` does not match `src/ab`.
+Use only eligible, reviewed Rules and Lessons admitted by the publication's schema. OKF 0.2 uses `applies_to` and OKF 0.3 uses `x-openkit-applies-to`.
+A Lesson with the exact tag `exemplar` is an example. In `derive`, exclude that entire row before producing the inventory, pointers or budget, even for a global match. In `apply`, include matching examples.
+
+Every successful result names `library_id` and `notebook_revision` and lists all admitted matches once in `items`, in published path order. Failure to enumerate or deliver the result is an error, not an empty success.
+Each entry gives its logical `page_id`, `kind` (`rule`, `lesson` or `exemplar`), sorted unique `matched` labels and `content_digest` of the full published bytes.
+`--budget-bytes` defaults to 4096 and counts only raw UTF-8 page bodies. Include whole `content` values in order until the next body does not fit. Keep pointers for that entry and all subsequent entries. `complete` is true exactly when no bodies were omitted.
+Read missing content with `omni read PAGE --revision OID --json` or `knowledge_notebook-read` in the same library and verify its digest. The pin does not establish currency after publication advances. Ask again for current guidance.
+A page can cite a repository, path and commit as authored text. The view neither reads a checkout nor certifies that the cited commit is current.
 
 ## Disk-Backed Vectors And Generations
 

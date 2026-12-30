@@ -173,8 +173,12 @@ enum Operation {
         #[arg(long)]
         recursive: bool,
     },
-    /// Assemble published Rules that match the task's subjects.
+    /// Assemble exact Rules or view scoped published guidance.
+    #[command(subcommand_negates_reqs = true, args_conflicts_with_subcommands = true)]
     Rules {
+        /// Select scoped guidance instead of exact Rule subjects.
+        #[command(subcommand)]
+        action: Option<RuleAction>,
         /// Exact subject identifiers. Repeat the flag or pass multiple values for a union.
         #[arg(long, required = true, num_args = 1..)]
         applies_to: Vec<String>,
@@ -298,6 +302,13 @@ impl QueryMode {
     }
 }
 
+/// Additional read forms under the existing rules command.
+#[derive(Subcommand)]
+enum RuleAction {
+    /// Show applicable Rules and Lessons at one accepted notebook revision.
+    View(omni_knowledge::mcp_native::RuleScope),
+}
+
 /// Runs one operation and writes machine-readable errors without hiding failure exits.
 fn main() -> ExitCode {
     let arguments = Arguments::parse_from(rg_arguments());
@@ -313,7 +324,12 @@ fn main() -> ExitCode {
                 let mut report = serde_json::json!({"error":format!("{error:#}")});
                 if matches!(
                     arguments.command,
-                    Operation::List { pages: true } | Operation::Read { .. }
+                    Operation::List { pages: true }
+                        | Operation::Read { .. }
+                        | Operation::Rules {
+                            action: Some(_),
+                            ..
+                        }
                 ) {
                     report["code"] =
                         serde_json::json!(omni_knowledge::mcp_native::notebook_error_code(&error));
@@ -456,13 +472,19 @@ fn run(arguments: &Arguments) -> Result<()> {
             print(&reports, arguments.json)
         }
         Operation::Rules {
+            action,
             applies_to,
             budget_bytes,
         } => omni_knowledge::mcp_native::run_governed(
             &kb,
-            omni_knowledge::mcp_native::GovernedOperation::Rules {
-                subjects: applies_to,
-                budget_bytes: *budget_bytes,
+            match action {
+                Some(RuleAction::View(scope)) => {
+                    omni_knowledge::mcp_native::GovernedOperation::View(scope)
+                }
+                None => omni_knowledge::mcp_native::GovernedOperation::Rules {
+                    subjects: applies_to,
+                    budget_bytes: *budget_bytes,
+                },
             },
             &mut std::io::stdout().lock(),
         ),

@@ -156,7 +156,11 @@ pub enum StdioTool {
     KnowledgeRetrieval,
     /// List published notebook pages through the notebook owner.
     NotebookList,
-    /// Submit a candidate through the proposal owner.
+    /// Read an active page at the current or a proven accepted revision.
+    NotebookRead,
+    /// Select guidance for a task from one accepted notebook revision.
+    Rules,
+    /// Retain the fixed draft name without granting proposal authority.
     ProposalDraft,
     /// List installed skills admitted by the selected workspace schema.
     SkillList,
@@ -173,6 +177,8 @@ impl StdioTool {
             Self::Wire(op) => op,
             Self::KnowledgeRetrieval => "knowledge_retrieval",
             Self::NotebookList => "knowledge_notebook-list",
+            Self::NotebookRead => "knowledge_notebook-read",
+            Self::Rules => "knowledge_rules",
             Self::ProposalDraft => "knowledge_proposal-draft",
             Self::SkillList => "catalog_skill-list",
             Self::SkillContentRead => "catalog_skill-content-read",
@@ -184,6 +190,42 @@ impl StdioTool {
     pub fn input_schema(self) -> serde_json::Value {
         use serde_json::json;
         let fields: &[&str] = match self {
+            Self::KnowledgeRetrieval => {
+                return json!({
+                    "type":"object", "additionalProperties":false, "required":["query"],
+                    "properties":{"query":{
+                        "type":"object", "additionalProperties":false,
+                        "required":["library_ids","keywords","methods","required_tags","case_sensitive","limit","budget","image_query"],
+                        "properties":{
+                            "library_ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":1},
+                            "keywords":{"type":"array","items":{"type":"string"}},
+                            "methods":{"type":"array","items":{"enum":["bm25","literal","regex","files","tags","semantic"]}},
+                            "required_tags":{"type":"array","items":{"type":"string"}},
+                            "case_sensitive":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"maximum":10000},
+                            "include_sources":{"const":false},"include_inactive":{"const":false},"image_query":{"type":"null"},
+                            "budget":{"type":"object","additionalProperties":false,
+                                "required":["max_files","max_bytes","max_millis","max_memory_bytes"],
+                                "properties":{"max_files":{"type":"integer"},"max_bytes":{"type":"string"},
+                                    "max_millis":{"type":"integer"},"max_memory_bytes":{"type":"string"}}}
+                        }
+                    }}
+                });
+            }
+            Self::NotebookList => &["library_id"],
+            Self::NotebookRead => {
+                return json!({
+                    "type":"object","required":["library_id","page_id"],"additionalProperties":false,
+                    "properties":{"library_id":{"type":"string"},"page_id":{"type":"string"},"revision":{"type":"string"}}
+                });
+            }
+            Self::Rules => {
+                return json!({
+                    "type":"object","required":["library_id","paths","role","type","phase"],"additionalProperties":false,
+                    "properties":{"library_id":{"type":"string"},"paths":{"type":"array","minItems":1,"items":{"type":"string"}},
+                        "role":{"type":"string","minLength":1},"type":{"type":"string","minLength":1},
+                        "phase":{"enum":["derive","apply"]},"budget_bytes":{"type":"integer","minimum":0,"default":4096}}
+                });
+            }
             Self::SkillList => &[],
             Self::SkillContentRead => &["skillId", "digest", "path"],
             Self::SourceRegister => &["libraryId", "title", "content"],
@@ -204,7 +246,15 @@ impl StdioTool {
             Self::Wire(_) => "Frozen native service command fields excluding op",
             Self::KnowledgeRetrieval => "Search the eligible pages of the accepted notebook",
             Self::NotebookList => "List pages of the accepted notebook through its native owner",
-            Self::ProposalDraft => "Draft a candidate through the native proposal owner",
+            Self::NotebookRead => {
+                "Read an active page by logical ID and optional accepted revision"
+            }
+            Self::Rules => {
+                "Read applicable Rules and Lessons; derive excludes exemplars, apply includes them"
+            }
+            Self::ProposalDraft => {
+                "Drafting is unavailable on direct stdio. With authorization use omni propose."
+            }
             Self::SkillList => "List locally installed Skills allowed by the selected library",
             Self::SkillContentRead => "Read exact local Skill content by its tree digest",
             Self::SourceRegister => "Ask the local owner to register a captured summary under raw/",
@@ -213,11 +263,12 @@ impl StdioTool {
 }
 
 /// Returns the direct stdio catalog in discovery order.
-/// The proposed pinned notebook read has no published entry or routing alias.
 pub fn stdio_tools() -> impl Iterator<Item = StdioTool> {
     [
         StdioTool::KnowledgeRetrieval,
         StdioTool::NotebookList,
+        StdioTool::NotebookRead,
+        StdioTool::Rules,
         StdioTool::ProposalDraft,
         StdioTool::SkillList,
         StdioTool::SkillContentRead,

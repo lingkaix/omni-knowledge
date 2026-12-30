@@ -11,6 +11,7 @@ They also reject the retired `PollFd` wait in `src/mcp_capture.rs` so capture an
 
 `python3 scripts/gate.py self-test` admits command success, deliberate failure, timeout, and test-accounting refusals with stable stand-ins.
 It does not prove product behavior.
+All modes reject the retired direct stdio dispatch that refused notebook reads together with proposal drafting.
 `python3 scripts/gate.py headless` runs workspace formatting, all headless tests including doctests, Clippy with warnings denied, a workspace release build, and release CLI smoke.
 `python3 scripts/gate.py tests` runs only the test inventory and accounted headless suite for diagnosis.
 All Cargo commands use the lockfile; tests and release builds use `--workspace --no-default-features` so later workspace members join without a crate registry.

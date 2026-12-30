@@ -350,6 +350,14 @@ def check_capture_terminal():
         raise GateError("capture must use the shared bounded terminal wait")
 
 
+def check_direct_reads():
+    """Reject the retired direct stdio arm that refused reads together with drafting."""
+    source = Path(__file__).resolve().parents[1] / "src/mcp.rs"
+    stub = r"StdioTool::KnowledgeRetrieval\s*\|\s*StdioTool::NotebookList\s*\|\s*StdioTool::ProposalDraft\s*=>\s*\{?\s*Err\(ErrorCode::Unsupported"
+    if re.search(stub, source.read_text(encoding="utf-8")):
+        raise GateError("retired direct stdio notebook refusal")
+
+
 def main():
     """Dispatch one documented gate mode and return nonzero on any failed observation."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -362,6 +370,7 @@ def main():
     check_capture_terminal()
     if arguments.timeout_seconds <= 0:
         parser.error("timeout must be positive")
+    check_direct_reads()
     evidence = arguments.evidence_dir.resolve()
     evidence.mkdir(parents=True, exist_ok=True)
     timeout = arguments.timeout_seconds

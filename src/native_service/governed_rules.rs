@@ -2,7 +2,6 @@
 
 use super::*;
 use serde::Serialize;
-use std::io::Write;
 use time::OffsetDateTime;
 
 /// Local read operations over the published governed corpus.
@@ -14,10 +13,50 @@ pub enum GovernedOperation<'a> {
         /// Maximum encoded bytes for the returned rules array.
         budget_bytes: usize,
     },
+    /// Return scoped guidance and pointers at the current accepted revision.
+    View(&'a RuleScope),
     /// Return the four groups of maintenance counters.
     Health,
     /// Rebuild the disposable published projection during an explicit index refresh.
     Refresh,
+}
+
+/// Exact applicability inputs shared by direct stdio and the scoped CLI.
+#[derive(clap::Args, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleScope {
+    /// Target relative to the cited repository. Repeat for moves or multiple targets.
+    #[arg(long = "path", required = true, value_parser = |s: &str| wire::RelativePath::new(s))]
+    paths: Vec<wire::RelativePath>,
+    /// Exact role name, without the role: prefix.
+    #[arg(long)]
+    role: String,
+    /// Exact work type, without the type: prefix.
+    #[arg(long = "type")]
+    #[serde(rename = "type")]
+    work_type: String,
+    /// Exclude exemplars during independent derivation.
+    #[arg(long, value_enum)]
+    phase: Phase,
+    /// Maximum raw UTF-8 bytes of whole page bodies to include.
+    #[arg(long, default_value_t = default_budget())]
+    #[serde(default = "default_budget")]
+    budget_bytes: usize,
+}
+
+/// Default inline body allowance in both scoped callers.
+fn default_budget() -> usize {
+    4096
+}
+
+/// A phase is mandatory so an unknown request cannot reveal examples by default.
+#[derive(Clone, clap::ValueEnum, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Phase {
+    /// Derive without exemplars.
+    Derive,
+    /// Apply guidance with exemplars.
+    Apply,
 }
 
 /// One whole published rule and its stable library-relative page ID.
@@ -53,10 +92,10 @@ pub(crate) fn execute(
     request: &wire::SearchRequest,
     library: &wire::Id,
     operation: GovernedOperation<'_>,
-    output: &mut impl Write,
+    deliver: &mut Deliver<'_>,
 ) -> Result<()> {
     let mut job = PublishedJob::start(request, library)?;
-    run(kb, &permit, library, operation, &job, output).inspect_err(collect_history_error)?;
+    run(kb, &permit, library, operation, &job, deliver).inspect_err(collect_history_error)?;
     job.completed = true;
     Ok(())
 }
@@ -68,7 +107,7 @@ fn run(
     library: &wire::Id,
     operation: GovernedOperation<'_>,
     job: &PublishedJob,
-    output: &mut impl Write,
+    deliver: &mut Deliver<'_>,
 ) -> Result<()> {
     let scope = job.scope();
     let refresh = matches!(operation, GovernedOperation::Refresh);
@@ -101,12 +140,13 @@ fn run(
         now,
         RefreshSelection::default(),
     )?;
-    let payload = match operation {
+    let mut bytes = match operation {
         GovernedOperation::Refresh => return Ok(()),
         GovernedOperation::Rules {
             subjects,
             budget_bytes,
         } => serde_json::to_vec(&pack(&view, subjects, budget_bytes)?)?,
+        GovernedOperation::View(input) => scoped(&view, library, &snapshot, input)?,
         GovernedOperation::Health => {
             let mut report = health(&view, history, permit, library, &scope, now)?;
             let mut after = None;
@@ -146,25 +186,114 @@ fn run(
             serde_json::to_vec(&report)?
         }
     };
-    history.check_published_path(okf::SCHEMA_PATH, &scope)?;
-    for path in &view.reference_paths {
-        history.check_published_path(path, &scope)?;
+    bytes.push(b'\n');
+    NotebookOutput {
+        bytes,
+        paths: view.pages.into_iter().map(|(path, _)| path).collect(),
+        reference_paths: view.reference_paths,
     }
-    for (path, _) in &view.pages {
-        history.check_published_path(path, &scope)?;
+    .deliver(job, history, &snapshot, permit, library, deliver)
+}
+
+/// Union the subject index in published path order, filtering rows before recording matches.
+fn select<'a>(
+    view: &'a PublishedProjection,
+    subjects: impl Iterator<Item = &'a str>,
+    include: impl Fn(&PageRow) -> bool,
+) -> BTreeMap<usize, BTreeSet<&'a str>> {
+    let mut matches = BTreeMap::<_, BTreeSet<_>>::new();
+    for subject in subjects {
+        if let Some(indices) = view.applies_to.get(subject) {
+            for &index in indices {
+                if include(&view.pages[index].1) {
+                    matches.entry(index).or_default().insert(subject);
+                }
+            }
+        }
     }
-    for chunk in payload
-        .chunks(16 * 1024)
-        .chain(std::iter::once(b"\n".as_slice()))
-    {
-        permit.check().map_err(refused_error)?;
-        snapshot.check()?;
-        output.write_all(chunk)?;
+    matches
+}
+
+/// A revision-bound pointer survives even when its whole published body does not fit.
+#[derive(Serialize)]
+struct Guidance<'a> {
+    page_id: &'a str,
+    kind: &'static str,
+    matched: BTreeSet<&'a str>,
+    content_digest: &'a wire::Digest,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content: Option<&'a str>,
+}
+
+/// Identify an authored example without introducing a new stored page type.
+fn exemplar(row: &PageRow) -> bool {
+    row.facts.kind == "Lesson" && row.facts.tags.iter().any(|tag| tag == "exemplar")
+}
+
+/// Encode the complete authorized inventory and the fitting prefix of raw bodies.
+/// Reject an empty scope or a page without a recoverable logical ID.
+fn scoped(
+    view: &PublishedProjection,
+    library: &wire::Id,
+    snapshot: &AcceptedSnapshot<'_, LocalHistoryPolicy>,
+    input: &RuleScope,
+) -> Result<Vec<u8>> {
+    if input.paths.is_empty() || input.role.trim().is_empty() || input.work_type.trim().is_empty() {
+        return Err(refused_error(wire::ErrorCode::InvalidRequest));
     }
-    snapshot.check()?;
-    permit.check().map_err(refused_error)?;
-    output.flush()?;
-    Ok(())
+    let role = format!("role:{}", input.role);
+    let work_type = format!("type:{}", input.work_type);
+    let paths: BTreeSet<_> = input.paths.iter().map(wire::RelativePath::as_str).collect();
+    let subjects = view
+        .applies_to
+        .keys()
+        .map(String::as_str)
+        .filter(|&subject| {
+            subject == "global"
+                || subject == role
+                || subject == work_type
+                || subject.strip_prefix("path:").is_some_and(|path| {
+                    let prefix = format!("{path}/");
+                    paths.contains(path)
+                        || paths
+                            .range(prefix.as_str()..)
+                            .next()
+                            .is_some_and(|target| target.starts_with(&prefix))
+                })
+        });
+    let matches = select(view, subjects, |row| {
+        matches!(input.phase, Phase::Apply) || !exemplar(row)
+    });
+    let root = format!("{}/", snapshot.text_root());
+    let mut remaining = Some(input.budget_bytes);
+    let mut items = Vec::new();
+    for (index, matched) in matches {
+        let (path, row) = &view.pages[index];
+        let page_id = path
+            .strip_prefix(&root)
+            .and_then(|id| id.strip_suffix(".md"))
+            .ok_or_else(|| refused_error(wire::ErrorCode::Internal))?;
+        let kind = if row.facts.is_rule {
+            "rule"
+        } else if exemplar(row) {
+            "exemplar"
+        } else {
+            "lesson"
+        };
+        remaining = remaining.and_then(|bytes| bytes.checked_sub(row.content.len()));
+        items.push(Guidance {
+            page_id,
+            kind,
+            matched,
+            content_digest: &row.digest,
+            content: remaining.map(|_| row.content.as_str()),
+        });
+    }
+    serde_json::to_vec(&serde_json::json!({
+        "library_id": library, "notebook_revision": snapshot.revision().as_str(),
+        "items": items, "complete": remaining.is_some()
+    }))
+    .map_err(Into::into)
 }
 
 /// Select the canonical page-ID prefix that fits in the compact UTF-8 JSON array.
@@ -174,18 +303,16 @@ fn pack<'a>(
     subjects: &[String],
     budget_bytes: usize,
 ) -> Result<Rules<'a>> {
-    let ids: BTreeSet<_> = subjects
-        .iter()
-        .filter_map(|subject| view.applies_to.get(subject))
-        .flatten()
-        .collect();
+    let ids = select(view, subjects.iter().map(String::as_str), |row| {
+        row.facts.is_rule
+    });
     let mut result = Rules {
         rules: Vec::new(),
         complete: true,
         omitted_rule_ids: Vec::new(),
     };
     let mut remaining = budget_bytes.saturating_sub(2);
-    for &index in ids {
+    for index in ids.into_keys() {
         let (id, row) = &view.pages[index];
         if result.complete {
             let rule = Rule {

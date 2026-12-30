@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise rule push and health against an actual, disposable publication."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -49,12 +50,23 @@ def exercise(journey, ruling, text_root="pages"):
           supersedes=["u4-probe/retired", "u4-probe/missing", "absent"])
     write("second-rule.md", "Additional review rule. 東京", applies_to=[SUBJECT, "second-subject"],
           enforced_by=["check:review"], source_refs=[f"{scope}/eng-reviewer-1204"])
+    # Match the exemplar three ways. Its body must not consume the derive budget.
+    write("a-example.md", "Example only. repo · src/a/example.rs · " + "a" * 40,
+          type="Lesson", tags=["exemplar"], applies_to=["global", "role:builder", "path:src/a", SUBJECT])
+    write("b-global.md", "Always check. repo · GUIDE.md · " + "b" * 40,
+          applies_to=["global"], enforced_by=["check:guide"])
+    write("c-lesson.md", "Repair lesson. 東京 · repo · src/a/main.rs · " + "c" * 40,
+          type="Lesson", applies_to=["type:repair", "path:src/a", "role:builder", SUBJECT])
+    write("d-move.md", "At the destination.", type="Lesson", applies_to=["path:dst/new.rs"])
+    write("e-prefix.md", "Not a component ancestor.", type="Lesson", applies_to=["path:src/ab"])
+    write("f-case.md", "Not an exact match.", type="Lesson", applies_to=["role:Builder", "type:Repair"])
+    write("g-pending.md", "Not reviewed.", type="Lesson", applies_to=["global"], review_state="unreviewed")
     write("u4-probe/retired.md", "Retired rule.", openkit_status="superseded", status="deprecated")
     write("draft.md", "Draft rule.", openkit_status="draft", status="draft")
-    write("restricted.md", "Restricted rule.", sensitivity="restricted")
-    write("expired.md", "Expired rule.", stale_after=pin)
+    write("restricted.md", "Restricted rule.", sensitivity="restricted", applies_to=[SUBJECT, "global"])
+    write("expired.md", "Expired rule.", stale_after=pin, applies_to=[SUBJECT, "global"])
     write("event.md", "Event-expired rule.", valid_until_event="fixture:closed")
-    write("held.md", "Conflicted rule.")
+    write("held.md", "Conflicted rule.", applies_to=[SUBJECT, "global"])
     write("unrelated.md", "Rule for a different task.", applies_to=["unrelated"])
     write("conflict.md", "An unresolved observation.", type="Observation",
           conflict_status="unresolved", subject_refs=[f"{scope}/held"])
@@ -63,7 +75,7 @@ def exercise(journey, ruling, text_root="pages"):
     assert journey.ordinary("rules", "--applies-to", SUBJECT).returncode != 0
     schema = (
         "schema_version: openkit-scope-knowledge-schema-v1\n"
-        "allowed_types: [Rule, Observation]\n"
+        "allowed_types: [Rule, Observation, Lesson]\n"
         "allowed_statuses: [draft, active, archived, superseded, invalid, deleted]\n"
         "allowed_review_states: [unreviewed, user-authored, delegated, accepted, rejected, deferred, needs-review]\n"
         "allowed_sensitivities: [public, normal, internal, confidential]\n"
@@ -78,6 +90,7 @@ def exercise(journey, ruling, text_root="pages"):
         return journey.call("rules", "--applies-to", SUBJECT, "second-subject",
                             "--applies-to", SUBJECT, *extra)
 
+    rules_view_selects_reviewed_scope_at_one_revision(journey, revision)
     complete = rules()
     assert complete["complete"] and complete["omitted_rule_ids"] == []
     assert [rule["id"] for rule in complete["rules"]] == [rule, second]
@@ -123,6 +136,49 @@ def exercise(journey, ruling, text_root="pages"):
     assert [rule["id"] for rule in rules()["rules"]] == [rule, f"{text_root}/event.md", second]
     health = journey.call("health")
     assert health["pending_proposals"] == 0 and health["max_pending_proposal_age_seconds"] is None
+
+
+def rules_view_selects_reviewed_scope_at_one_revision(journey, revision):
+    """Check scoped selection, whole-page budgets and exact pins against the accepted fixture."""
+    request = ("rules", "view", "--path", "src/a/unwritten/file.rs", "--path", "dst/new.rs",
+               "--role", "builder", "--type", "repair", "--phase")
+
+    def item(page, kind, *labels):
+        """Read the independently authored page, not bytes from the response under test."""
+        content = (journey.home / journey.text_root / f"{page}.md").read_bytes()
+        return {"page_id": page, "kind": kind, "matched": list(labels),
+                "content_digest": hashlib.sha256(content).hexdigest(), "content": content.decode()}
+
+    example = item("a-example", "exemplar", "global", "path:src/a", "role:builder")
+    rule = item("b-global", "rule", "global")
+    lesson = item("c-lesson", "lesson", "path:src/a", "role:builder", "type:repair")
+    destination = item("d-move", "lesson", "path:dst/new.rs")
+    derive = [rule, lesson, destination]
+    view = {"library_id": journey.repo.name, "notebook_revision": revision,
+            "items": derive, "complete": True}
+    assert journey.call(*request, "apply") == {**view, "items": [example, *derive]}
+    assert journey.call(*request, "derive") == view
+    sibling = item("e-prefix", "lesson", "path:src/ab")
+    assert journey.call("rules", "view", "--path", "src/ab/new.rs", "--role", "reader",
+                        "--type", "rewrite", "--phase", "derive") == {**view, "items": [rule, sibling]}
+    assert journey.ordinary(*request, "unknown").returncode != 0
+    assert journey.ordinary(*request, "apply", "--applies-to", SUBJECT).returncode != 0
+    prefix = sum(len(entry["content"].encode()) for entry in derive[:2])
+    pointers = [{k: v for k, v in entry.items() if k != "content"} for entry in derive]
+    for budget, kept in [(0, 0), (prefix - 1, 1), (prefix, 2)]:
+        assert journey.call(*request, "derive", "--budget-bytes", str(budget)) == {
+            **view, "items": derive[:kept] + pointers[kept:], "complete": False,
+        }
+    # A replacement in the working tree cannot change either the answer or its cited bytes.
+    loose = journey.home / journey.text_root / "c-lesson.md"
+    loose.write_text("Not published.")
+    try:
+        assert journey.call(*request, "derive") == view
+        pinned = journey.call("read", lesson["page_id"], "--revision", revision)
+        assert pinned["content"] == lesson["content"]
+        assert hashlib.sha256(pinned["content"].encode()).hexdigest() == lesson["content_digest"]
+    finally:
+        loose.write_bytes(lesson["content"].encode())
 
 
 class Journey:
@@ -230,7 +286,42 @@ class Journey:
                             "--operation-id", operation)["commit_id"]
 
 
-if __name__ == "__main__":
+def direct_publications(binary, root, harness, case):
+    """Run the stdio consumer across two confirmed 0.3 publications and a child takeover."""
+    from okf_shared_publication import RULE, propose, publish_schema, shared_notebook
+
+    journey = shared_notebook(Path(binary), Path(root))
+    target = journey.home / RULE
+    first = target.read_text().replace('"task:calibrate"', '"task:calibrate", "path:src/a"')
+    target.write_text(first)
+    # Both the JSON text and structured form must fit. A quoted page fits on its own.
+    large = (journey.home / "pages/basis.md").read_text().replace("Reference weight", "Large page")
+    (journey.home / "pages/large.md").write_text(large + ('"' * 300_000))
+    (journey.home / "raw/loose.md").write_text("before each syntheticrawonly")
+    initial = publish_schema(journey)
+
+    def check(revision, *, denied=False):
+        """Start a fresh client with only the selected temporary paths and proven revisions."""
+        env = {**journey.env, "OMNI_RULES_HOME": str(journey.home), "OMNI_RULES_INITIAL": initial,
+               "OMNI_RULES_CURRENT": revision, "OMNI_RULES_DENIED": str(int(denied))}
+        subprocess.run([harness, "--exact", case, "--nocapture"], env=env, stdout=sys.stderr,
+                       timeout=180, check=True)
+        if not denied:
+            assert journey.call("health")["pending_proposals"] == 0
+
+    check(initial)
+    change = propose(journey, initial, "new-guidance", first.replace("each batch", "each revised batch"))
+    assert change.returncode == 0, change.stderr
+    current = journey.publish(journey.call("proposal-diff", "new-guidance"), "publish-new-guidance")
+    assert current != initial
+    check(current)
+    journey.call("init", str(target.parent))
+    check(current, denied=True)
+
+
+if __name__ == "__main__" and sys.argv[1] == "--direct":
+    direct_publications(*sys.argv[2:])
+elif __name__ == "__main__":
     for text_root in ("pages", "wiki"):
         with tempfile.TemporaryDirectory(prefix="governed-rules-", dir=Path.cwd()) as directory:
             journey = Journey(Path(sys.argv[1]), Path(directory), text_root)
