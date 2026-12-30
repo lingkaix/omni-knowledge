@@ -296,7 +296,8 @@ def direct_publications(binary, root, harness, case):
     target.write_text(first)
     # Both the JSON text and structured form must fit. A quoted page fits on its own.
     large = (journey.home / "pages/basis.md").read_text().replace("Reference weight", "Large page")
-    (journey.home / "pages/large.md").write_text(large + ('"' * 300_000))
+    # Exercise the frame limit without exhausting the separate line-scan budget.
+    (journey.home / "pages/large.md").write_text(large + ('"' * 1_000 + "\n") * 300)
     (journey.home / "raw/loose.md").write_text("before each syntheticrawonly")
     initial = publish_schema(journey)
 
