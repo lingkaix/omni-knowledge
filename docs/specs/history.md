@@ -82,7 +82,14 @@ The service can prepare merge/rebase candidates internally but cannot expose an 
 An agent-proposed integration always needs human confirmation bound to proposal ID, expected base, candidate commit, complete diff digest, and affected paths.
 For an OKF 0.3 library, the proposal owner validates drafts against the library's `convention_version: "0.3"` profile and stamps non-human `generated.by`, current UTC `generated.at`, and `x-openkit-review-state: "accepted"` on meaningful edits before preparing the proposal diff so confirmation binds the exact bytes to be accepted.
 Non-human proposals refuse `human:` actor claims and refuse adding or changing any `human:` `verified` entry; trusted native human saves (`CuratorSave`) stamp `human:curator` and `user-authored` on meaningful edits and may update `human:` `verified` entries.
-For direct saves, apply the [Storage attribution rules](storage.md#local-okf-validation) and compare the final bytes with the accepted base to decide whether to publish.
+For a direct human save, bind the approval to the selected library, page, path, accepted revision the person saw and exact submitted text.
+If the accepted head advanced, require Storage publication proof for both revisions and trace the head back to the seen revision through first parents only.
+Report a conflict if any step after the seen revision changed the page, `omni-knowledge.json` or `schema/scope-schema.yaml`, even if a later step restored the entry.
+An addition or removal counts as a change. An entry absent throughout the interval does not.
+Refuse if continuity cannot be proved. A sibling edit alone does not invalidate the approval.
+Keep current authorization, page eligibility and expected home checks. Never replace the approved revision or retry against another head.
+Use the proven current head as the base for attribution, validation and the new confirmed integration. This rule does not renew an outdated proposal.
+Apply the [Storage attribution rules](storage.md#local-okf-validation) and compare the final bytes with that base to decide whether to publish.
 When the final bytes equal the base, keep its revision and digest without creating a commit.
 A layout or comment change publishes with the original marks when meaning is unchanged.
 An exact same-path restore preserves the accepted revision's original marks.

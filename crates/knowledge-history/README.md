@@ -46,6 +46,9 @@ A bounded native namespace-glob union implements the exclusive ASCII cursor with
 Its caller applies current access to the affected paths before counting or delivering a proposal.
 `proposal_diff(proposal_id, &Claim) -> Result<ProposalDiff, Error>` returns the actual proposal, current expected accepted base, complete patch/digest/affected paths, and refuses observed tuple drift.
 `commits(start: Option<&Oid>, limit, &Claim) -> Result<CommitPage, Error>` pages actual accepted first-parent history and requalifies a supplied continuation against accepted ancestry.
+`accepted_paths_unchanged(seen, head, paths, &Claim)` checks the selected head and every first-parent step back to `seen` under one bounded call.
+It compares literal paths against each commit's first-parent changes, so a later restoration cannot hide a change.
+The direct save owner selects the page and governance paths and requires Storage publication proof for both revisions.
 `version(&Oid, &Claim) -> Result<CommitInfo, Error>` and `version_text(&Oid, path, &Claim) -> Result<String, Error>` require actual accepted/proposal ancestry; an unrelated branch or orphan hash is not public read authority.
 M1 keeps the older trusted `read_text` method for its unpublished installable candidate.
 Storage uses `read_optional_text` to distinguish selected immutable text from absence and `read_page_paths` to enumerate the authored Markdown in a pinned accepted revision.

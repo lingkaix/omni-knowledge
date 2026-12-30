@@ -322,7 +322,7 @@ def self_test(evidence):
 
 
 def check_storage_owners():
-    """Refuse retired tracking paths, the attribution API that loses save corrections, and in-place completion receipts."""
+    """Refuse retired tracking, attribution, in-place receipt and direct-save conflict paths."""
     root = Path(__file__).resolve().parents[1]
     storage = root / "crates/knowledge-storage/src"
     if (storage / "inventory.rs").exists():
@@ -331,6 +331,11 @@ def check_storage_owners():
     for directory in (root / "crates", root / "src"):
         for path in directory.rglob("*.rs"):
             text = path.read_text(encoding="utf-8")
+            if path == root / "src/publication/curator.rs" and re.search(
+                r"\bif\s+base\s*!=\s*&self\.expected\s*\{\s*return\s+Ok\(\s*CuratorSaveOutcome::Conflict\b",
+                text,
+            ):
+                raise GateError("retired whole-head direct save conflict")
             if re.search(r"\battribute_page\b", text):
                 raise GateError(f"retired attribution path: {path.relative_to(root)}")
             if retired.search(text):

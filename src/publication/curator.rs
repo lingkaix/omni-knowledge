@@ -182,7 +182,9 @@ impl CuratorSave {
         Ok(())
     }
 
-    /// Validate the full accepted base and complete candidate, including frontmatter, then write only through confirmed Storage publication.
+    /// Consume the approved text under the selected library permit and live History claim.
+    /// Use the current publication for integration only if the approved page and rules stayed unchanged.
+    /// Return the saved revision or a conflict. Missing proof or authority stops the save.
     fn save(
         self,
         local: &LocalHistory,
@@ -195,6 +197,19 @@ impl CuratorSave {
             .ok_or(CuratorSaveError::Unavailable)?;
         let base = snapshot.revision();
         let path = self.path.as_str();
+        if base != &self.expected {
+            let seen = local
+                .accepted_snapshot_at(scope, &self.expected)?
+                .ok_or(CuratorSaveError::Unavailable)?;
+            if !local.history.accepted_paths_unchanged(
+                seen.revision(),
+                base,
+                &[path, MARKER, okf::SCHEMA_PATH],
+                scope.claim,
+            )? {
+                return conflict(local, scope);
+            }
+        }
         let base_body = governed_query::editable_body(
             &snapshot,
             local.convention(),
@@ -252,7 +267,15 @@ impl CuratorSave {
         let proposal_id = format!("ui-{id}");
         let operation = format!("ui-save-{id}");
         let digest = hex::encode(Sha256::digest(body.as_bytes()));
+        let check_access = || -> Result<()> {
+            snapshot.check()?;
+            permit
+                .check_path(library, &self.path)
+                .map_err(|_| CuratorSaveError::NotAPage)?;
+            Ok(())
+        };
         let outcome: Result<CuratorSaveOutcome> = (|| {
+            check_access()?;
             let proposal = local.publish_text_draft(
                 TextDraft {
                     operation: &format!("ui-draft-{id}"),
@@ -291,10 +314,7 @@ impl CuratorSave {
                 candidate: diff.proposal.candidate,
                 diff_digest: diff.comparison.diff_digest,
             };
-            snapshot.check()?;
-            permit
-                .check_path(library, &self.path)
-                .map_err(|_| CuratorSaveError::NotAPage)?;
+            check_access()?;
             let result = local.apply_confirmed(&operation, &confirmation, scope)?;
             match result.phase {
                 Phase::SavedLocal if result.current_matches => {

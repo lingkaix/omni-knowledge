@@ -384,6 +384,66 @@ impl History {
         Ok(CommitPage { entries, next })
     }
 
+    /// Check literal selected paths on the accepted first-parent interval `(seen, head]`.
+    /// Return false for a different tip, a missing first-parent link to `seen`, or any change,
+    /// even one later reversed. The caller proves publication and current access separately.
+    /// Invalid paths, incomplete Git reads and exhaustion of the single claim budget are errors.
+    pub fn accepted_paths_unchanged(
+        &self,
+        seen: &Oid,
+        head: &Oid,
+        paths: &[&str],
+        claim: &Claim,
+    ) -> Result<bool, Error> {
+        let call = Call::new(claim)?;
+        call.account_files(paths.len() as u64)?;
+        for path in paths {
+            self.validate_path(path)?;
+        }
+        self.validate()?;
+        let scratch = self.scratch(&call)?;
+        let dir = scratch.path();
+        if self.reference(ACCEPTED, dir, &call)?.as_ref() != Some(head) {
+            return Ok(false);
+        }
+        let mut current = head.clone();
+        while &current != seen {
+            call.account_files(1)?;
+            let commit = self.commit_info(&current, dir, &call)?;
+            if commit
+                .affected_paths
+                .iter()
+                .any(|path| paths.contains(&path.as_str()))
+            {
+                return Ok(false);
+            }
+            let Some(parent) = commit.parents.into_iter().next() else {
+                return Ok(false);
+            };
+            current = parent;
+        }
+        Ok(true)
+    }
+
+    /// Run a bounded Git read with the given arguments and input in this call's scratch directory.
+    /// Reject diagnostics even on success: a damaged object can otherwise look like a clean miss.
+    fn strict_query(
+        &self,
+        args: &[&str],
+        input: &[u8],
+        dir: &Path,
+        call: &Call,
+    ) -> Result<Vec<u8>, Error> {
+        self.validate()?;
+        let mut command = git_command(&self.repo, dir, self.runtime.git_program(call)?);
+        command.args(args);
+        let output = self.runtime.execute(command, input, call)?;
+        if !output.status.success() || !output.stderr.is_empty() {
+            return Err(Error::Git);
+        }
+        Ok(output.stdout)
+    }
+
     /// Test a changed page against the accepted first-parent history at the same literal path.
     /// The publisher has already compared the current page with `candidate`. A missing object in
     /// an intact local store proves absence. A present object needs a regular-file witness.
@@ -403,6 +463,7 @@ impl History {
         if self.reference(ACCEPTED, dir, &call)?.as_ref() != Some(base) {
             return Err(Error::ContextMismatch);
         }
+        let query = |args: &[&str], input: &[u8]| self.strict_query(args, input, dir, &call);
         let blob = oid_output(query(&["hash-object", "--stdin"], candidate)?)?;
         let id = blob.as_str();
         let info = query(&["cat-file", "--batch-check"], format!("{id}\n").as_bytes())?;
@@ -582,7 +643,8 @@ impl History {
         Err(Error::ContextMismatch)
     }
 
-    /// Decode bounded native commit bytes without inventing author, committer, operation, or signature facts.
+    /// Read `oid` and its first-parent delta in this call's scratch directory.
+    /// Reject unreadable metadata, uncertain changes or work beyond the caller's budget.
     pub(crate) fn commit_info(
         &self,
         oid: &Oid,
@@ -655,15 +717,16 @@ impl History {
             }
             *field = Some(value.to_owned());
         }
-        let listing = self.git(
+        // Compare a merge with its first parent only, never with the proposal parent.
+        let listing = self.strict_query(
             &[
                 "diff-tree",
-                "--root",
                 "--no-commit-id",
                 "-r",
                 "--name-only",
                 "-z",
                 "--no-renames",
+                parents.first().map_or("--root", Oid::as_str),
                 oid.as_str(),
                 "--",
                 &self.binding.text_root,
@@ -675,7 +738,6 @@ impl History {
             ],
             b"",
             scratch,
-            None,
             call,
         )?;
         let mut affected_paths = Vec::new();
