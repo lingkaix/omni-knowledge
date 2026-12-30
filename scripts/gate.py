@@ -338,8 +338,12 @@ def check_tracking_owner():
 
 
 def check_capture_terminal():
-    """Reject the retired readiness poll on the capture terminal."""
+    """Reject the retired terminal poll when the export includes the capture source."""
     capture = Path(__file__).resolve().parents[1] / "src/mcp_capture.rs"
+    try:
+        capture.lstat()
+    except FileNotFoundError:
+        return
     if re.search(r"\bPollFd\b", capture.read_text(encoding="utf-8")):
         raise GateError("capture must use the shared bounded terminal wait")
 
