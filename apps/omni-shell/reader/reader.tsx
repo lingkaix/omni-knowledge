@@ -21,130 +21,8 @@ function bridge(): Bridge {
   return host.nsh;
 }
 
-let nextId = 1;
-const rootGeneration = { current: 0 };
-let currentRoot: string | null = null;
 /** A JSON reply is only accepted for an outstanding ID and the same root. */
 type Reply = Record<string, unknown>;
-const pendingCalls = new Map<string, (value: Reply) => void>();
-let staged: { id: string; start: (reply: Promise<Saved>) => void } | null = null;
-let notice: ((op: string, text?: string) => void) | undefined;
-
-/** Post a control or start one typed native request. */
-function post(value: Reply) {
-  try {
-    bridge().postMessage(JSON.stringify(value));
-  } catch {
-    notice?.("offline");
-    if (typeof value.id === "string") pendingCalls.get(value.id)?.({ op: "error", code: "offline" });
-  }
-}
-
-/** An explicit root boundary settles old requests before any other event can use them. */
-window.addEventListener("message", (event) => {
-  if (typeof event.data !== "string") return;
-  let value: Reply;
-  try {
-    value = JSON.parse(event.data);
-  } catch {
-    return;
-  }
-  if (!value || typeof value !== "object") return;
-  const { op, id, root } = value;
-  if (op === "library" && typeof root === "string" && root && currentRoot !== root) {
-    currentRoot = root;
-    rootGeneration.current++;
-    staged = null;
-    for (const settle of pendingCalls.values()) settle({ op: "error", code: "root-changed" });
-    notice?.("library", root);
-  } else if (op === "picker" && typeof value.problem === "string") {
-    notice?.("picker", value.problem);
-  } else if (op === "compare") {
-    notice?.("compare");
-  } else if (typeof id === "string") {
-    if (op === "saving" && staged?.id === id) {
-      const { start } = staged;
-      staged = null;
-      start(
-        call({ op: "saveText" }, id).then((reply) => {
-          if (
-            typeof reply.version !== "string" ||
-            !acceptedRevision(reply.version) ||
-            typeof reply.changed !== "boolean"
-          )
-            throw new Error("indeterminate");
-          const marks = reply.automatic_marks;
-          const fields = new Set(["generated.by", "generated.at", "x-openkit-review-state"]);
-          if (
-            typeof reply.content_digest !== "string" ||
-            !Array.isArray(marks) ||
-            marks.length > 3 ||
-            marks.some(
-              (mark) =>
-                !fields.delete(mark?.field) ||
-                typeof mark.submitted !== "string" ||
-                typeof mark.saved !== "string" ||
-                mark.submitted === mark.saved,
-            )
-          )
-            throw new Error("indeterminate");
-          return { version: reply.version, changed: reply.changed, digest: reply.content_digest, marks };
-        }),
-      );
-    } else pendingCalls.get(id)?.(value);
-  }
-});
-
-/** Settle once on reply, disconnect, timeout or root change. A staged ID never sends a write. */
-function call(message: Reply, stagedId?: string): Promise<Reply> {
-  const id = stagedId ?? `r${nextId++}`;
-  return new Promise((resolve, reject) => {
-    const timeout = () => {
-      pendingCalls.delete(id);
-      const write = stagedId || message.op === "chooseImport";
-      if (write) notice?.("offline");
-      reject(new Error(write ? "indeterminate" : "timeout"));
-    };
-    // Refresh has a 60-second native work budget. File selection is untimed.
-    let timer = window.setTimeout(timeout, message.op === "refresh" ? 80000 : 20000);
-    pendingCalls.set(id, (value) => {
-      window.clearTimeout(timer);
-      if (message.op === "chooseImport") {
-        if (value.op === "choosing") return;
-        if (value.op === "importing") {
-          timer = window.setTimeout(timeout, 20000);
-          return;
-        }
-      }
-      pendingCalls.delete(id);
-      if (
-        ["read", "browse", "search"].includes(String(value.op)) &&
-        (typeof value.root !== "string" || !value.root)
-      )
-        return reject(new Error("invalid"));
-      if (typeof value.root === "string" && value.root !== "") {
-        if (currentRoot === null) {
-          currentRoot = value.root;
-          notice?.("initial", currentRoot);
-        } else if (value.root !== currentRoot) return reject(new Error("root-changed"));
-      }
-      if (value.op === "error") {
-        if (
-          value.kind === "version-conflict" &&
-          typeof value.currentVersion === "string" &&
-          acceptedRevision(value.currentVersion)
-        )
-          return reject(value);
-        return reject(new Error(String(value.code ?? "error")));
-      }
-      if (value.op !== message.op && !(message.op === "chooseImport" && value.op === "import"))
-        return reject(new Error("invalid"));
-      resolve(value);
-    });
-    if (!stagedId) post({ ...message, id });
-  });
-}
-
 function parent(path: string): string | null {
   const at = path.lastIndexOf("/");
   return at < 0 ? null : path.slice(0, at);
@@ -419,33 +297,6 @@ const client: KnowledgeClient = {
       throw new Error("refresh");
     return { complete: reply.complete, files: reply.files };
   },
-  /** Replace or disarm the pending candidate. Only a native action starts settlement. */
-  saveText(read, body, dirty, start) {
-    if (!allowEdit) return;
-    staged = null;
-    const identity = read?.identity;
-    if (!read || !identity?.editable || !read.facts?.eligible || read.truncated || body === null) {
-      post({ op: "draft", command: null, dirty });
-      return;
-    }
-    const id = `d${nextId++}`;
-    staged = { id, start };
-    post({
-      op: "draft",
-      id,
-      dirty,
-      root: currentRoot,
-      readId: identity.readId,
-      path: read.node.id,
-      command: {
-        op: "saveText",
-        library_id: identity.library,
-        page_id: identity.page,
-        expected_version: read.version,
-        body,
-      },
-    });
-  },
   /** The native picker chooses the original and returns its actual destination. */
   async importFile() {
     if (!allowImport) throw new Error("hidden");
@@ -464,7 +315,6 @@ const client: KnowledgeClient = {
   },
   /** Suppress publication while the input method controls provisional text. */
   composition(active) {
-    if (active) staged = null;
     post({ op: "composition", active });
   },
   /** Hand an explicitly selected web link to the system browser. */
@@ -472,55 +322,6 @@ const client: KnowledgeClient = {
     post({ op: "external", url });
   },
 };
-
-/** Keep host notices outside the per-root browser so stale content disappears together. */
-function OmniKnowledgeBrowser() {
-  const [boundary, setBoundary] = useState({ rootId: currentRoot, generation: rootGeneration.current });
-  const [problem, setProblem] = useState("");
-  const [offline, setOffline] = useState(false);
-  const [reconnect, setReconnect] = useState(0);
-  const [compare, setCompare] = useState(0);
-  useLayoutEffect(() => {
-    notice = (op, value) => {
-      if (op === "picker" && value) setProblem(value);
-      if (op === "compare") setCompare((n) => n + 1);
-      if (op === "offline") setOffline(true);
-      if (op === "initial" || op === "library") {
-        setProblem("");
-        setOffline(false);
-        setBoundary({ rootId: currentRoot, generation: rootGeneration.current });
-      }
-    };
-    setBoundary({ rootId: currentRoot, generation: rootGeneration.current });
-    return () => {
-      notice = undefined;
-    };
-  }, []);
-  return (
-    <>
-      {problem && (
-        <div role="alert">
-          {problem} <button onClick={() => setProblem("")}>Dismiss</button>
-        </div>
-      )}
-      {offline && (
-        <div role="alert">
-          Disconnected. Previous content may be stale.
-          <button onClick={() => setReconnect((n) => n + 1)}>Reconnect</button>
-        </div>
-      )}
-      <KnowledgeBrowser
-        client={client}
-        rootId={boundary.rootId}
-        rootGeneration={rootGeneration}
-        offline={offline}
-        setOffline={setOffline}
-        reconnect={reconnect}
-        compareRequest={compare}
-      />
-    </>
-  );
-}
 
 const host = document.getElementById("knowledge-ui");
 if (host) {

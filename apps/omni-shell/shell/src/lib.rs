@@ -32,14 +32,10 @@ fn editor() -> bool {
 #[derive(Clone, Copy)]
 struct Session {
     library: Signal<LibraryState>,
-    generation: Stored<u64>,
     picking: Stored<bool>,
     web: Stored<Option<ElementRef>>,
-    read: Stored<Option<Value>>,
-    draft: Signal<Option<Value>>,
     composing: Stored<bool>,
     dirty: Stored<bool>,
-    busy: Signal<bool>,
     closing: Signal<bool>,
 }
 
@@ -48,14 +44,10 @@ struct Session {
 pub fn Shell() -> impl IntoElement {
     let session = Session {
         library: signal(initial_library_state()),
-        generation: stored(0),
         picking: stored(false),
         web: stored(None),
-        read: stored(None),
-        draft: signal(None),
         composing: stored(false),
         dirty: stored(false),
-        busy: signal(false),
         closing: signal(false),
     };
     let mut items = vec![
@@ -63,13 +55,6 @@ pub fn Shell() -> impl IntoElement {
             .shortcut("mod+o")
             .on_select(move || request_library_pick(session)),
     ];
-    if editor() {
-        items.push(
-            MenuItem::new("Save")
-                .shortcut("mod+s")
-                .on_select(move || session.save()),
-        );
-    }
     items.extend([
         MenuItem::separator(),
         MenuItem::new("Quit")
@@ -177,19 +162,6 @@ fn window_content(session: Session) -> impl IntoElement {
                     .child(action("Discard and close", false, desktop::quit))
             },
         ))
-        .child(when(
-            move || session.draft.get().is_some() && !session.busy.get() && !session.closing.get(),
-            move || {
-                view()
-                    .flex_row()
-                    .items_center()
-                    .p_2()
-                    .child(action("Review changes", false, move || {
-                        session.send(json!({"op":"compare"}))
-                    }))
-                    .child(action("Save", true, move || session.save()))
-            },
-        ))
 }
 
 impl Session {
@@ -202,9 +174,6 @@ impl Session {
 
     /// Refuse to lose an active write or a draft from any open root.
     fn close(self) {
-        if self.busy.get_untracked() || self.composing.get() {
-            return;
-        }
         if self.dirty.get() {
             self.closing.set(true);
         } else {
@@ -237,7 +206,6 @@ impl Session {
         if std::env::var_os("OMNI_BRIDGE_DISCONNECT").is_some() {
             return;
         }
-        let Some(root) = self.root() else { return };
         match op {
             "seen"
                 if let Ok(path) = std::env::var("OMNI_BRIDGE_PROOF")
@@ -254,20 +222,10 @@ impl Session {
             },
             "composition" => {
                 self.composing.replace(message["active"] == true);
-                self.draft.set(None);
             }
             "draft" if editor() => {
                 self.dirty.replace(message["dirty"] == true);
-                self.draft.set(None);
-                if !self.composing.get()
-                    && !self.busy.get_untracked()
-                    && let Some(read) = self.read.get()
-                    && staged(&message, &read)
-                {
-                    self.draft.set(Some(message));
-                }
             }
-            "chooseImport" if editor() => self.import(root, message["id"].clone()),
             "external"
                 if let Some(url) = message["url"].as_str()
                     && (url.starts_with("https://") || url.starts_with("http://"))
@@ -275,86 +233,12 @@ impl Session {
             {
                 drop(open_url(url));
             }
-            "read" | "browse" | "history" | "search" | "refresh" => {
-                let id = message["id"].clone();
-                let selecting = op == "read";
-                if selecting {
-                    self.read.replace(Some(json!({"id":id})));
-                    self.draft.set(None);
-                }
-                let generation = self.generation.get();
-                let request = data.to_owned();
-                spawn(async move {
-                    let mut answer = blocking(move || respond(&root, &request))
-                        .await
-                        .ok()
-                        .flatten()
-                        .unwrap_or_else(|| json!({"op":"error","code":"offline"}));
-                    if generation != self.generation.get() {
-                        return;
-                    }
-                    answer["id"] = id.clone();
-                    if selecting
-                        && self
-                            .read
-                            .with(|current| current.as_ref().is_some_and(|r| r["id"] == id))
-                    {
-                        // Keep only identity and capability, never another copy of the page body.
-                        self.read.replace(Some(json!({
-                            "id":id, "path":answer["path"], "root":answer["root"],
-                            "library_id":answer["library_id"], "page_id":answer["page_id"],
-                            "version":answer["version"], "editable":answer["editable"]
-                        })));
-                    }
-                    self.send(answer);
-                });
-            }
             _ => {}
         }
     }
 
-    /// Only a native press or menu action consumes an exact staged command.
-    fn save(self) {
-        if self.busy.get_untracked()
-            || self.picking.get()
-            || self.closing.get_untracked()
-            || self.composing.get()
-        {
-            return;
-        }
-        let (Some(root), Some(draft), Some(read)) =
-            (self.root(), self.draft.get_untracked(), self.read.get())
-        else {
-            return;
-        };
-        self.draft.set(None);
-        if !editor() || !staged(&draft, &read) {
-            return;
-        }
-        let id = draft["id"].clone();
-        self.send(json!({"op":"saving","id":id}));
-        let command = draft["command"].to_string();
-        self.submit(id, move || {
-            let Ok(mut library) = ui_bridge::open(&root) else {
-                return Some(json!({"op":"error","code":"unavailable"}));
-            };
-            if let Err(error) = ui_bridge::bind_curator(&mut library, &command) {
-                let code = match error {
-                    ui_bridge::Error::Publish(cause) => cause.code(),
-                    _ => "invalid",
-                };
-                return Some(json!({"op":"error","code":code}));
-            }
-            serde_json::from_str(&ui_bridge::answer(&library, &command)?).ok()
-        });
-    }
-
     /// Pick one original. The native picker supplies both the name and bytes.
     fn import(self, root: PathBuf, id: Value) {
-        if self.busy.get_untracked() || self.composing.get() || self.picking.replace(true) {
-            self.send(json!({"op":"error","code":"busy","id":id}));
-            return;
-        }
         self.send(json!({"op":"choosing","id":id}));
         let picked = pick_paths(
             OpenDialog::files()
@@ -375,51 +259,6 @@ impl Session {
         });
     }
 
-    /// Report the exact operation ID even on uncertain settlement. Never retry a write.
-    fn submit(self, id: Value, run: impl FnOnce() -> Option<Value> + Send + 'static) {
-        self.busy.set(true);
-        let generation = self.generation.get();
-        spawn(async move {
-            let mut reply = blocking(run)
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| json!({"op":"error","code":"indeterminate"}));
-            self.busy.set(false);
-            if generation == self.generation.get() {
-                reply["id"] = id;
-                self.send(reply);
-            }
-        });
-    }
-}
-
-/// Compare a staged draft with the last complete writer-supported read in this generation.
-fn staged(draft: &Value, read: &Value) -> bool {
-    let command = &draft["command"];
-    read["editable"] == true
-        && draft["id"].is_string()
-        && draft["readId"] == read["id"]
-        && draft["root"] == read["root"]
-        && draft["path"] == read["path"]
-        && command["op"] == "saveText"
-        && command["body"].is_string()
-        && command["library_id"] == read["library_id"]
-        && command["page_id"] == read["page_id"]
-        && command["expected_version"] == read["version"]
-}
-
-/// Run a scoped request on a worker. The package exposes no editor capability in the reader.
-fn respond(root: &Path, request: &str) -> Option<Value> {
-    let library = ui_bridge::open(root).ok()?;
-    let result =
-        ui_settings::answer(&library, request).or_else(|| ui_bridge::answer(&library, request))?;
-    let mut reply: Value = serde_json::from_str(&result).ok()?;
-    if reply["op"] == "read" && !editor() {
-        // Only the editor may advertise the writer's verified current selection.
-        reply["editable"] = json!(false);
-    }
-    Some(reply)
 }
 
 /// Read only the selected regular file. Detect a path substitution or concurrent edit before binding.
@@ -513,7 +352,6 @@ fn problem_text(problem: &LibraryProblem) -> String {
 /// Ask for a library folder once, validate it, remember a valid choice, and show failures.
 fn request_library_pick(session: Session) {
     if session.composing.get()
-        || session.busy.get_untracked()
         || session.closing.get_untracked()
         || session.picking.replace(true)
     {
@@ -555,11 +393,7 @@ fn request_library_pick(session: Session) {
                     session.send(json!({"op":"picker","problem":problem_text(problem)}));
                 }
                 LibraryState::Ready(root) if current.as_ref() != Some(root) => {
-                    session.generation.with(|value| *value += 1);
-                    session.draft.set(None);
-                    session.read.replace(None);
                     session.library.set(next.clone());
-                    session.send(json!({"op":"library","root":root.to_string_lossy()}));
                 }
                 _ => session.library.set(next),
             }

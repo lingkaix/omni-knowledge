@@ -115,13 +115,6 @@ export interface KnowledgeClient {
   search(query: Search): Promise<KnowledgeSearchPage>;
   history(path: string): Promise<PageHistory>;
   refresh(): Promise<{ complete: boolean; files: number }>;
-  /** Stage an unapproved candidate. Only native Save can start the operation. */
-  saveText(
-    read: KnowledgeRead | null,
-    body: string | null,
-    dirty: boolean,
-    started: (settled: Promise<Saved>) => void,
-  ): void;
   importFile(): Promise<{ node: KnowledgeNode; bytes: number }>;
   chooseLibrary(): void;
   appearance(mode: string): void;

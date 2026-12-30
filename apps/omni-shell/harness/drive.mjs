@@ -406,8 +406,6 @@ for await (const chunk of process.stdin) {
       await send("Input.dispatchKeyEvent", { type: "keyUp", ...undoKey });
       const restored = await evaluate(`(() => {
         const el = document.querySelector(${encoded});
-        if (el.value.includes(${needle})) return "ok";
-        document.execCommand("undo");
         return el.value.includes(${needle}) ? "ok" : "lost";
       })()`);
       if (restored !== "ok") throw new Error(`undo ${restored}`);
