@@ -15,6 +15,10 @@ use std::time::{Duration, Instant};
 fn main() {
     let mut args = env::args().skip(1);
     match args.next().as_deref() {
+        Some("--init-packaged") => {
+            init_packaged(Path::new(&args.next().expect("private fixture")));
+            return;
+        }
         Some("--init-fixture") => {
             let dir = PathBuf::from(args.next().expect("fixture path"));
             omni_knowledge::KnowledgeBase::init(&dir, "Bridge").expect("init");
@@ -1574,6 +1578,32 @@ fn show_page_meta() {
     }
     println!("chromium harness showed page facts at 1100 and 600");
     let _ = fs::remove_dir_all(&work);
+}
+
+/// Seed one disposable packaged journey through the same native publication as the editor test.
+/// Return its library ID on stdout so the runner can observe accepted History independently.
+fn init_packaged(root: &Path) {
+    let home = root.join("library");
+    assert!(!home.exists());
+    let kb = omni_knowledge::KnowledgeBase::init(&home, "Notebook fixture").unwrap();
+    let id = kb.config.library_id.unwrap();
+    let history = PathBuf::from(env::var_os("OMNI_HISTORY_ROOT").unwrap());
+    let page = fixture_text(&id).replace("second line\n", "First line\r\nSecond line\nLast line");
+    publish_changes(
+        edit_account(),
+        &home,
+        &history.join(&id),
+        &id,
+        "packaged-init",
+        true,
+        &[
+            ("pages/one.md", &page),
+            ("pages/index.md", "---\nokf_version: \"0.2\"\n---\n# Notebook\n"),
+            ("pages/log.md", "# Fixture update log\n"),
+        ],
+    );
+    fs::write(home.join("raw/note.md"), "Unreviewed original\n").unwrap();
+    println!("{id}");
 }
 
 struct EditWorld {

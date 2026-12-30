@@ -230,10 +230,10 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - name: Download the packaged Linux shell
+      - name: Download both Linux editions
         uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v4.2.1
         with:
-          name: omni-ui-shell-linux-x86_64-${{ github.sha }}
+          pattern: omni-ui-shell-linux-x86_64-${{ github.sha }}*
           path: dist
       - name: Install the WebKit runtime and Xvfb
         shell: bash
@@ -241,7 +241,9 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y \
-            xvfb libwebkitgtk-6.0-4 libgtk-4-1 ca-certificates file imagemagick
+            xvfb libwebkitgtk-6.0-4 libgtk-4-1 ca-certificates file imagemagick xdotool dbus-x11 git \
+            python3-gi gir1.2-atspi-2.0 at-spi2-core gsettings-desktop-schemas \
+            ibus ibus-gtk4 ibus-libpinyin fonts-noto-cjk
       - name: Chromium harness
         shell: bash
         run: |
@@ -267,17 +269,34 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          tar -xzf dist/OmniKnowledge-linux-x86_64.tar.gz -C "$RUNNER_TEMP"
-          bin=
-          while IFS= read -r path; do
-            if file "$path" | grep -q 'ELF 64-bit' && file "$path" | grep -q 'x86-64'; then
-              test -z "$bin"
-              bin=$path
-            fi
-          done < <(find "$RUNNER_TEMP" -type f)
-          test -n "$bin"
-          lib="$RUNNER_TEMP/library"
-          cargo run --quiet --manifest-path apps/omni-shell/Cargo.toml -p omni-shell-harness -- --init-fixture "$lib"
+          harness="$GITHUB_WORKSPACE/apps/omni-shell/target/debug/omni-shell-harness"
+          test -x "$harness"
+          unpack_shell() {
+            local dest="$RUNNER_TEMP/$1" path executable=
+            mkdir "$dest"
+            tar -xzf "dist/omni-ui-shell-linux-x86_64-$GITHUB_SHA$2/OmniKnowledge-linux-x86_64.tar.gz" -C "$dest"
+            while IFS= read -r path; do
+              if file "$path" | grep -q 'ELF 64-bit.*x86-64'; then
+                test -z "$executable" || return 1
+                executable=$path
+              fi
+            done < <(find "$dest" -type f)
+            test -x "$executable" || return 1
+            echo "$executable"
+          }
+          isolate_window() {
+            export HOME="$1/home" XDG_CONFIG_HOME="$1/config" XDG_DATA_HOME="$1/data"
+            export XDG_RUNTIME_DIR="$1/runtime" XDG_CACHE_HOME="$1/cache" TMPDIR="$1/tmp"
+            export OMNI_CACHE_DIR="$1/derived" OMNI_HISTORY_ROOT="$1/history" OMNI_SHELL_CONFIG="$1/config/library.json"
+            mkdir -m 700 "$1"
+            mkdir -m 700 "$1"/{home,config,data,runtime,cache,tmp,derived,history}
+          }
+          reader=$(unpack_shell reader '')
+          editor=$(unpack_shell editor -editor)
+          bin=$reader
+          isolate_window "$RUNNER_TEMP/probe"
+          lib="$RUNNER_TEMP/probe/library"
+          "$harness" --init-fixture "$lib"
           printf '%s\n' 'bridge raw hello' > "$lib/raw/hello.md"
           printf '%s\n' 'GOVERNED-BODY-B' > "$lib/pages/home.md"
           printf '%s\n' 'pointer body' > "$lib/sources/ks_1.md"
@@ -326,10 +345,27 @@ jobs:
           set -e
           test "$code" -ne 0
           test ! -e "$disconnected"
-      - name: Upload the packaged after screenshot
+          export NO_AT_BRIDGE=0 GTK_IM_MODULE=ibus LANG=C.UTF-8
+          status=0
+          for edition in reader editor; do
+            for scheme in light dark; do
+              case_dir="$RUNNER_TEMP/$edition-$scheme"
+              captures="$RUNNER_TEMP/images/$edition-$scheme"
+              isolate_window "$case_dir"
+              mkdir -p "$captures"
+              timeout 240s xvfb-run -a -s '-screen 0 1440x1050x24' dbus-run-session -- \
+                /usr/bin/python3 -B apps/omni-shell/harness/packaged.py \
+                --app "${!edition}" --harness "$harness" --edition "$edition" --scheme "$scheme" \
+                --root "$case_dir" --images "$captures" || status=1
+            done
+          done
+          exit "$status"
+      - name: Upload packaged window screenshots
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: omni-packaged-after
-          path: ${{ runner.temp }}/omni-packaged-after.png
+          path: |
+            ${{ runner.temp }}/omni-packaged-after.png
+            ${{ runner.temp }}/images/**/*.png
           if-no-files-found: ignore
