@@ -1476,6 +1476,7 @@ pub(crate) fn write_notebook(
         };
         let check = || {
             job.check()?;
+            permit.check().map_err(refused_error)?;
             current.check()?;
             access.check_in(&scope)
         };
